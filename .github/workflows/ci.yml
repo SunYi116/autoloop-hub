@@ -1,0 +1,42 @@
+name: Cross-Platform CI & Sanitize Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  ci:
+    name: ci (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run syntax & privacy sanitize gate
+        run: python scripts/sanitize_check.py
+
+      - name: Validate JSON config templates
+        run: |
+          python -c "import glob, json; [json.load(open(p, encoding='utf-8')) for p in sorted(glob.glob('configs/*.json'))]; print('ALL_JSON_OK')"
+
+      - name: Run environment detector smoke test
+        run: python scripts/setup.py --check
+
+      - name: Run Hub unit tests
+        env:
+          PYTHONPATH: hub${{ runner.os == 'Windows' && ';' || ':' }}memory
+          AUTOLOOP_GITHUB_OWNER: "<your-github>"
+          AUTOLOOP_DEFAULT_REPO: "<your-github>/<your-repo>"
+        run: python -m unittest -v hub/test_tasks.py

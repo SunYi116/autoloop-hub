@@ -287,6 +287,14 @@ autoloop-hub/
 
 ---
 
+## 十、反馈问题与贡献 PR
+
+遇到跨平台兼容问题、新想法或想补充新的模型/规则适配，欢迎直接提 Issue 或 Pull Request（流程详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)）：
+- 每次 PR 会自动触发 **Ubuntu / macOS / Windows 三端 CI + 防隐私泄露守卫**；
+- 维护者打上 `deliver-review` 标签即可触发中台 Codex 自动分级审查，修完即可合入。
+
+---
+
 ## 致谢与灵感来源
 
 - 自动化中台内核与“极简内核 + 万物皆插件 + 交给 Agent 安装”的工程范式致敬开源项目 [**`KKKKhazix/agent-autoloop`**](https://github.com/KKKKhazix/agent-autoloop) 与数字生命卡兹克关于多模型协同与 Agent 自动化的实践分享。

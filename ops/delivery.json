@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "branch": "main",
+  "labels": {
+    "deliver": "deliver",
+    "reviewOnly": "deliver-review"
+  },
+  "review": {
+    "xhigh": [
+      "scripts/sanitize_check.py",
+      "scripts/setup.py",
+      "hub/hub_config.py",
+      "hub/delivery-autofix.ts",
+      "configs/**"
+    ]
+  },
+  "checks": [
+    "ci (ubuntu-latest)",
+    "ci (macos-latest)",
+    "ci (windows-latest)"
+  ],
+  "notes": "同学/协作者提交 PR 后，仓库所有者打上 `deliver-review` 标签即可触发中台 Codex 只读分级审查；确认无误后由所有者合入。"
+}
