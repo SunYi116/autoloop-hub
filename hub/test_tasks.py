@@ -234,6 +234,7 @@ class TaskTests(unittest.TestCase):
             self.assertFalse(worker.path_allowed(tasks.DEFAULT_REPO, path), path)
 
     def test_cross_platform_guards_and_strict_arbiter(self):
+        from unittest import mock
         import hub_config
         import gemini_arbiter
         self.assertFalse(hub_config.path_allowed(tasks.DEFAULT_REPO, 'configs/.env'))
