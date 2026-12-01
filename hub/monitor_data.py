@@ -1,19 +1,26 @@
 """Read-only projection for the private execution monitor."""
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
 import sqlite3
 import time
-from zoneinfo import ZoneInfo
+
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        SHANGHAI = ZoneInfo('Asia/Shanghai')
+    except ZoneInfoNotFoundError:
+        SHANGHAI = timezone(timedelta(hours=8))
+except Exception:
+    SHANGHAI = timezone(timedelta(hours=8))
 
 import quotas
 import tasks
 import telemetry
 
 HOME = Path.home()/'.agent-autoloop'
-SHANGHAI = ZoneInfo('Asia/Shanghai')
 
 
 def hub_usage(now, today):

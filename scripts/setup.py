@@ -185,19 +185,31 @@ def install_all(env: dict, force_config: bool) -> None:
         install_wrapper(dst, LOCAL_BIN / tool, is_python=True)
         print(f"[OK] installed {tool}")
 
-    for mem_file in ("remember.py", "shared_memory.py", "publish_shared_memory.py", "sync_agent_rules.py"):
+    for mem_file in ("remember.py", "shared_memory.py", "publish_shared_memory.py", "sync_agent_rules.py", "shared-memory-windows.ps1"):
         dst = bin_dst / mem_file
         shutil.copy2(REPO_ROOT / "memory" / mem_file, dst)
-        make_executable(dst)
+        if mem_file.endswith(".py"):
+            make_executable(dst)
 
-    if platform.system() == "Windows":
-        install_wrapper(bin_dst / "remember.py", LOCAL_BIN / "remember", is_python=True)
-    else:
-        rem_dst = bin_dst / "remember"
-        shutil.copy2(REPO_ROOT / "memory" / "remember", rem_dst)
-        make_executable(rem_dst)
-        install_wrapper(rem_dst, LOCAL_BIN / "remember", is_python=False)
-    print("[OK] installed remember (单机/多机自适应)")
+    shutil.copy2(REPO_ROOT / "hub" / "hub_config.py", bin_dst / "hub_config.py")
+    make_executable(bin_dst / "hub_config.py")
+
+    # Initialize default shared-memory source files so `remember` works out-of-the-box on a fresh machine
+    mem_src = AUTOLOOP_DIR / "shared-memory" / "source"
+    mem_src.mkdir(parents=True, exist_ok=True)
+    for stem, title in (
+        ("profile", "# 个人偏好与沟通习惯\n"),
+        ("resources", "# 常用资源与环境约定\n"),
+        ("project", "# 项目背景与长期结论\n"),
+        ("workflow", "# 工作流与决策记录\n"),
+    ):
+        doc_file = mem_src / f"{stem}.md"
+        if not doc_file.exists():
+            doc_file.write_text(title, encoding="utf-8")
+
+    # Unified cross-platform `remember` wrapper (remember.py handles both local and AUTOLOOP_HUB_SSH)
+    install_wrapper(bin_dst / "remember.py", LOCAL_BIN / "remember", is_python=True)
+    print("[OK] installed remember (Windows/macOS/Linux 单机/多机自适应)")
 
     cfg_path = AUTOLOOP_DIR / "collab-config.json"
     if force_config or not cfg_path.exists():

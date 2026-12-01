@@ -59,19 +59,21 @@ def main():
     if head_sha == last_sha and "--force" not in sys.argv:
         return 0
 
-    # 2. Sync isolated verification mirror locally (cross-platform)
+    # 2. Sync isolated verification mirror locally and pin exact head_sha (cross-platform)
     MIRROR.parent.mkdir(parents=True, exist_ok=True)
     if not (MIRROR / ".git").exists():
         c = run([GIT, "clone", "--depth", "20", f"https://github.com/{REPO}.git", str(MIRROR)], timeout=120)
         if c.returncode != 0:
             notify_failure(head_sha, f"git clone failed: {c.stderr.strip()[:200]}")
             return 1
-    else:
+    f1 = run([GIT, "fetch", "--depth", "20", "origin", head_sha], cwd=MIRROR, timeout=60)
+    if f1.returncode != 0:
         f1 = run([GIT, "fetch", "origin", "main"], cwd=MIRROR, timeout=60)
-        f2 = run([GIT, "reset", "--hard", "origin/main"], cwd=MIRROR, timeout=30)
-        if f1.returncode != 0 or f2.returncode != 0:
-            notify_failure(head_sha, f"git sync failed: {(f1.stderr + f2.stderr).strip()[:200]}")
-            return 1
+    f2 = run([GIT, "reset", "--hard", head_sha], cwd=MIRROR, timeout=30)
+    checked = run([GIT, "rev-parse", "HEAD"], cwd=MIRROR, timeout=15).stdout.strip()
+    if f1.returncode != 0 or f2.returncode != 0 or checked != head_sha:
+        notify_failure(head_sha, f"git pin failed (expected={head_sha[:12]} actual={checked[:12]}): {(f1.stderr + f2.stderr).strip()[:200]}")
+        return 1
 
     # 3. Run repo-configured redline guards & verification commands (decoupled via hub-config.json)
     failures = []

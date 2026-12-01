@@ -1,35 +1,101 @@
 #!/usr/bin/env python3
-"""通用跨机记忆管理工具（增 / 查 / 改 / 删 + 自动三机发布）。
+"""跨平台共享记忆管理工具（增 / 查 / 改 / 删 + 单机/多机自适应发布，支持 Windows / macOS / Linux）。
 
-记忆是动态演进的认知（不是一成不变的硬规则），可随时新增、就地修改或删除过期条目：
-  remember.py list [profile|project|...]
-  remember.py profile "新偏好/习惯"
-  remember.py project "新需求/项目信息" [--doc project]
-  remember.py update <doc> <行号或旧关键词> "新内容"
-  remember.py delete <doc> <行号或旧关键词>
-  remember.py sync
+用法：
+  remember list [profile|project|resources|workflow]
+  remember profile "新偏好/习惯"
+  remember project "新需求/项目信息" [--doc project]
+  remember update <doc> <行号或旧关键词> "新内容"
+  remember delete <doc> <行号或旧关键词>
+  remember sync
 """
+from __future__ import annotations
 import argparse
+from contextlib import contextmanager
 import datetime as dt
+import os
+from pathlib import Path
 import re
+import shlex
+import shutil
 import subprocess
 import sys
-from pathlib import Path
-from zoneinfo import ZoneInfo
 
-TZ = ZoneInfo("Asia/Shanghai")
-ROOT = Path.home() / ".agent-autoloop"
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        TZ = ZoneInfo("Asia/Shanghai")
+    except ZoneInfoNotFoundError:
+        TZ = dt.timezone(dt.timedelta(hours=8))
+except Exception:
+    TZ = dt.timezone(dt.timedelta(hours=8))
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+ROOT = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (Path.home() / ".agent-autoloop")).expanduser()
 SOURCE = ROOT / "shared-memory" / "source"
 PUBLISH = ROOT / "bin" / "publish_shared_memory.py"
 SYNC_RULES = ROOT / "bin" / "sync_agent_rules.py"
+LOCK_FILE = ROOT / "shared-memory" / "memory.lock"
+
+DEFAULT_DOCS = {
+    "profile": "# 个人偏好与沟通习惯\n",
+    "resources": "# 常用资源与环境约定\n",
+    "project": "# 项目背景与长期结论\n",
+    "workflow": "# 工作流与决策记录\n",
+}
 
 SECRET_PATTERNS = [
-    ("GitHub Token", re.compile(r"\b(?:gho|ghp|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b")),
+    ("GitHub Token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b")),
     ("API Key / Secret", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})\b")),
     ("Bearer Token", re.compile(r"Bearer\s+[A-Za-z0-9._-]{16,}", re.I)),
-    ("Private/Tailscale IP", re.compile(r"\b(?:192\.168\.\d+\.\d+|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|10\.\d+\.\d+\.\d+)\b")),
-    ("Local Absolute Path", re.compile(r"(?:$HOME|$HOME|/home/<edge-user>)(?:/|\b)")),
+    ("Private/Tailscale IP", re.compile(
+        r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
+        r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+    )),
+    ("Local Absolute Path", re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)")),
 ]
+
+
+@contextmanager
+def memory_lock():
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open("a+b") as fp:
+        if fcntl is not None:
+            fcntl.flock(fp, fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fp, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            elif msvcrt is not None:
+                try:
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+
+
+def ensure_default_docs() -> None:
+    SOURCE.mkdir(parents=True, exist_ok=True)
+    for stem, header in DEFAULT_DOCS.items():
+        doc = SOURCE / f"{stem}.md"
+        if not doc.exists():
+            doc.write_text(header, encoding="utf-8")
 
 
 def check_no_secrets(text: str) -> None:
@@ -38,23 +104,31 @@ def check_no_secrets(text: str) -> None:
         raise ValueError(f"拒绝写入共享记忆（命中敏感信息拦截：{', '.join(hits)}），请脱敏后重试")
 
 
-def resolve_doc(name: str) -> Path:
+def resolve_doc(name: str, *, allow_create: bool = False) -> Path:
+    ensure_default_docs()
     stem = name[:-3] if name.endswith(".md") else name
-    path = SOURCE / f"{stem}.md"
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", stem):
+        raise ValueError(f"非法记忆文档名 '{name}'（仅允许字母、数字、下划线与连字符）")
+    path = (SOURCE / f"{stem}.md").resolve()
+    if path.parent != SOURCE.resolve():
+        raise ValueError("拒绝访问记忆源目录之外的路径")
     if not path.exists():
-        avail = ", ".join(sorted(p.stem for p in SOURCE.glob("*.md")))
-        raise FileNotFoundError(f"未找到记忆文档 '{stem}'（可用：{avail}）")
+        if allow_create:
+            path.write_text(f"# {stem}\n", encoding="utf-8")
+        else:
+            avail = ", ".join(sorted(p.stem for p in SOURCE.glob("*.md")))
+            raise FileNotFoundError(f"未找到记忆文档 '{stem}'（可用：{avail}）")
     return path
 
 
-def run_publish() -> int:
-    r = subprocess.run(["python3", str(PUBLISH)], text=True, capture_output=True)
+def run_publish(sync_rules: bool = False) -> int:
+    r = subprocess.run([sys.executable, str(PUBLISH)], text=True, encoding="utf-8", capture_output=True)
     if r.returncode != 0:
         print("PUBLISH_FAILED:", r.stdout, r.stderr, file=sys.stderr)
         return r.returncode
     print("PUBLISHED_SHARED_MEMORY:", (r.stdout or "OK").strip())
-    if SYNC_RULES.exists():
-        subprocess.run(["python3", str(SYNC_RULES)], check=False)
+    if sync_rules and SYNC_RULES.exists():
+        subprocess.run([sys.executable, str(SYNC_RULES)], check=False)
     return 0
 
 
@@ -104,34 +178,56 @@ def find_target_index(lines: list[str], selector: str) -> int:
     raise ValueError(f"关键词 '{selector}' 命中了多行（{[i + 1 for i in matches]}），请改用精确行号")
 
 
-def cmd_update(doc_name: str, selector: str, new_text: str) -> int:
-    path = resolve_doc(doc_name)
-    lines = path.read_text(encoding="utf-8").splitlines()
-    idx = find_target_index(lines, selector)
-    old_line = lines[idx]
-    cleaned = " ".join(new_text.strip().split())
-    if not cleaned:
-        raise ValueError("新内容不能为空；如需删除请用 delete")
-    check_no_secrets(cleaned)
-    date_tag = dt.datetime.now(TZ).strftime("%Y-%m-%d")
-    lines[idx] = cleaned if cleaned.startswith(("-", "#")) else f"- [{date_tag}] {cleaned}"
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"UPDATED {path.name} L{idx + 1}:\n  OLD: {old_line}\n  NEW: {lines[idx]}")
-    return run_publish()
+def cmd_update(doc_name: str, selector: str, new_text: str, sync_rules: bool) -> int:
+    with memory_lock():
+        path = resolve_doc(doc_name)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        idx = find_target_index(lines, selector)
+        old_line = lines[idx]
+        cleaned = " ".join(new_text.strip().split())
+        if not cleaned:
+            raise ValueError("新内容不能为空；如需删除请用 delete")
+        check_no_secrets(cleaned)
+        date_tag = dt.datetime.now(TZ).strftime("%Y-%m-%d")
+        lines[idx] = cleaned if cleaned.startswith(("-", "#")) else f"- [{date_tag}] {cleaned}"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"UPDATED {path.name} L{idx + 1}:\n  OLD: {old_line}\n  NEW: {lines[idx]}")
+        return run_publish(sync_rules=sync_rules)
 
 
-def cmd_delete(doc_name: str, selector: str) -> int:
-    path = resolve_doc(doc_name)
-    lines = path.read_text(encoding="utf-8").splitlines()
-    idx = find_target_index(lines, selector)
-    removed = lines.pop(idx)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"DELETED {path.name} L{idx + 1}: {removed}")
-    return run_publish()
+def cmd_delete(doc_name: str, selector: str, sync_rules: bool) -> int:
+    with memory_lock():
+        path = resolve_doc(doc_name)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        idx = find_target_index(lines, selector)
+        removed = lines.pop(idx)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"DELETED {path.name} L{idx + 1}: {removed}")
+        return run_publish(sync_rules=sync_rules)
+
+
+def maybe_forward_remote(argv: list[str]) -> int | None:
+    if "--local" in argv:
+        return None
+    hub_ssh = os.environ.get("AUTOLOOP_HUB_SSH") or os.environ.get("AUTOLOOP_LINUX_SSH") or ""
+    if not hub_ssh:
+        return None
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        raise SystemExit("已设置 AUTOLOOP_HUB_SSH 但本机未找到 ssh 命令。")
+    remote_args = " ".join(shlex.quote(a) for a in argv)
+    remote_cmd = f'python3 "$HOME/.agent-autoloop/bin/remember.py" --local {remote_args}'
+    return subprocess.run([ssh_bin, "-o", "BatchMode=yes", hub_ssh, remote_cmd]).returncode
 
 
 def main() -> int:
+    forwarded = maybe_forward_remote(sys.argv[1:])
+    if forwarded is not None:
+        return forwarded
+
     parser = argparse.ArgumentParser()
+    parser.add_argument("--local", action="store_true", help="强制在当前机器本地执行，不走 AUTOLOOP_HUB_SSH 转发")
+    parser.add_argument("--sync-rules", action="store_true", help="发布记忆后同时触发 sync_agent_rules.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_list = sub.add_parser("list", help="按行号查看某份记忆文档")
@@ -144,32 +240,35 @@ def main() -> int:
     p_proj.add_argument("text")
     p_proj.add_argument("--doc", default="project")
 
-    p_upd = sub.add_parser("update", help="就地修改某条旧记忆（按行号或唯一关键词）并同步三机")
+    p_upd = sub.add_parser("update", help="就地修改某条旧记忆（按行号或唯一关键词）并发布")
     p_upd.add_argument("doc")
     p_upd.add_argument("selector")
     p_upd.add_argument("text")
 
-    p_del = sub.add_parser("delete", help="删除某条过期记忆（按行号或唯一关键词）并同步三机")
+    p_del = sub.add_parser("delete", help="删除某条过期记忆（按行号或唯一关键词）并发布")
     p_del.add_argument("doc")
     p_del.add_argument("selector")
 
-    sub.add_parser("sync", help="仅编译并发布当前共享记忆到三机")
+    sub.add_parser("sync", help="仅编译并发布当前共享记忆")
 
     args = parser.parse_args()
     if args.cmd == "list":
         return cmd_list(args.doc)
     if args.cmd == "profile":
-        append_dedup(resolve_doc("profile"), args.text, max_lines=40)
-        return run_publish()
+        with memory_lock():
+            append_dedup(resolve_doc("profile", allow_create=True), args.text, max_lines=40)
+            return run_publish(sync_rules=args.sync_rules)
     if args.cmd == "project":
-        append_dedup(resolve_doc(args.doc), args.text, max_lines=60)
-        return run_publish()
+        with memory_lock():
+            append_dedup(resolve_doc(args.doc, allow_create=True), args.text, max_lines=60)
+            return run_publish(sync_rules=args.sync_rules)
     if args.cmd == "update":
-        return cmd_update(args.doc, args.selector, args.text)
+        return cmd_update(args.doc, args.selector, args.text, sync_rules=args.sync_rules)
     if args.cmd == "delete":
-        return cmd_delete(args.doc, args.selector)
+        return cmd_delete(args.doc, args.selector, sync_rules=args.sync_rules)
     if args.cmd == "sync":
-        return run_publish()
+        with memory_lock():
+            return run_publish(sync_rules=args.sync_rules)
     return 0
 
 

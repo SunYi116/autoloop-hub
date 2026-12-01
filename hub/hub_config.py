@@ -8,6 +8,7 @@ Decouples:
 """
 from __future__ import annotations
 from contextlib import contextmanager
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -78,13 +79,41 @@ def get_repo_policy(repo: str | None = None) -> dict:
     repos = cfg.get("repos") or {}
     policy = dict(repos.get(target) or {})
     policy.setdefault("allowed_paths", ["**"])
-    policy.setdefault("blocked_paths", [".env", ".env.*", "*.pem", "*.key", "*.pt", "*.ckpt", "*.safetensors"])
+    policy.setdefault(
+        "blocked_paths",
+        [".env", ".env.*", "**/.env", "**/.env.*", "*.pem", "**/*.pem", "*.key", "**/*.key", "*.pt", "**/*.pt", "*.ckpt", "**/*.ckpt", "*.safetensors", "**/*.safetensors"],
+    )
     policy.setdefault("high_risk_paths", [])
     policy.setdefault("forbidden_files", [])
     policy.setdefault("verify_commands", [])
     policy.setdefault("memory_doc", "")
     policy.setdefault("auto_deliver_labels", ["deliver", "autofix"])
     return policy
+
+
+def path_matches(path: str, pattern: str) -> bool:
+    norm = path.replace("\\", "/").lstrip("./")
+    pat = pattern.replace("\\", "/").lstrip("./")
+    if fnmatch.fnmatch(norm, pat):
+        return True
+    # Also match basename for bare patterns like ".env", ".env.*", "*.pt"
+    if "/" not in pat and fnmatch.fnmatch(Path(norm).name, pat):
+        return True
+    if pat.startswith("**/") and fnmatch.fnmatch(norm, pat[3:]):
+        return True
+    return False
+
+
+def path_allowed(repo: str, path: str) -> bool:
+    policy = get_repo_policy(repo)
+    norm = path.replace("\\", "/").lstrip("./")
+    if not any(path_matches(norm, rule) for rule in policy["allowed_paths"]):
+        return False
+    if any(path_matches(norm, rule) for rule in policy["blocked_paths"]):
+        return False
+    if any(path_matches(norm, rule) for rule in policy["forbidden_files"]):
+        return False
+    return True
 
 
 def get_git_author() -> tuple[str, str]:

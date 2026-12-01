@@ -66,10 +66,12 @@ function askGeminiArbiter(number: number, prTitle: string, head: string, items: 
     const report = String(parsed?.report ?? "").trim();
     if (!report || parsed?.failure) return { verdict: "UNAVAILABLE", reason: String(parsed?.failure ?? "empty report") };
     const lines = report.split("\n").map((s: string) => s.trim()).filter(Boolean);
-    const first = (lines[0] ?? "").toUpperCase();
+    const first = lines[0] ?? "";
     const reason = lines.slice(1).join(" ").slice(0, 140) || "Gemini 仲裁结论";
-    if (first.includes("OVERRIDE_OK")) return { verdict: "OVERRIDE_OK", reason };
-    if (first.includes("MUST_FIX")) return { verdict: "MUST_FIX", reason };
+    const m = /^(?:VERDICT:\s*)?(OVERRIDE_OK|MUST_FIX)$/i.exec(first);
+    if (m) {
+      return { verdict: m[1].toUpperCase() as "OVERRIDE_OK" | "MUST_FIX", reason };
+    }
     return { verdict: "UNAVAILABLE", reason: `未识别裁决：${first.slice(0, 60)}` };
   } catch (e) {
     return { verdict: "UNAVAILABLE", reason: String(e).slice(0, 120) };
@@ -242,16 +244,23 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
       }], "vm-cpu", error.head, error.run);
       if (output) return output;
     } else if (error instanceof DeliveryRefusal && message.startsWith(OWNER)) {
+      if (!affected || affected !== pr.head.sha) {
+        return "审查拒绝后 PR 已更新为新提交，旧结论未触发仲裁或放行；等待当前提交重新审查。";
+      }
       const items = extractUnhandledTitles(pr.body, 5);
       // 自动请 Gemini 仲裁：没必要继续纠缠就直接放行合并；有必要就继续退回自动修审，尽量少打扰本人。
       const arb = askGeminiArbiter(number, pr.title ?? `PR #${number}`, pr.head.sha, items);
       if (arb.verdict === "OVERRIDE_OK") {
-        const note = `Gemini 仲裁放行（head ${pr.head.sha.slice(0, 12)}）：${arb.reason}`;
-        const filledBody = fillUnhandledLedger(pr.body, note);
-        if (filledBody !== (pr.body ?? "").replaceAll("\r\n", "\n")) {
+        const latestPr = await guarded.api(`pulls/${number}`);
+        if (latestPr.head?.sha !== affected) {
+          return "仲裁期间 PR 已更新为新提交，放弃放行旧裁决；等待新提交重新审查。";
+        }
+        const note = `Gemini 仲裁放行（head ${affected.slice(0, 12)}）：${arb.reason}`;
+        const filledBody = fillUnhandledLedger(latestPr.body, note);
+        if (filledBody !== (latestPr.body ?? "").replaceAll("\r\n", "\n")) {
           await guarded.api(`pulls/${number}`, { body: filledBody }, "PATCH");
         }
-        await status(guarded, pr.head.sha, `delivery-owner/${number}`, "success", note);
+        await status(guarded, affected, `delivery-owner/${number}`, "success", note);
         const resumed = await deliver(repo, number, guarded);
         return `Gemini 仲裁无需继续审查，已自动放行推进合并：${arb.reason}\n` + deliveryReceipt(number, resumed, has(issue, "deliver-attended"), repo);
       }

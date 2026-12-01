@@ -87,17 +87,17 @@ def hold(db, task, reason, result):
 
 
 def fetch_live_repo_state(repo):
-    gh_bin = os.path.expanduser('~/.local/bin/gh')
+    gh_bin = hub_config.resolve_cmd('gh', fallback='~/.local/bin/gh')
     state = {'repo': repo, 'available': False}
     try:
         main_sha = subprocess.run(
             [gh_bin, 'api', f'repos/{repo}/git/ref/heads/main', '--jq', '.object.sha'],
-            capture_output=True, text=True, timeout=8, check=True,
+            capture_output=True, text=True, encoding='utf-8', timeout=8, check=True,
         ).stdout.strip()
         prs_raw = subprocess.run(
             [gh_bin, 'pr', 'list', '--repo', repo, '--state', 'open', '--limit', '10',
              '--json', 'number,title,headRefOid,isDraft,updatedAt'],
-            capture_output=True, text=True, timeout=8, check=True,
+            capture_output=True, text=True, encoding='utf-8', timeout=8, check=True,
         ).stdout.strip()
         prs = json.loads(prs_raw) if prs_raw else []
         state.update(available=True, main_head=main_sha, open_prs=[
@@ -110,7 +110,7 @@ def fetch_live_repo_state(repo):
     return state
 
 def prompt(db, task, answers):
-    handoff = (Path(__file__).parent.parent/'docs/gemini-planning-handoff.md').read_text()
+    handoff = (Path(__file__).parent.parent/'docs/gemini-planning-handoff.md').read_text(encoding='utf-8')
     spec = {key: task[key] for key in ('id', 'repo', 'title', 'goal', 'acceptance', 'priority')}
     evidence = []
     for parent in json.loads(task['dependencies']):

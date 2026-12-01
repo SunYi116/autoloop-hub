@@ -83,8 +83,7 @@ def select_targets(targets_arg: str | None, force_all: bool) -> list[tuple[str, 
         return [(role, path) for role, path in ALL_TARGETS if role in wanted]
     if force_all:
         return list(ALL_TARGETS)
-    detected = [(role, path) for role, path in ALL_TARGETS if path.parent.exists()]
-    return detected or list(ALL_TARGETS)
+    return [(role, path) for role, path in ALL_TARGETS if path.parent.exists()]
 
 
 def main() -> int:
@@ -97,6 +96,9 @@ def main() -> int:
 
     shared_rules = load_shared_rules(Path(args.source).expanduser())
     targets = select_targets(args.targets, args.all)
+    if not targets:
+        print("NO_AGENT_DIRS_DETECTED: 未检测到 ~/.claude / ~/.codex / ~/.gemini 目录；如需强制创建请加 --all 或 --targets。")
+        return 0
 
     drifts = []
     for role, path in targets:

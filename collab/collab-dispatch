@@ -45,14 +45,14 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
         cmd = [sys.executable, AGY_ASK, "--provider", provider_key]
         if flag:
             cmd.append(flag)
-        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=int(prov.get("timeout", 240)) + 20)
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=int(prov.get("timeout", 240)) + 20)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"agy-ask failed ({proc.returncode})")
         return proc.stdout.strip()
     if kind == "codex":
         cmode = mode if mode in ("review", "debug", "dev") else "debug"
         cmd = [sys.executable, CODEX_WORKER, "--mode", cmode, "--cwd", cwd]
-        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=int(prov.get("timeout", 360)) + 20)
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=int(prov.get("timeout", 360)) + 20)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"codex-worker failed ({proc.returncode})")
         return proc.stdout.strip()
@@ -65,7 +65,7 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
         cmd = [claude_bin, "-p", prompt, "--output-format", "text"]
         if prov.get("model"):
             cmd.extend(["--model", prov["model"]])
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=int(prov.get("timeout", 300)) + 20)
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=int(prov.get("timeout", 300)) + 20)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"claude failed ({proc.returncode})")
         return proc.stdout.strip()
@@ -99,6 +99,11 @@ def cmd_switch(cfg: dict, target: str) -> int:
     return 0
 
 
+def is_provider_ready(cfg: dict, pkey: str) -> bool:
+    p = cfg.get("providers", {}).get(pkey)
+    return bool(p and p.get("enabled", True) and resolve_bin(p.get("bin", "")))
+
+
 def cmd_plan(cfg: dict, text: str, file_path: str | None, cwd: str, synthesize: bool, save_dir: str | None) -> int:
     if file_path:
         text = f"{text}\n\n## 参考材料（{Path(file_path).name}）\n{Path(file_path).read_text(encoding='utf-8')}"
@@ -110,6 +115,39 @@ def cmd_plan(cfg: dict, text: str, file_path: str | None, cwd: str, synthesize: 
         "请从严谨工程/算法落地与风险排查视角，针对以下需求独立给出你的方案骨架、关键技术风险点、隐含边界条件与最小验证步骤：\n\n"
         + text
     )
+
+    strat_ok = is_provider_ready(cfg, strat_key)
+    exec_ok = is_provider_ready(cfg, exec_key)
+    if not strat_ok and not exec_ok:
+        if is_provider_ready(cfg, coord_key):
+            single_out = run_provider_text(coord_key, cfg, text, mode="plan", cwd=cwd)
+            if save_dir:
+                out_dir = Path(save_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "plan-final.md").write_text(single_out + "\n", encoding="utf-8")
+            print(single_out)
+            return 0
+        raise SystemExit("Error: 没有可用的已安装模型。请先运行 `python3 scripts/setup.py --check` 和 `collab-dispatch status`。")
+
+    if strat_ok and not exec_ok:
+        sys.stderr.write(f"[collab-dispatch] 仅检测到 {strat_key} 可用，自动降级为单路规划。\n")
+        strat_out = run_provider_text(strat_key, cfg, text, mode="plan", cwd=cwd)
+        if save_dir:
+            out_dir = Path(save_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "plan-final.md").write_text(strat_out + "\n", encoding="utf-8")
+        print(strat_out)
+        return 0
+
+    if exec_ok and not strat_ok:
+        sys.stderr.write(f"[collab-dispatch] 仅检测到 {exec_key} 可用，自动降级为单路严谨规划。\n")
+        exec_out = run_provider_text(exec_key, cfg, critique_prompt, mode="debug", cwd=cwd)
+        if save_dir:
+            out_dir = Path(save_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "plan-final.md").write_text(exec_out + "\n", encoding="utf-8")
+        print(exec_out)
+        return 0
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_strat = pool.submit(run_provider_text, strat_key, cfg, text, mode="plan", cwd=cwd)
@@ -123,7 +161,7 @@ def cmd_plan(cfg: dict, text: str, file_path: str | None, cwd: str, synthesize: 
         (out_dir / "plan-strategist.md").write_text(strat_out + "\n", encoding="utf-8")
         (out_dir / "plan-rigorous.md").write_text(exec_out + "\n", encoding="utf-8")
 
-    if not synthesize:
+    if not synthesize or not is_provider_ready(cfg, coord_key):
         print(f"## 方案 A（军师：{strat_key}）\n\n{strat_out}\n\n---\n\n## 方案 B（严谨视角：{exec_key}）\n\n{exec_out}")
         return 0
 
@@ -173,22 +211,22 @@ def main() -> int:
     if args.cmd == "plan":
         return cmd_plan(cfg, user_text, args.file, args.cwd, not args.no_synthesize, args.save_dir)
     if args.cmd in ("copy", "ppt", "proposal"):
-        cmd = [AGY_ASK, f"--{args.cmd}", "--provider", cfg["roles"]["strategist_copy"]]
+        cmd = [sys.executable, AGY_ASK, f"--{args.cmd}", "--provider", cfg["roles"]["strategist_copy"]]
         if args.file:
             cmd.extend(["--file", args.file])
-        return subprocess.run(cmd, input=user_text, text=True).returncode
+        return subprocess.run(cmd, input=user_text, text=True, encoding="utf-8").returncode
     if args.cmd == "work":
-        cmd = [CODEX_WORKER, "--mode", "dev", "--cwd", args.cwd]
+        cmd = [sys.executable, CODEX_WORKER, "--mode", "dev", "--cwd", args.cwd]
         if args.file:
             cmd.extend(["--file", args.file])
-        return subprocess.run(cmd, input=user_text, text=True).returncode
+        return subprocess.run(cmd, input=user_text, text=True, encoding="utf-8").returncode
     if args.cmd == "review":
-        cmd = [CODEX_WORKER, "--mode", "review", "--cwd", args.cwd]
+        cmd = [sys.executable, CODEX_WORKER, "--mode", "review", "--cwd", args.cwd]
         if args.xhigh:
             cmd.append("--xhigh")
         if args.file:
             cmd.extend(["--file", args.file])
-        return subprocess.run(cmd, input=user_text, text=True).returncode
+        return subprocess.run(cmd, input=user_text, text=True, encoding="utf-8").returncode
     return 1
 
 

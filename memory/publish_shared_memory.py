@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate the shared-memory source, install locally, and optionally broadcast to enrolled nodes.
 
-Environment decoupling:
+Cross-platform (Windows / macOS / Linux):
 - Single-machine mode (default when ~/.agent-autoloop/nodes.json is absent or empty):
   validates and installs shared memory locally without requiring agent-autoloop Hub or SSH.
 - Multi-machine mode: reads remote worker topology from ~/.agent-autoloop/nodes.json
@@ -24,8 +24,13 @@ import shared_memory as memory
 
 try:
     import fcntl
-except ImportError:  # Windows
+except ImportError:
     fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 HUB = Path(os.environ.get("AUTOLOOP_BIN") or shutil.which("agent-autoloop") or (memory.HOME / ".local/bin/agent-autoloop"))
 SOURCE = memory.ROOT / "shared-memory/source"
@@ -64,8 +69,17 @@ def build_node_command(node_cfg: dict, body: bytes, payload: str, section: str) 
         return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", loader]
 
     python_bin = node_cfg.get("python_bin") or "python3"
+    # Keep '~' unexpanded on the publisher side so each remote host expands its own $HOME!
     installer = node_cfg.get("installer") or "~/.agent-autoloop/bin/shared_memory.py"
-    return [python_bin, os.path.expanduser(installer), "install", payload]
+    if installer.startswith("~/"):
+        rel = installer[2:]
+        return [
+            python_bin,
+            "-c",
+            f"import os,runpy,sys;p=os.path.join(os.path.expanduser('~'),{rel!r});sys.argv=[p,'install',sys.argv[1]];runpy.run_path(p,run_name='__main__')",
+            payload,
+        ]
+    return [python_bin, installer, "install", payload]
 
 
 def add_routes(rules: dict, bundle: dict, nodes: dict) -> dict:
@@ -104,21 +118,24 @@ def _publish_inner(check_only: bool) -> None:
     bundle = memory.compile_source(SOURCE)
     nodes = load_nodes()
 
-    # Single-machine mode (no remote nodes configured or no hub rules.json)
     if not nodes or not RULES.exists() or not HUB.exists():
+        reason = "单机模式" if not nodes else "未检测到本地 Hub rules.json/CLI，仅更新本机"
         if check_only:
-            print(f"LOCAL_ONLY {bundle['revision']}")
+            print(f"LOCAL_ONLY {bundle['revision']} ({reason})")
             return
         memory.install(bundle)
-        print(f"Local {bundle['revision']}", flush=True)
+        print(f"Local {bundle['revision']} ({reason})", flush=True)
         return
 
     original = RULES.read_bytes()
-    new_rules = add_routes(json.loads(original), bundle, nodes)
-    with tempfile.NamedTemporaryFile(dir=RULES.parent, suffix=".json") as stage:
-        stage.write(json.dumps(new_rules, ensure_ascii=False, indent=2).encode() + b"\n")
-        stage.flush()
-        subprocess.run([str(HUB), "check", stage.name], check=True)
+    new_rules = add_routes(json.loads(original.decode("utf-8")), bundle, nodes)
+    # Windows-safe temp file: close before passing to subprocess or reading back
+    fd, stage_name = tempfile.mkstemp(dir=str(RULES.parent), suffix=".json")
+    stage_path = Path(stage_name)
+    try:
+        with os.fdopen(fd, "wb") as stage:
+            stage.write(json.dumps(new_rules, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
+        subprocess.run([str(HUB), "check", str(stage_path)], check=True)
         if check_only:
             print(bundle["revision"])
             return
@@ -127,7 +144,12 @@ def _publish_inner(check_only: bool) -> None:
         memory.install(bundle)
         if RULES.read_bytes() != original:
             raise RuntimeError("Autoloop rules changed while installing memory")
-        memory.atomic(RULES, Path(stage.name).read_bytes())
+        memory.atomic(RULES, stage_path.read_bytes())
+    finally:
+        try:
+            stage_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     print("Hub " + bundle["revision"], flush=True)
     expected = {
@@ -136,7 +158,7 @@ def _publish_inner(check_only: bool) -> None:
     }
     deadline = time.monotonic() + 25
     while True:
-        state = json.loads(subprocess.check_output([str(HUB), "status", "--json"], timeout=8))
+        state = json.loads(subprocess.check_output([str(HUB), "status", "--json"], timeout=8).decode("utf-8"))
         names = {agent["id"]: agent["name"] for agent in state.get("agents", [])}
         if all(names.get(key) == value for key, value in expected.items()):
             break
@@ -155,10 +177,26 @@ def _publish_inner(check_only: bool) -> None:
 def publish(check_only: bool) -> None:
     lock_path = memory.ROOT / "shared-memory/publish.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a") as lock:
+    with lock_path.open("a+b") as lock:
         if fcntl is not None:
             fcntl.flock(lock, fcntl.LOCK_EX)
-        _publish_inner(check_only)
+        elif msvcrt is not None:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            _publish_inner(check_only)
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            elif msvcrt is not None:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

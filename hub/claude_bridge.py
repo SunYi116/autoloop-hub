@@ -57,7 +57,7 @@ def run_remote(root, task, base, prompt, wait=1380):
     (exchange / 'request.json').write_text(json.dumps(
         {'repo': task['repo'], 'mode': task['kind'], 'base': base, 'prompt': prompt, 'expires': time.time()+wait,
          'profile': PROFILE, 'task': task['id']},
-        ensure_ascii=False))
+        ensure_ascii=False), encoding='utf-8')
     response = hub('', {'id': ticket, 'type': EVENT, 'subject': ticket,
                         'summary': 'Mac Claude 开发 · ' + task['id']})
     if RULE not in response.get('routed', []) or RULE in response.get('paused', []):
@@ -93,7 +93,8 @@ def run_remote(root, task, base, prompt, wait=1380):
 
 
 def exchange_call(action, ticket, payload=None):
-    command = shlex.join(['python3', '~/.agent-autoloop/bin/claude_bridge.py', action, ticket])
+    # Use double-quoted $HOME so remote POSIX shell expands the remote user's home directory
+    command = f'python3 "$HOME/.agent-autoloop/bin/claude_bridge.py" {shlex.quote(action)} {shlex.quote(ticket)}'
     return subprocess.run(SSH + [command], input=payload, capture_output=True,
                           timeout=20, check=True).stdout
 
@@ -233,6 +234,13 @@ def mac_develop(request):
         return {'patch': '', 'report': str(result.get('result', ''))[:12000],
                 'usage': {'input': usage.get('input_tokens'), 'output': usage.get('output_tokens')}}
     run(['add', '-A', '--', '.'], repo)
+    staged_paths = [
+        p.decode('utf-8', errors='replace')
+        for p in run(['diff', '--cached', '--name-only', '-z', base, '--'], repo).split(b'\0')
+        if p
+    ]
+    if not staged_paths or any(not hub_config.path_allowed(request['repo'], p) for p in staged_paths):
+        return {'failure': 'scope'}
     patch = run(['diff', '--cached', '--no-ext-diff', '--no-renames', '--binary', base, '--'], repo)
     if not patch or len(patch) > MAX_PATCH:
         return {'failure': 'scope'}

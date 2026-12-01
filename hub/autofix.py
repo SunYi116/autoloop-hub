@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import re
 import subprocess as sp
+import sys
 import tempfile
+import time
 import urllib.request
 import uuid
 
@@ -83,14 +85,14 @@ def run_codex(checkout, before, folder, turn, prompt):
         return report,None
 
 def gh(path):
-    return json.loads(cmd([os.path.expanduser('~/.local/bin/gh'),'api',f'repos/{REPO}/{path}']))
+    return json.loads(cmd([GH,'api',f'repos/{REPO}/{path}']))
 
 def receipt(summary,body=None):
     print(summary)
     if body:print('```agent-autoloop\n'+json.dumps(body,ensure_ascii=False).replace('`','\\u0060')+'\n```')
 
 def save(path,value):
-    temp=path.with_suffix('.tmp');temp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n');temp.replace(path)
+    temp=path.with_suffix('.tmp');temp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n', encoding='utf-8');temp.replace(path)
 
 
 def fill_unhandled_ledger_text(body, reason):
@@ -109,7 +111,7 @@ def fill_pr_review_ledger(number, reason):
     new_body, changed = fill_unhandled_ledger_text(pr_obj.get('body'), reason)
     if changed:
         payload = json.dumps({'body': new_body}, ensure_ascii=False)
-        cmd([os.path.expanduser('~/.local/bin/gh'), 'api', f'repos/{REPO}/pulls/{number}', '-X', 'PATCH', '--input', '-'], input=payload)
+        cmd([GH, 'api', f'repos/{REPO}/pulls/{number}', '-X', 'PATCH', '--input', '-'], input=payload)
     return changed
 
 def summarize_findings(findings, limit=5):
@@ -333,7 +335,13 @@ def main():
             patch=cmd(GIT+['diff','--cached','--binary'],checkout)
             if any(line.startswith('-\t') for line in stat.splitlines()) or len(patch.encode())>200000:
                 wait_owner(number,'修复包含二进制或差异超过 200 KB，未推送。');return
-            cmd(GIT+['-c','user.name=<your-name>','-c','user.email=<your-id>+<your-github>@users.noreply.github.com','commit','-m',f'fix: address independent review for PR #{number}'],checkout)
+            author_name, author_email = hub_config.get_git_author()
+            author_flags = []
+            if author_name:
+                author_flags += ['-c', f'user.name={author_name}']
+            if author_email:
+                author_flags += ['-c', f'user.email={author_email}']
+            cmd(GIT + author_flags + ['commit','-m',f'fix: address independent review for PR #{number}'],checkout)
             candidate=cmd(GIT+['rev-parse','HEAD'],checkout)
             archive=folder/'candidate.tar';cmd(GIT+['archive','--format=tar','--output='+str(archive),candidate],checkout)
             remote=os.path.expanduser('~/agent-ci/autofix-')+uuid.uuid4().hex+'.tar'
@@ -341,7 +349,7 @@ def main():
                 shutil.copyfile(archive,remote)
                 test=None
                 for _vm_try in range(1, 13):
-                    test=sp.run([os.path.expanduser('~/agent-ci/bin/vm-ci.py'),'--archive',remote],env=env,capture_output=True,text=True,timeout=720)
+                    test=sp.run([sys.executable, os.path.expanduser('~/agent-ci/bin/vm-ci.py'),'--archive',remote],env=env,capture_output=True,text=True,encoding='utf-8',timeout=720)
                     _busy = bool(test.returncode and not test.stdout.strip() and 'BlockingIOError' in (test.stderr or ''))
                     if _vm_try == 12 or not _busy:
                         break
@@ -351,7 +359,9 @@ def main():
                 vm=json.loads(test.stdout.strip().splitlines()[-1]);save(folder/f'vm-{candidate}.json',vm)
                 if test.returncode or vm.get('exit_code')!=0 or not vm.get('disk_and_keys_removed'):
                     if re.fullmatch(r'vm-[\w-]+',vm.get('id','')):
-                        diagnostics=cmd(['tail','-c','16000',os.path.expanduser('~/agent-ci/runs/')+vm['id']+'/checks.log'])
+                        log_path = Path(os.path.expanduser('~/agent-ci/runs/')) / vm['id'] / 'checks.log'
+                        if log_path.exists():
+                            diagnostics = log_path.read_bytes()[-16000:].decode('utf-8', errors='replace')
                     continue
             finally:
                 Path(remote).unlink(missing_ok=True)

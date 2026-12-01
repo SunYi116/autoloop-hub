@@ -31,7 +31,7 @@ def plan(task_id, prompt, *, diagnostics, timeout=BRIDGE_TIMEOUT):
     exchange.parent.mkdir(mode=0o700, exist_ok=True)
     exchange.mkdir(mode=0o700)
     request = {'task': task_id, 'prompt': prompt, 'expires': time.time() + timeout}
-    (exchange / 'request.json').write_text(json.dumps(request, ensure_ascii=False))
+    (exchange / 'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
     try:
         response = hub('', {'id': ticket, 'type': EVENT, 'subject': ticket,
                             'summary': 'Gemini 规划 · ' + task_id})
@@ -212,7 +212,8 @@ def run_gemini(prompt, wait):
 
 
 def exchange_call(action, ticket, payload=None):
-    command = shlex.join(['python3', '~/.agent-autoloop/bin/gemini_bridge.py', action, ticket])
+    # Use double-quoted $HOME so remote POSIX shell expands the remote user's home directory
+    command = f'python3 "$HOME/.agent-autoloop/bin/gemini_bridge.py" {shlex.quote(action)} {shlex.quote(ticket)}'
     return subprocess.run(SSH + [command], input=payload, capture_output=True,
                           timeout=20, check=True).stdout
 

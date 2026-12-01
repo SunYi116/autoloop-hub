@@ -25,11 +25,18 @@
       "blocked_paths": [
         ".env",
         ".env.*",
+        "**/.env",
+        "**/.env.*",
         "*.pem",
+        "**/*.pem",
         "*.key",
+        "**/*.key",
         "*.pt",
+        "**/*.pt",
         "*.ckpt",
-        "*.safetensors"
+        "**/*.ckpt",
+        "*.safetensors",
+        "**/*.safetensors"
       ],
       "high_risk_paths": [
         "src/auth/**",

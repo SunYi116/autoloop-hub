@@ -1,60 +1,67 @@
 #!/usr/bin/env python3
-"""静态守卫：检查全部 Python 脚本语法与敏感信息零泄露。"""
-from __future__ import annotations
+"""Pre-publish safety gate: checks Python syntax and scans for leaked IPs, paths, and tokens.
 
+Never prints matched secret values (only reports category, file, and line number).
+"""
+from __future__ import annotations
+from pathlib import Path
 import py_compile
 import re
 import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
-BAD_PATTERNS = [
-    ("Private/Tailscale IP", re.compile(r"\b(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)\b")),
-    ("Personal Home Path", re.compile(r"(?:/Users/sunyi|/home/sy|/home/xie)")),
-    ("Personal Handle/ID", re.compile(r"(?:SunYi116|147895388|tang-canran|suy1ney|\bsun yi\b)", re.I)),
-    ("Token/Key/Feishu ID", re.compile(r"\b(?:cli_[a-zA-Z0-9]{10,}|oc_[a-f0-9]{16,}|ou_[a-f0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b")),
+PATTERNS = [
+    ("Tailscale/CGNAT IP", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+    ("LAN IP (192.168/10/172.16-31)", re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
+    ("Absolute Home Path", re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)")),
+    ("Secret/Token/Webhook", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9-]+|cli_[a-f0-9]{16})")),
 ]
+
+SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules"}
+TEXT_SUFFIXES = {".py", ".sh", ".ps1", ".ts", ".js", ".json", ".md", ".env", ".txt", ".yml", ".yaml", ""}
+
+
+def iter_files(root: Path):
+    for p in sorted(root.rglob("*")):
+        if any(part in SKIP_DIRS for part in p.parts):
+            continue
+        if p.is_file():
+            yield p
 
 
 def main() -> int:
     errors: list[str] = []
+    py_count = 0
 
-    # 1. Python syntax check
-    py_files = sorted(ROOT.rglob("*.py")) + [
-        ROOT / "collab" / name for name in ("collab-dispatch", "agy-ask", "codex-worker")
-    ]
-    for p in py_files:
-        if not p.exists():
-            continue
-        try:
-            py_compile.compile(str(p), doraise=True)
-        except Exception as exc:
-            errors.append(f"[SYNTAX] {p.relative_to(ROOT)}: {exc}")
+    for p in iter_files(REPO_ROOT):
+        rel = p.relative_to(REPO_ROOT).as_posix()
+        if p.suffix == ".py" or (p.parent.name == "collab" and p.is_file()):
+            py_count += 1
+            try:
+                py_compile.compile(str(p), doraise=True)
+            except py_compile.PyCompileError as exc:
+                errors.append(f"[Syntax] {rel}: {exc.msg}")
 
-    # 2. Sensitive pattern scan
-    for p in sorted(ROOT.rglob("*")):
-        if not p.is_file() or ".git" in p.parts or p == Path(__file__).resolve():
+        if p.suffix not in TEXT_SUFFIXES:
             continue
         try:
             text = p.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        for lineno, line in enumerate(text.splitlines(), 1):
-            if "re.compile" in line or "SECRET =" in line:
-                continue
-            for label, pat in BAD_PATTERNS:
-                m = pat.search(line)
-                if m:
-                    errors.append(f"[{label}] {p.relative_to(ROOT)}:{lineno}: {m.group(0)}")
+        for idx, line in enumerate(text.splitlines(), 1):
+            for label, rx in PATTERNS:
+                if rx.search(line):
+                    # Redact matched value completely so secrets never leak to CI/terminal logs
+                    errors.append(f"[{label}] {rel}:{idx}")
 
     if errors:
-        print("SANITIZE CHECK FAILED:", file=sys.stderr)
+        print("SANITIZE CHECK FAILED:")
         for e in errors:
-            print(" ", e, file=sys.stderr)
+            print("  " + e)
         return 1
 
-    print(f"OK: checked {len(py_files)} Python scripts; 0 syntax errors; 0 sensitive leaks.")
+    print(f"OK: checked {py_count} Python scripts; 0 syntax errors; 0 sensitive leaks.")
     return 0
 
 

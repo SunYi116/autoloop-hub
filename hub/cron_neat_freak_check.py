@@ -2,6 +2,7 @@
 """周日自动 neat-freak 零 Token 巡检：检查三端规则同步、共享记忆时效、临时备份残留；仅异常发告警。"""
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -16,7 +17,7 @@ def main():
     # 1. Check 3-model rules sync status
     sync_script = ROOT / "bin" / "sync_agent_rules.py"
     if sync_script.exists():
-        r = subprocess.run(["python3", str(sync_script), "--check"], text=True, capture_output=True)
+        r = subprocess.run([sys.executable, str(sync_script), "--check"], text=True, encoding="utf-8", capture_output=True)
         if r.returncode != 0:
             issues.append("三端规则失同步：" + (r.stdout + r.stderr).strip()[:200])
 

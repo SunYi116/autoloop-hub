@@ -9,15 +9,23 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from zoneinfo import ZoneInfo
+import hub_config
 
-ROOT = Path.home() / ".agent-autoloop"
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        TZ = ZoneInfo("Asia/Shanghai")
+    except ZoneInfoNotFoundError:
+        TZ = dt.timezone(dt.timedelta(hours=8))
+except Exception:
+    TZ = dt.timezone(dt.timedelta(hours=8))
+
+ROOT = hub_config.ROOT
 DB_PATH = ROOT / "tasks" / "tasks.db"
 WORK_ROOT = ROOT / "tasks" / "work"
 LOG_FILE = ROOT / "logs" / "quota-resume.jsonl"
-GH = os.path.expanduser("~/.local/bin/gh")
-REPO = "<your-github>/<your-repo>"
-TZ = ZoneInfo("Asia/Shanghai")
+GH = hub_config.resolve_cmd("gh", fallback="~/.local/bin/gh")
+REPO = hub_config.get_default_repo()
 
 LIMIT_RE = re.compile(r"(usage limit|rate limit|用量限制|try again at)", re.I)
 TIME_RE = re.compile(r"try again at\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?", re.I)
@@ -126,11 +134,11 @@ def main():
 
     # 若本轮有任务因限额窗口重置而自动续跑，顺带唤醒带 deliver 标签且 delivery 失败的 OPEN PR
     refreshed_prs = []
-    if resumed_ids and Path(GH).exists():
+    if resumed_ids and (Path(GH).exists() or hub_config.resolve_cmd("gh") != "gh"):
         r = subprocess.run(
             [GH, "pr", "list", "--repo", REPO, "--state", "open", "--label", "deliver",
              "--json", "number,statusCheckRollup"],
-            text=True, capture_output=True, timeout=20,
+            text=True, encoding="utf-8", capture_output=True, timeout=20,
         )
         if r.returncode == 0 and r.stdout.strip():
             for pr in json.loads(r.stdout):
@@ -138,11 +146,15 @@ def main():
                 deliv = [c for c in checks if (c.get("context") or c.get("name")) == "delivery"]
                 if deliv and (deliv[-1].get("state") or deliv[-1].get("conclusion")) == "FAILURE":
                     num = str(pr["number"])
-                    subprocess.run([GH, "pr", "edit", num, "--repo", REPO, "--remove-label", "deliver"],
-                                   capture_output=True, text=True, timeout=20)
-                    subprocess.run([GH, "pr", "edit", num, "--repo", REPO, "--add-label", "deliver"],
-                                   capture_output=True, text=True, timeout=20)
-                    refreshed_prs.append(int(num))
+                    rm_r = subprocess.run([GH, "pr", "edit", num, "--repo", REPO, "--remove-label", "deliver"],
+                                          capture_output=True, text=True, encoding="utf-8", timeout=20)
+                    if rm_r.returncode == 0:
+                        add_r = subprocess.run([GH, "pr", "edit", num, "--repo", REPO, "--add-label", "deliver"],
+                                               capture_output=True, text=True, encoding="utf-8", timeout=20)
+                        if add_r.returncode == 0:
+                            refreshed_prs.append(int(num))
+                        else:
+                            print(f"[cron_quota_resume] WARN re-adding deliver label failed for PR #{num}: {add_r.stderr.strip()}", file=sys.stderr)
 
     if resumed_ids or waiting:
         rec = {

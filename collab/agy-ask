@@ -111,6 +111,7 @@ def main() -> int:
             cwd=tmpdir,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=timeout + 15,
         )
     try:

@@ -39,9 +39,7 @@ def _repo_rules(repo):
 
 
 def path_allowed(repo, path, task=None):
-    allowed, blocked = _repo_rules(repo)
-    return (any(fnmatch.fnmatch(path, rule) for rule in allowed)
-            and not any(fnmatch.fnmatch(path, rule) for rule in blocked))
+    return hub_config.path_allowed(repo, path)
 
 
 def readme_link_only(folder, before):
@@ -180,9 +178,9 @@ def failure_kind(error):
 def record_failure(task, error, attempt):
     root=tasks.ROOT/'work'/task['id']
     root.mkdir(parents=True,exist_ok=True,mode=0o700)
-    with (root/f'failure-{task["attempts"]+1}.log').open('a') as log:
+    with (root/f'failure-{task["attempts"]+1}.log').open('a', encoding='utf-8') as log:
         print(f'Attempt {attempt}', file=log)
-        traceback.print_exception(error,file=log)
+        traceback.print_exception(type(error), error, error.__traceback__, file=log)
         cause=error.__cause__ or error
         if isinstance(cause, sp.CalledProcessError) and cause.stderr:
             print(cause.stderr,file=log)
@@ -256,8 +254,6 @@ def candidate_paths(repo, folder, before, task=None):
     paths=command(GIT+['diff','--name-only',before],folder).splitlines()+command(GIT+['ls-files','--others','--exclude-standard'],folder).splitlines()
     if len(paths)>25 or any(not path_allowed(repo, p, task) or (folder/p).is_symlink() for p in paths):
         raise RuntimeError('Candidate changes exceed the fixed development scope')
-    if repo == tasks.ROBOCOOP_REPO and 'README.md' in paths and not readme_link_only(folder, before):
-        raise RuntimeError('Candidate changes exceed the fixed development scope: README link only')
     command(GIT+['diff','--check',before],folder)
     return paths
 
@@ -427,10 +423,6 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
     repo=task['repo']
     develop=before is not None
     constraints='Only write the report in your final reply. Do not use tools or change files.'
-    if repo==tasks.ROBOCOOP_REPO and not develop:
-        constraints=('Inspect README.md, relevant project instructions and source using read-only commands. '
-                     'Do not change files, run project code, install dependencies or access credentials. '
-                     'Return a plan with source references and concrete verification steps.')
     if develop:
         allowed_globs, blocked_globs = _repo_rules(repo)
         project=('Read project README.md / AGENTS.md and its required context first. '
@@ -632,7 +624,7 @@ def execute(db, task):
             cur_res = json.loads(cur_row['result'])
             skip_review = (cur_res.get('skip_review_head') == sha)
     # Consolidate Codex review into post-PR delivery-autofix for default repo (avoid duplicate pre-PR + post-PR reviews).
-    if repo == tasks.ROBOCOOP_REPO and not skip_review:
+    if repo != REPO and not skip_review:
         review_candidate(task,root,folder,sha)
 
     def _run_vm_once(target_sha):
@@ -641,9 +633,9 @@ def execute(db, task):
         command(GIT+['archive','--format=tar','--output='+str(archive),target_sha],folder)
         vm=None
         for attempt in range(1,13):
-            vm=sp.run([str(HOME/'agent-ci/bin/vm-ci.py'),'--archive',str(archive),'--profile',repo.split('/')[1]],capture_output=True,text=True,timeout=720)
-            (root/f'vm-{task["attempts"]+1}-{attempt}.stderr').write_text(vm.stderr)
-            busy=vm.returncode and not vm.stdout.strip() and 'fcntl.flock(lock,' in vm.stderr and 'BlockingIOError:' in vm.stderr
+            vm=sp.run([sys.executable, str(HOME/'agent-ci/bin/vm-ci.py'),'--archive',str(archive),'--profile',repo.split('/')[1]],capture_output=True,text=True,encoding='utf-8',timeout=720)
+            (root/f'vm-{task["attempts"]+1}-{attempt}.stderr').write_text(vm.stderr, encoding='utf-8')
+            busy=vm.returncode and not vm.stdout.strip() and ('fcntl.flock(lock,' in vm.stderr or 'BlockingIOError:' in vm.stderr)
             if attempt==12 or not busy:
                 break
             extra['recovery']=' '.join(filter(None,(extra.get('recovery'),'隔离检查机忙，等待前序 VM 释放锁。')))
@@ -651,7 +643,7 @@ def execute(db, task):
         if not vm.stdout.strip():
             raise RuntimeError('隔离 CPU 检查未返回结果，候选提交已保留。查看任务目录的 VM 日志。')
         record=json.loads(vm.stdout.strip().splitlines()[-1])
-        (root/'vm-result.json').write_text(json.dumps(record,indent=2))
+        (root/'vm-result.json').write_text(json.dumps(record,indent=2), encoding='utf-8')
         return vm, record
 
     vm, record = _run_vm_once(sha)
@@ -958,9 +950,7 @@ def run_queue(db, *, develop_only=False):
             tasks.enqueue_followup(db,task['id'],use_policy=True)
         except ValueError:
             pass  # Optional proposals stay in the ledger unless the owner already opted in.
-    if result.get('pr') and task['repo'] == tasks.ROBOCOOP_REPO and task['id'] in WAN_TASKS:
-        print('分段草稿已交到台账。')
-    elif result.get('pr'):
+    if result.get('pr'):
         receipt('草稿 PR 待审查 · '+task['title'],
                 '改动已通过隔离 CPU 检查。请查看草稿 PR，确认符合验收标准后在任务台账点「验收完成」。\n'+result['pr'],
                 task['id'])

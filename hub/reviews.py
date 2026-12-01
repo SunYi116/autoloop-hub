@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Poll owner review instructions, deduplicate them, and emit bounded repair events."""
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -51,10 +52,16 @@ def publish_receipt(row):
     if any(marker in (item.get('body') or '') and (item.get('user') or {}).get('login')==OWNER
            for item in pages(f'issues/{number}/comments')):
         return
-    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8') as reply:
-        reply.write(body)
-        reply.flush()
-        command([GH,'pr','comment',str(number),'--repo',REPO,'--body-file',reply.name])
+    fd, reply_name = tempfile.mkstemp(suffix='.md')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as reply:
+            reply.write(body)
+        command([GH,'pr','comment',str(number),'--repo',REPO,'--body-file',reply_name])
+    finally:
+        try:
+            os.unlink(reply_name)
+        except OSError:
+            pass
 
 def graphql(query, **values):
     args=[GH,'api','graphql','-f','query='+query]

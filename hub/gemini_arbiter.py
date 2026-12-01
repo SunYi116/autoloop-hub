@@ -30,17 +30,14 @@ def arbitrate(prompt: str, timeout: int = 75) -> dict:
         return {"verdict": "UNAVAILABLE", "reason": err[:140]}
 
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-    first = lines[0].upper() if lines else ""
+    first = lines[0] if lines else ""
     reason = " ".join(lines[1:])[:140] if len(lines) > 1 else ""
-    if "OVERRIDE_OK" in first:
-        return {"verdict": "OVERRIDE_OK", "reason": reason or "Gemini 仲裁判定非阻断/误报，可放行合并"}
-    if "MUST_FIX" in first:
-        return {"verdict": "MUST_FIX", "reason": reason or "Gemini 仲裁判定存在真实阻断缺陷，须继续修复"}
-    head_txt = "\n".join(lines[:3]).upper()
-    if "OVERRIDE_OK" in head_txt:
-        return {"verdict": "OVERRIDE_OK", "reason": " ".join(lines)[:140]}
-    if "MUST_FIX" in head_txt:
-        return {"verdict": "MUST_FIX", "reason": " ".join(lines)[:140]}
+    import re
+    m = re.fullmatch(r"(?:VERDICT:\s*)?(OVERRIDE_OK|MUST_FIX)", first, flags=re.I)
+    if m:
+        verdict = m.group(1).upper()
+        default_msg = "Gemini 仲裁判定非阻断/误报，可放行合并" if verdict == "OVERRIDE_OK" else "Gemini 仲裁判定存在真实阻断缺陷，须继续修复"
+        return {"verdict": verdict, "reason": reason or default_msg}
     return {"verdict": "UNAVAILABLE", "reason": f"未识别裁决：{first[:80]}"}
 
 

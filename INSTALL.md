@@ -62,7 +62,7 @@ python3 scripts/setup.py
    - 若都未登录：明确告诉用户运行对应 CLI 登录（如 `agy login` / `codex login` / `claude login`），不要替用户绕过登录。
 3. **验证本地共享记忆**（单机模式无需 SSH）：
    ```bash
-   remember status || python3 ~/.agent-autoloop/bin/remember.py list
+   remember list
    ```
 4. **若用户同意同步多端规则**：
    ```bash
