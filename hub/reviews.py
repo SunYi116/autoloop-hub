@@ -4,12 +4,13 @@ import json
 import re
 import subprocess
 import tempfile
+import hub_config
 import tasks
 from worker import api, command, GH, REPO
 
 COMMAND=re.compile(r'^/autoloop revise ([a-f0-9]{40})\s*\n([\s\S]+)$')
 RESOLVE=re.compile(r'^/autoloop resolve ([a-f0-9]{40})$')
-OWNER='<your-github>'
+OWNER=hub_config.get_owner()
 
 def instruction(item, head):
     if (item.get('user') or {}).get('login')!=OWNER:return None
@@ -155,7 +156,7 @@ def main():
     for task in db.execute("SELECT * FROM tasks WHERE state='review'").fetchall():
         result=json.loads(task['result'])
         url=result.get('pr','')
-        match=re.fullmatch(r'https://github.com/<your-github>/<your-repo>/pull/(\d+)',url)
+        match=re.fullmatch(rf'https://github.com/{re.escape(REPO)}/pull/(\d+)',url)
         if match:
             pr=api('pulls/'+match[1])
             if pr.get('merged_at'):

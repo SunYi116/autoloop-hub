@@ -11,21 +11,23 @@ import tempfile
 import urllib.request
 import uuid
 
-REPO = '<your-github>/<your-repo>'
-REMOTE = '<linux-user>@<linux-host>'
+import hub_config
+
+REPO = hub_config.get_default_repo()
+REMOTE = hub_config.get_remote_ssh()
+GH = hub_config.resolve_cmd('gh', fallback='~/.local/bin/gh')
 CONTEXT = 'isolated-vm-cpu'
 env = dict(os.environ)
-env['PATH'] = os.path.expanduser('~/.local/bin') + ':/usr/bin:/bin:/usr/sbin:/sbin'
 for scheme, proxy in urllib.request.getproxies().items():
     if scheme in ('http', 'https', 'all'):
         env[scheme.upper() + '_PROXY'] = proxy
 env.update(GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_0='credential.helper',
-           GIT_CONFIG_VALUE_0='!$HOME/.local/bin/gh auth git-credential',
-           GIT_CONFIG_KEY_1='core.hooksPath', GIT_CONFIG_VALUE_1='/dev/null',
+           GIT_CONFIG_VALUE_0=f'!{GH} auth git-credential',
+           GIT_CONFIG_KEY_1='core.hooksPath', GIT_CONFIG_VALUE_1=os.devnull,
            GIT_CONFIG_KEY_2='core.fsmonitor', GIT_CONFIG_VALUE_2='false')
 
 def gh(path, body=None):
-    argv = [os.path.expanduser('~/.local/bin/gh'), 'api', f'repos/{REPO}/{path}']
+    argv = [GH, 'api', f'repos/{REPO}/{path}']
     if body is not None:
         argv += ['--method', 'POST', '--input', '-']
     r = sp.run(argv, input=None if body is None else json.dumps(body), env=env,

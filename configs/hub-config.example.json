@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "comment": "中台全局与项目规则配置：复制到 ~/.agent-autoloop/hub-config.json 后按你的仓库与习惯修改；支持 Windows / macOS / Linux。",
+  "owner": "<your-github>",
+  "owner_id": 0,
+  "default_repo": "<your-github>/<your-repo>",
+  "git_author": {
+    "name": "",
+    "email": ""
+  },
+  "hub": {
+    "remote_ssh": "",
+    "dashboard_url": "http://127.0.0.1:13351"
+  },
+  "repos": {
+    "<your-github>/<your-repo>": {
+      "allowed_paths": [
+        "src/**",
+        "tests/**",
+        "docs/**",
+        "configs/**",
+        "scripts/**",
+        "README.md"
+      ],
+      "blocked_paths": [
+        ".env",
+        ".env.*",
+        "*.pem",
+        "*.key",
+        "*.pt",
+        "*.ckpt",
+        "*.safetensors"
+      ],
+      "high_risk_paths": [
+        "src/auth/**",
+        "src/billing/**",
+        "configs/production*.json"
+      ],
+      "forbidden_files": [],
+      "verify_commands": [],
+      "memory_doc": "",
+      "auto_deliver_labels": ["deliver", "autofix"]
+    }
+  }
+}

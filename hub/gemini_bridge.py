@@ -14,7 +14,7 @@ from urllib.error import URLError
 from claude_bridge import HOME, SSH, hub, serve
 
 EVENT = 'internal.gemini.plan'
-RULE = 'Gemini 规划执行 · Mac'
+RULE = 'Gemini 规划执行'
 DIRECTORY = 'gemini-exchange'
 BRIDGE_TIMEOUT = 480
 RECEIPT_BYTES = 285_000  # Reserve space for the ticket's task ID below the 300 KB transport limit.
@@ -212,7 +212,7 @@ def run_gemini(prompt, wait):
 
 
 def exchange_call(action, ticket, payload=None):
-    command = shlex.join(['/usr/bin/python3', os.path.expanduser('~/.agent-autoloop/bin/gemini_bridge.py'), action, ticket])
+    command = shlex.join(['python3', '~/.agent-autoloop/bin/gemini_bridge.py', action, ticket])
     return subprocess.run(SSH + [command], input=payload, capture_output=True,
                           timeout=20, check=True).stdout
 

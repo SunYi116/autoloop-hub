@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 单机/多机自动解耦：
-# - 若配置了 AUTOLOOP_LINUX_SSH，则转发到远程中台节点统一写入并广播；
+# 单机/多机自动解耦（中台支持 Windows / macOS / Linux）：
+# - 若配置了 AUTOLOOP_HUB_SSH（兼容旧变量 AUTOLOOP_LINUX_SSH），则转发到远程中台节点统一写入并广播；
 # - 否则直接在当前机器本地执行 remember.py（单机用户零配置开箱即用）。
-if [ -n "${AUTOLOOP_LINUX_SSH:-}" ]; then
-  exec ssh -o BatchMode=yes "$AUTOLOOP_LINUX_SSH" "python3 ~/.agent-autoloop/bin/remember.py $(printf '%q ' "$@")"
+HUB_SSH="${AUTOLOOP_HUB_SSH:-${AUTOLOOP_LINUX_SSH:-}}"
+if [ -n "$HUB_SSH" ]; then
+  exec ssh -o BatchMode=yes "$HUB_SSH" "python3 ~/.agent-autoloop/bin/remember.py $(printf '%q ' "$@")"
 else
   LOCAL_SCRIPT="${HOME}/.agent-autoloop/bin/remember.py"
   if [ ! -f "$LOCAL_SCRIPT" ]; then
-    echo "未找到 $LOCAL_SCRIPT，请先运行 python3 scripts/setup.py 安装本机组件，或设置 AUTOLOOP_LINUX_SSH 指向远程中台。" >&2
+    echo "未找到 $LOCAL_SCRIPT，请先运行 python3 scripts/setup.py 安装本机组件，或设置 AUTOLOOP_HUB_SSH 指向远程中台。" >&2
     exit 1
   fi
   exec python3 "$LOCAL_SCRIPT" "$@"

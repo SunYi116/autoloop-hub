@@ -12,10 +12,11 @@ import sys
 import tempfile
 import uuid
 
-ROOT = Path(os.environ.get('AUTOLOOP_TASK_HOME', str(Path.home()/'.agent-autoloop/tasks')))
-DEFAULT_REPO = '<your-github>/<your-repo>'
-ROBOCOOP_REPO = '<your-org>/<second-repo>'
-REPOSITORIES = (DEFAULT_REPO, ROBOCOOP_REPO)
+import hub_config
+
+ROOT = Path(os.environ.get('AUTOLOOP_TASK_HOME', str(hub_config.ROOT/'tasks')))
+DEFAULT_REPO = hub_config.get_default_repo()
+REPOSITORIES = tuple(hub_config.get_all_repos())
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()

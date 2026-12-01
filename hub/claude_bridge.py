@@ -1,4 +1,4 @@
-"""Move a pinned RoboCoop development request and its patch over existing SSH."""
+"""Move a pinned development request and its patch over existing SSH (cross-platform)."""
 
 import base64
 import json
@@ -13,9 +13,12 @@ import time
 from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 
-REPO = '<your-org>/<second-repo>'
-EVENT = 'internal.robocoop.claude-develop'
-RULE = 'RoboCoop · Mac Claude 开发'
+import hub_config
+
+REPO = hub_config.get_default_repo()
+ALLOWED_REPOS = tuple(hub_config.get_all_repos())
+EVENT = 'internal.autoloop.claude-develop'
+RULE = 'Remote Claude 开发'
 MODEL = 'claude-opus-5-5'
 EFFORT = 'medium'
 PERMISSION_MODE = 'auto'
@@ -23,9 +26,11 @@ PROFILE = {'model': MODEL, 'effort': EFFORT, 'permission_mode': PERMISSION_MODE}
 LEGACY_PROFILE = {'model': 'claude-sonnet-4-6', 'effort': None, 'permission_mode': 'acceptEdits'}
 MAX_PATCH = 200_000
 MAX_TRANSFER = 300_000
-HOME = Path.home() / '.agent-autoloop'
-SSH = ['/usr/bin/ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-       '-o', 'ConnectTimeout=8', '<linux-user>@<linux-host>']
+HOME = hub_config.ROOT
+REMOTE_SSH = hub_config.get_remote_ssh()
+SSH_BIN = hub_config.resolve_cmd('ssh')
+SSH = [SSH_BIN, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+       '-o', 'ConnectTimeout=8', REMOTE_SSH]
 
 
 class BridgeFailure(RuntimeError):
@@ -88,8 +93,7 @@ def run_remote(root, task, base, prompt, wait=1380):
 
 
 def exchange_call(action, ticket, payload=None):
-    command = shlex.join(['/usr/bin/python3', os.path.expanduser('~/.agent-autoloop/bin/claude_bridge.py'),
-                          action, ticket])
+    command = shlex.join(['python3', '~/.agent-autoloop/bin/claude_bridge.py', action, ticket])
     return subprocess.run(SSH + [command], input=payload, capture_output=True,
                           timeout=20, check=True).stdout
 
@@ -123,15 +127,17 @@ def serve(action, ticket, *, directory='claude-exchange'):
 
 def mac_develop(request):
     base = request['base']
-    if request['repo'] not in (REPO, '<your-github>/<your-repo>') or not re.fullmatch(r'[a-f0-9]{40}', base):
+    if request['repo'] not in ALLOWED_REPOS or not re.fullmatch(r'[a-f0-9]{40}', base):
         raise ValueError('Invalid repository or base')
     # Tickets already issued before the profile change keep their original settings.
     profile = request.get('profile', LEGACY_PROFILE)
     if profile not in (PROFILE, LEGACY_PROFILE):
         raise ValueError('Unexpected development profile')
-    git = ['/usr/bin/git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+    git_bin = hub_config.resolve_cmd('git')
+    gh_bin = hub_config.resolve_cmd('gh')
+    git = [git_bin, '-c', f'core.hooksPath={os.devnull}', '-c', 'core.fsmonitor=false',
            '-c', 'credential.helper=', '-c',
-           'credential.helper=!/opt/homebrew/bin/gh auth git-credential']
+           f'credential.helper=!{gh_bin} auth git-credential']
     env = dict(os.environ, GIT_LFS_SKIP_SMUDGE='1', GIT_TERMINAL_PROMPT='0', GH_PROMPT_DISABLED='1')
 
     def run(args, cwd, timeout=30):
@@ -157,8 +163,8 @@ def mac_develop(request):
         if any(path.name != '.git' for path in repo.iterdir()):
             raise ValueError('Uninitialized workspace contains files; inspect before retry')
         task = request.get('task')
-        if task and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', task):
-            source = ('ssh://<linux-user>@<linux-host>$HOME/.agent-autoloop/tasks/work/'
+        if task and REMOTE_SSH and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', task):
+            source = (f'ssh://{REMOTE_SSH}/~/.agent-autoloop/tasks/work/'
                       + task + '/repo')
             env['GIT_SSH_COMMAND'] = shlex.join(SSH[:-1])
         else:

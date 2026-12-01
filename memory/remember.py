@@ -2,9 +2,9 @@
 """通用跨机记忆管理工具（增 / 查 / 改 / 删 + 自动三机发布）。
 
 记忆是动态演进的认知（不是一成不变的硬规则），可随时新增、就地修改或删除过期条目：
-  remember.py list [profile|example-repo|...]
+  remember.py list [profile|project|...]
   remember.py profile "新偏好/习惯"
-  remember.py project "新需求/项目信息" [--doc example-repo]
+  remember.py project "新需求/项目信息" [--doc project]
   remember.py update <doc> <行号或旧关键词> "新内容"
   remember.py delete <doc> <行号或旧关键词>
   remember.py sync
@@ -142,7 +142,7 @@ def main() -> int:
 
     p_proj = sub.add_parser("project", help="新增需求、新信息或项目结论")
     p_proj.add_argument("text")
-    p_proj.add_argument("--doc", default="example-repo")
+    p_proj.add_argument("--doc", default="project")
 
     p_upd = sub.add_parser("update", help="就地修改某条旧记忆（按行号或唯一关键词）并同步三机")
     p_upd.add_argument("doc")

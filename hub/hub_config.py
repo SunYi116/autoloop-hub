@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Cross-platform hub configuration & OS compatibility layer (Windows / macOS / Linux).
+
+Decouples:
+1. Personal repositories, scope allowlists/blocklists, high-risk review paths, and redline guards
+   via ~/.agent-autoloop/hub-config.json (see configs/hub-config.example.json).
+2. Operating system differences (file locking, CLI path resolution, temp directories).
+"""
+from __future__ import annotations
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import sys
+import tempfile
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+HOME = Path.home()
+ROOT = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (HOME / ".agent-autoloop")).expanduser()
+HUB_CONFIG_PATH = ROOT / "hub-config.json"
+
+
+def load_hub_config() -> dict:
+    if HUB_CONFIG_PATH.exists():
+        try:
+            data = json.loads(HUB_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {}
+
+
+def get_owner() -> str:
+    cfg = load_hub_config()
+    return os.environ.get("AUTOLOOP_GITHUB_OWNER") or cfg.get("owner") or "<your-github>"
+
+
+def get_owner_id() -> int:
+    env_val = os.environ.get("AUTOLOOP_OWNER_ID")
+    if env_val and env_val.isdigit():
+        return int(env_val)
+    cfg = load_hub_config()
+    try:
+        return int(cfg.get("owner_id", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def get_default_repo() -> str:
+    cfg = load_hub_config()
+    return os.environ.get("AUTOLOOP_DEFAULT_REPO") or cfg.get("default_repo") or f"{get_owner()}/<your-repo>"
+
+
+def get_all_repos() -> list[str]:
+    cfg = load_hub_config()
+    repos = list((cfg.get("repos") or {}).keys())
+    default_repo = get_default_repo()
+    if default_repo and default_repo not in repos:
+        repos.insert(0, default_repo)
+    return repos
+
+
+def get_repo_policy(repo: str | None = None) -> dict:
+    cfg = load_hub_config()
+    target = repo or get_default_repo()
+    repos = cfg.get("repos") or {}
+    policy = dict(repos.get(target) or {})
+    policy.setdefault("allowed_paths", ["**"])
+    policy.setdefault("blocked_paths", [".env", ".env.*", "*.pem", "*.key", "*.pt", "*.ckpt", "*.safetensors"])
+    policy.setdefault("high_risk_paths", [])
+    policy.setdefault("forbidden_files", [])
+    policy.setdefault("verify_commands", [])
+    policy.setdefault("memory_doc", "")
+    policy.setdefault("auto_deliver_labels", ["deliver", "autofix"])
+    return policy
+
+
+def get_git_author() -> tuple[str, str]:
+    cfg = load_hub_config()
+    author = cfg.get("git_author") or {}
+    name = os.environ.get("AUTOLOOP_GIT_NAME") or author.get("name") or ""
+    email = os.environ.get("AUTOLOOP_GIT_EMAIL") or author.get("email") or ""
+    return name, email
+
+
+def get_remote_ssh() -> str:
+    cfg = load_hub_config()
+    hub = cfg.get("hub") or {}
+    return (
+        os.environ.get("AUTOLOOP_HUB_SSH")
+        or os.environ.get("AUTOLOOP_LINUX_SSH")
+        or hub.get("remote_ssh")
+        or ""
+    )
+
+
+def resolve_cmd(name: str, env_var: str | None = None, fallback: str | None = None) -> str:
+    if env_var and os.environ.get(env_var):
+        return os.path.expanduser(os.path.expandvars(os.environ[env_var]))
+    if name == "python3":
+        return sys.executable
+    found = shutil.which(name)
+    if found:
+        return found
+    if fallback:
+        return os.path.expanduser(os.path.expandvars(fallback))
+    return name
+
+
+def temp_dir() -> Path:
+    return Path(tempfile.gettempdir())
+
+
+def acquire_lock(fp, blocking: bool = False) -> None:
+    """Cross-platform exclusive file lock (fcntl on macOS/Linux, msvcrt on Windows).
+
+    Raises BlockingIOError when blocking=False and the lock is already held.
+    """
+    if fcntl is not None:
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fp, flags)
+        return
+    if msvcrt is not None:
+        fp.seek(0)
+        mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+        try:
+            msvcrt.locking(fp.fileno(), mode, 1)
+        except OSError as exc:
+            raise BlockingIOError(str(exc)) from exc
+
+
+def release_lock(fp) -> None:
+    if fcntl is not None:
+        try:
+            fcntl.flock(fp, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    elif msvcrt is not None:
+        try:
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+
+
+@contextmanager
+def file_lock(path: Path, blocking: bool = False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as fp:
+        acquire_lock(fp, blocking=blocking)
+        try:
+            yield fp
+        finally:
+            release_lock(fp)
+
+
+def os_family() -> str:
+    return platform.system().lower()

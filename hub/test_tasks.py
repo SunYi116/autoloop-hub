@@ -209,33 +209,21 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(handoff['result']['vm'],'vm-fixture')
 
 
-    def test_vla_phase_bc_scope_allows_bench_and_blocks_frozen_contracts(self):
+    def test_repo_policy_scope_allowlist_and_blocklist(self):
         import autofix
         import fnmatch
         allowed_cases = [
-            'src/vla_adapter/phase_b.py',
-            'bench/closed_loop/phase_b.py',
-            'bench/closed_loop/phase_c_smoke.py',
-            'bench/training/phase_b_inner_loop.py',
-            'bin/run_phase_c_val_smoke.sh',
-            'configs/training/scale_up_phaseB_v1.json',
-            'configs/templates/phaseC_smoke_resources.example.json',
-            'results/scale_up_v1/inner_loop/ledger.csv',
-            'results/scale_up_v1/final_test/phase_c_admission.json',
-            'results/scale_up_v1/final_test/README.md',
-            'docs/phaseC-val-smoke.md',
-            'tests/test_phase_c_smoke.py',
+            'src/app.py',
+            'tests/test_app.py',
+            'docs/guide.md',
+            'README.md',
         ]
         denied_cases = [
-            'scripts/summarize.py',
-            'configs/scale_up_v1.json',
-            'configs/acceptance_goals_v1.json',
-            'results/closed_loop/r43/episodes.csv',
-            'results/scale_up_v1/inner_loop/update-003000.pt',
-            'ops/delivery.json',
-            '.github/workflows/cpu.yml',
-            'AGENTS.md',
-            '.local/machines.json',
+            '.env',
+            '.env.local',
+            'secrets.pem',
+            'model.pt',
+            'weights.safetensors',
         ]
         for path in allowed_cases:
             self.assertTrue(worker.path_allowed(tasks.DEFAULT_REPO, path), path)

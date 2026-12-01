@@ -1,19 +1,19 @@
 """Claim and complete only planning tasks in the existing ledger."""
 from contextlib import closing
-import fcntl
 import json
 import os
 from pathlib import Path
 import subprocess
 
 import gemini_bridge
+import hub_config
 import tasks
 import telemetry
 
 ISSUES = {
     'quota': 'Gemini 暂时没有可用额度。额度恢复后可以重试。',
-    'login': 'Mac 上的 Antigravity 需要重新登录。登录后可以重试。',
-    'worker': 'Mac 没有按时回传规划。检查 Mac 是否在线，再重试。',
+    'login': 'Antigravity 需要重新登录。登录后可以重试。',
+    'worker': '规划节点没有按时回传规划。检查节点是否在线，再重试。',
     'format': 'Gemini 的规划没有按格式返回。可以重试一次。',
     'interrupted': '上轮规划中断，任务已留在台账。确认后可以重试。',
     'input': '任务资料超过一次规划可处理的长度。请缩小范围。',
@@ -178,9 +178,9 @@ def run_queue(db):
 
 
 def main():
-    with closing(tasks.connect()) as db, (tasks.ROOT/'worker.lock').open('a') as lock:
+    with closing(tasks.connect()) as db, (tasks.ROOT/'worker.lock').open('a+b') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            hub_config.acquire_lock(lock, blocking=False)
         except BlockingIOError:
             print('任务领取器正在运行。')
             return

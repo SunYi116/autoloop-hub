@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Linux Hub 本机直连 Gemini 仲裁器（直接调用 $HOME/.local/bin/agy，避免跨机 worker 不可用）。"""
+"""跨平台本机直连 Gemini 仲裁器（支持 Windows / macOS / Linux，自动解析 agy 路径）。"""
+from __future__ import annotations
 import json
 import os
 import subprocess
 import sys
 
-AGY = "$HOME/.local/bin/agy"
+import hub_config
+
+AGY = hub_config.resolve_cmd("agy", env_var="AUTOLOOP_AGY_BIN", fallback="~/.local/bin/agy")
 
 
 def arbitrate(prompt: str, timeout: int = 75) -> dict:
@@ -33,7 +36,6 @@ def arbitrate(prompt: str, timeout: int = 75) -> dict:
         return {"verdict": "OVERRIDE_OK", "reason": reason or "Gemini 仲裁判定非阻断/误报，可放行合并"}
     if "MUST_FIX" in first:
         return {"verdict": "MUST_FIX", "reason": reason or "Gemini 仲裁判定存在真实阻断缺陷，须继续修复"}
-    # Fallback scan first 3 lines in case of markdown fence
     head_txt = "\n".join(lines[:3]).upper()
     if "OVERRIDE_OK" in head_txt:
         return {"verdict": "OVERRIDE_OK", "reason": " ".join(lines)[:140]}

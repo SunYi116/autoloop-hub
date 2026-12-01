@@ -1,13 +1,26 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createIO } from "../app/plugins/delivery/github.ts";
 import { deliver, DeliveryRefusal, DeliverySuperseded, disableAuto, status, type DeliveryIO } from "../app/plugins/delivery/delivery.ts";
 import { deliveryReceipt, question, receiptBlock, subjectNumber } from "../app/plugins/delivery/input.ts";
 import { ledger, OWNER } from "../app/plugins/delivery/review-ledger.ts";
 
-const repo = "<your-github>/<your-repo>";
+function loadHubConfig(): any {
+  const root = process.env.AUTOLOOP_HUB_HOME || join(homedir(), ".agent-autoloop");
+  const cfgPath = join(root, "hub-config.json");
+  if (existsSync(cfgPath)) {
+    try { return JSON.parse(readFileSync(cfgPath, "utf8")); } catch {}
+  }
+  return {};
+}
+const hubCfg = loadHubConfig();
+const repo: string = process.env.AUTOLOOP_DEFAULT_REPO || hubCfg.default_repo || "<your-github>/<your-repo>";
+const repoOwner: string = process.env.AUTOLOOP_GITHUB_OWNER || hubCfg.owner || repo.split("/")[0] || "<your-github>";
+const trustedOwnerId: number = Number(process.env.AUTOLOOP_OWNER_ID || hubCfg.owner_id || 0);
+const repoPolicy: any = (hubCfg.repos && hubCfg.repos[repo]) || {};
+const pythonCmd: string = process.env.AUTOLOOP_PYTHON || (process.platform === "win32" ? "python" : "python3");
 type Context = Parameters<typeof subjectNumber>[1] & { answers?: unknown[] };
 const has = (issue: any, label: string) => (issue.labels ?? []).some((item: any) => item.name === label);
 
@@ -36,13 +49,15 @@ function askGeminiArbiter(number: number, prTitle: string, head: string, items: 
     "请按标准 JSON 报告格式返回，report 第 1 行必须严格为 VERDICT: OVERRIDE_OK 或 VERDICT: MUST_FIX，第 2 行起用不超过 100 字中文说明理由。",
   ].join("\n");
   const py = [
-    "import json, sys",
-    "sys.path.insert(0, '$HOME/.agent-autoloop/bin')",
+    "import json, os, sys, tempfile",
+    "from pathlib import Path",
+    "root = Path(os.environ.get('AUTOLOOP_HUB_HOME') or (Path.home() / '.agent-autoloop'))",
+    "sys.path.insert(0, str(root / 'bin'))",
     "import gemini_bridge",
-    "from pathlib import Path; data = gemini_bridge.plan(sys.argv[1], sys.argv[2], diagnostics=Path('/tmp/' + sys.argv[1] + '.diag.json'), timeout=90)",
+    "data = gemini_bridge.plan(sys.argv[1], sys.argv[2], diagnostics=Path(tempfile.gettempdir()) / (sys.argv[1] + '.diag.json'), timeout=90)",
     "print(json.dumps(data, ensure_ascii=False))",
   ].join("; ");
-  const res = spawnSync("python3", ["-c", py, `pr-${number}-arbiter`, prompt], { encoding: "utf8", timeout: 105_000 });
+  const res = spawnSync(pythonCmd, ["-c", py, `pr-${number}-arbiter`, prompt], { encoding: "utf8", timeout: 105_000 });
   if (res.status !== 0 || !res.stdout?.trim()) {
     return { verdict: "UNAVAILABLE", reason: (res.stderr || "gemini_bridge failed").trim().slice(0, 160) };
   }
@@ -87,7 +102,7 @@ export function extractUnhandledTitles(body: string | null | undefined, limit = 
 function repair(number: number, pr: any, findings: { title: string; text: string }[], kind: string,
                 head: string, vmRun?: string) {
   if (pr.head.sha !== head || pr.base.ref !== "main" || !has(pr, "deliver") || !has(pr, "autofix") ||
-      pr.state !== "open" || pr.head.repo?.full_name !== repo || pr.user.login !== "<your-github>") return null;
+      pr.state !== "open" || pr.head.repo?.full_name !== repo || pr.user.login !== repoOwner) return null;
   const subject = `${repo}#${number}`;
   const detail = JSON.stringify({ repo, number, head, kind, findings, ...(vmRun ? { vmRun } : {}) });
   if (Buffer.byteLength(detail) > 16000) throw new Error("修复资料过长，需要本人缩小范围");
@@ -104,17 +119,11 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
   const number = subjectNumber(repo, context);
   const rawApi = io.api;
   const merge = io.merge;
-  const TRUSTED_OWNER_IDS = [0]; // <your-github>
-  // 红线/防泄漏/合同文件升档 xhigh，普通文件默认 high（节省 30%-50% Codex 审查额度）
-  const XHIGH_REDLINE_PATHS = [
-    "configs/**",
-    "src/vla_adapter/libero.py",
-    "src/vla_adapter/data_roles.py",
-    "src/vla_adapter/target_shift.py",
-    "src/vla_adapter/phase_c_*.py",
-    "bench/closed_loop/phase_c_*.py",
-    "scripts/check.py",
-  ];
+  const TRUSTED_OWNER_IDS = trustedOwnerId > 0 ? [trustedOwnerId] : [];
+  // 高危路径从 ~/.agent-autoloop/hub-config.json 的 repos[repo].high_risk_paths 读取，升档 xhigh，普通文件默认 high
+  const XHIGH_REDLINE_PATHS: string[] = Array.isArray(repoPolicy.high_risk_paths)
+    ? repoPolicy.high_risk_paths
+    : [];
   const withTrusted = (config: any) => {
     const rawReview = config?.review ?? {};
     const agents = Array.isArray(rawReview.agents)

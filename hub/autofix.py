@@ -1,6 +1,5 @@
-#!/usr/bin/python3
-"""Trusted coordinator: model edits a dedicated checkout; tests run in a KVM guest; only coordinator pushes."""
-import fcntl
+#!/usr/bin/env python3
+"""Trusted coordinator: model edits a dedicated checkout; tests run isolated; only coordinator pushes (Windows/macOS/Linux)."""
 import shutil
 import fnmatch
 import inspect
@@ -13,21 +12,26 @@ import tempfile
 import urllib.request
 import uuid
 
+import hub_config
 import shared_memory
 
-ROOT=Path.home() / '.agent-autoloop'
-REPO='<your-github>/<your-repo>'
-CODEX=Path.home() / '.local/bin/codex'
-env=dict(os.environ)
-env['PATH']=os.path.expanduser('~/.local/bin') + ':/usr/bin:/bin:/usr/sbin:/sbin'
-env['GIT_CONFIG_GLOBAL']='/dev/null'
-env['GIT_CONFIG_NOSYSTEM']='1'
-for scheme,proxy in urllib.request.getproxies().items():
-    if scheme in ('http','https','all'):env[scheme.upper()+'_PROXY']=proxy
-GIT=['git','-c','credential.helper=!$HOME/.local/bin/gh auth git-credential','-c','core.hooksPath=/dev/null',
-     '-c','core.fsmonitor=false','-c','core.attributesFile=/dev/null','-c','commit.gpgsign=false']
-ALLOWED=['docs/*.md','docs/**/*.md','src/**','bench/**','bin/*.sh','bin/**/*.sh','tests/**','scripts/**','configs/templates/**','configs/training/**','results/scale_up_v1/*.md','results/scale_up_v1/*.json','results/scale_up_v1/*.csv','results/scale_up_v1/**/*.md','results/scale_up_v1/**/*.json','results/scale_up_v1/**/*.csv','results/v2_p0/*.md','results/v2_p0/*.json','results/v2_p0/*.csv','results/v2_p0/**/*.md','results/v2_p0/**/*.json','results/v2_p0/**/*.csv','results/v2_p1/*.md','results/v2_p1/*.json','results/v2_p1/*.csv','results/v2_p1/**/*.md','results/v2_p1/**/*.json','results/v2_p1/**/*.csv','README.md','PROJECT_CONTEXT.md','EXPERIMENT_PLAN.md']
-DENIED=['scripts/summarize.py','configs/scale_up_v1.json','configs/acceptance_goals_v1.json','results/closed_loop/**','ops/**','.github/**','AGENTS.md','.local/**']
+ROOT = hub_config.ROOT
+REPO = hub_config.get_default_repo()
+OWNER = hub_config.get_owner()
+GH = hub_config.resolve_cmd('gh', fallback='~/.local/bin/gh')
+GIT_BIN = hub_config.resolve_cmd('git')
+CODEX = Path(hub_config.resolve_cmd('codex', fallback='~/.local/bin/codex'))
+env = dict(os.environ)
+env['GIT_CONFIG_GLOBAL'] = os.devnull
+env['GIT_CONFIG_NOSYSTEM'] = '1'
+for scheme, proxy in urllib.request.getproxies().items():
+    if scheme in ('http', 'https', 'all'):
+        env[scheme.upper() + '_PROXY'] = proxy
+GIT = [GIT_BIN, '-c', f'credential.helper=!{GH} auth git-credential', '-c', f'core.hooksPath={os.devnull}',
+       '-c', 'core.fsmonitor=false', '-c', f'core.attributesFile={os.devnull}', '-c', 'commit.gpgsign=false']
+_POLICY = hub_config.get_repo_policy(REPO)
+ALLOWED = _POLICY['allowed_paths']
+DENIED = _POLICY['blocked_paths']
 
 def cmd(args,cwd=None,*,strip=True,text=True,**kw):
     output=sp.run([str(x) for x in args],cwd=cwd,env=env,text=text,capture_output=True,timeout=120,check=True,**kw).stdout
@@ -160,13 +164,13 @@ def main():
         # An event for another target never inherits this card's decision or additional budget.
         answer=None;about=None
     folder=ROOT/'repairs'/str(number);folder.mkdir(parents=True,exist_ok=True);folder.chmod(0o700)
-    with (folder/'lock').open('w') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    with (folder/'lock').open('a+b') as lock:
+        hub_config.acquire_lock(lock, blocking=False)
         ledger=folder/'history.json';history=json.loads(ledger.read_text()) if ledger.exists() else {'turns':0,'pushes':[]}
         pr=gh(f'pulls/{number}')
         if pr['head']['sha']!=expected:
             receipt('修复事件已过期，当前 PR 提交已变化，未覆盖新提交。');return
-        if pr['state']!='open' or pr['head']['repo']['full_name']!=REPO or pr['base']['ref']!='main' or pr['user']['login']!='<your-github>' or not {'deliver','autofix'}.issubset({l['name'] for l in pr['labels']}):
+        if pr['state']!='open' or pr['head']['repo']['full_name']!=REPO or pr['base']['ref']!='main' or pr['user']['login']!=OWNER or not {'deliver','autofix'}.issubset({l['name'] for l in pr['labels']}):
             receipt('当前 PR 不满足自动修复范围，未修改。');return
         if answer and answer.get('choice')==0:
             stopped=history.setdefault('stopped_heads',[])

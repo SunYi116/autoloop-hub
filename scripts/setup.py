@@ -212,6 +212,11 @@ def install_all(env: dict, force_config: bool) -> None:
         shutil.copy2(REPO_ROOT / "configs" / "shared-rules.example.md", rules_path)
         print(f"[OK] created {rules_path} (可按个人习惯编辑后运行 sync_agent_rules.py)")
 
+    hub_cfg_path = AUTOLOOP_DIR / "hub-config.json"
+    if not hub_cfg_path.exists():
+        shutil.copy2(REPO_ROOT / "configs" / "hub-config.example.json", hub_cfg_path)
+        print(f"[OK] created {hub_cfg_path} (仓库白名单、高危审查路径与合入核实命令均在此配置)")
+
     if not env["in_path"]:
         print(f"\n[提示] 请将 {LOCAL_BIN} 加入 PATH，然后运行：collab-dispatch status")
     else:

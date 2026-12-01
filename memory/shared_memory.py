@@ -12,12 +12,24 @@ import tempfile
 HOME = Path.home()
 ROOT = HOME/'.agent-autoloop'
 CACHE = ROOT/'memory/current.json'
-BASE_DOCUMENTS = ('profile', 'resources', 'example-repo', 'second-repo')
+def _load_project_map():
+    cfg_path = ROOT / 'hub-config.json'
+    mapping = {}
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            for repo_name, pol in (cfg.get('repos') or {}).items():
+                doc = (pol or {}).get('memory_doc', '')
+                if doc:
+                    mapping[repo_name] = Path(doc).stem
+        except (OSError, json.JSONDecodeError):
+            pass
+    return mapping
+
+
+PROJECTS = _load_project_map()
+BASE_DOCUMENTS = tuple(dict.fromkeys(('profile', 'resources', 'project', *PROJECTS.values())))
 DOCUMENTS = BASE_DOCUMENTS + ('workflow',)
-PROJECTS = {
-    '<your-github>/<your-repo>': 'example-repo',
-    '<your-org>/<second-repo>': 'second-repo',
-}
 START = '<!-- autoloop-shared-memory:start -->'
 END = '<!-- autoloop-shared-memory:end -->'
 SECRET = re.compile(r'-----BEGIN [^-]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-ant-|sk-proj-)\S+|Authorization:\s*Bearer\s+\S+', re.I)

@@ -35,4 +35,4 @@ codex-worker --mode debug --cwd <repo> "<排错目标>"
 ```
 
 ## 3. 维护提醒
-- Mac 系统默认 `python3` 为 3.9，维护 `~/.agent-autoloop/bin/collab/` 下脚本时务必保留 `from __future__ import annotations`。
+- 维护 `~/.agent-autoloop/bin/collab/` 下脚本时请保留 `from __future__ import annotations`，确保兼容 Python 3.9+（macOS / Linux / Windows）。

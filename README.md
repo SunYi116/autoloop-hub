@@ -27,10 +27,10 @@
 
 | 解耦维度 | 你可能的情况 | 本仓库如何自动适配 |
 | :--- | :--- | :--- |
-| **操作系统** | macOS / Linux / Windows / WSL2 | `scripts/setup.py` 纯 Python 标准库跨平台安装；所有 CLI 路径支持环境变量、`~` 和 `PATH` 自动解析，不再写死某一台电脑的绝对路径 |
-| **机器拓扑** | **单机模式**（只有 1 台笔记本）<br>**多机模式**（主力机 + 24h 常驻中台） | `remember` 未配置 `AUTOLOOP_LINUX_SSH` 时自动走本地模式；`publish_shared_memory.py` 未配置 `~/.agent-autoloop/nodes.json` 时自动只更新本机，**单机零报错** |
-| **已装模型** | 任意 1/2/3 家订阅组合 | 自动扫描 `PATH` 与常见目录（含 macOS ChatGPT.app 内置 Codex、`~/.local/bin`、Homebrew、npm 全局目录），生成专属本机的 `collab-config.json` |
-| **个人规则** | 每个人习惯、项目和 Agent 工具不同 | 规则抽离为 `~/.agent-autoloop/shared-rules.md`；`sync_agent_rules.py` 默认**只同步本机已安装工具**的配置文件，不强行建空目录 |
+| **操作系统（客户端 & 中台）** | **Windows / macOS / Linux / WSL2**<br>（中台不限 Linux，三端都能当主控机） | `scripts/setup.py` 纯 Python 跨平台安装；`hub/hub_config.py` 统一封装跨平台文件锁（POSIX `fcntl` / Windows `msvcrt`）、`PATH` 解析与系统临时目录，零硬编码路径 |
+| **机器拓扑** | **单机模式**（只有 1 台主力机）<br>**多机模式**（主力机 + 任意系统常驻中台） | `remember` 未配置 `AUTOLOOP_HUB_SSH` 时自动走本地模式；`publish_shared_memory.py` 未配置 `~/.agent-autoloop/nodes.json` 时自动只更新本机，**单机零报错** |
+| **个人代码仓库与规则** | 每个人仓库路径、高危文件、测试命令不同 | 全部抽离至 `~/.agent-autoloop/hub-config.json`（`allowed_paths` / `blocked_paths` / `high_risk_paths` / `forbidden_files` / `verify_commands`），代码里零个人项目硬编码 |
+| **已装模型与 Agent** | 任意 1/2/3 家订阅组合 | 自动扫描 `PATH` 与常见目录生成 `collab-config.json`；`sync_agent_rules.py` 默认只同步本机已安装工具的配置文件，不强行建空目录 |
 
 ---
 
@@ -117,12 +117,12 @@ remember project add my-app "后端测试统一用 pytest -q，禁止跳过集�
 remember list
 ```
 - **单机用户**：直接读写本机记忆，零额外依赖。
-- **多机用户**：设置环境变量 `AUTOLOOP_LINUX_SSH=user@your-hub` 并在中台配置 `~/.agent-autoloop/nodes.json`，一条命令自动广播同步到所有登记设备。
+- **多机用户**：设置环境变量 `AUTOLOOP_HUB_SSH=user@your-hub`（Windows OpenSSH / macOS / Linux 均可）并在中台配置 `~/.agent-autoloop/nodes.json`，一条命令自动广播同步到所有登记设备。
 
-### 场景 4：进阶 24 小时常驻自动化中台（可选）
-如果你有一台常驻 Linux / MacMini / 云服务器，可搭配开源内核 [`KKKKhazix/agent-autoloop`](https://github.com/KKKKhazix/agent-autoloop) 与本仓库 `hub/` 目录中的脚本，搭建完整的无人值守闭环：
-- **事件驱动**：GitHub Issue/PR、定时巡检自动触发，无新事件零 Token 消耗；
-- **PR 自动交付**：Codex 分级审查 → 退回自动修复（`autofix.py`）→ 僵局由 Gemini 跨模型仲裁（`gemini_arbiter.py`）→ 合入后线上回查核实（`post_merge_verify.py`）；
+### 场景 4：进阶 24 小时常驻自动化中台（Windows / macOS / Linux 全适配，可选）
+无论你用的是 **Windows 电脑、Mac Mini 还是 Linux 服务器**，都可以搭配开源内核 [`KKKKhazix/agent-autoloop`](https://github.com/KKKKhazix/agent-autoloop) 与本仓库 `hub/` 脚本，在 `~/.agent-autoloop/hub-config.json` 里填上你自己的仓库与规则，即可跑通无人值守闭环：
+- **事件驱动**：GitHub Issue/PR、定时巡检（Windows 任务计划程序 / macOS `launchd` / Linux `cron` 均可）自动触发，无新事件零 Token 消耗；
+- **PR 自动交付**：Codex 分级审查（命中 `high_risk_paths` 自动升档 `xhigh`）→ 退回自动修复（`autofix.py`）→ 僵局由 Gemini 跨模型仲裁（`gemini_arbiter.py`）→ 合入后自动跑 `verify_commands` 核实（`post_merge_verify.py`）；
 - **安全护栏**：有界重试、额度耗尽自动挂起并在刷新后恢复（`cron_quota_resume.py`），绝不无限烧钱死循环。
 
 ---
@@ -144,11 +144,14 @@ autoloop-hub/
 │   ├── publish_shared_memory.py # 本地发布 + 按 nodes.json 可选多机广播
 │   ├── sync_agent_rules.py      # 多端规则同步（自动按本机已装 Agent 筛选）
 │   └── shared-memory-windows.ps1
-├── hub/                         # 进阶：常驻中台自动化脚本（PR/审查/修复/仲裁/巡检）
-├── configs/                     # 脱敏配置模板（复制后按本机环境填写）
+├── hub/                         # 进阶：全平台中台自动化脚本（Windows / macOS / Linux）
+│   ├── hub_config.py            # 统一读取 hub-config.json + 跨平台文件锁与路径解析
+│   └── ...                      # 任务调度、PR 审查/修复、Gemini 仲裁、合入核实、额度恢复
+├── configs/                     # 脱敏配置模板（复制后按本机环境与项目填写）
 │   ├── collab-config.example.json
-│   ├── shared-rules.example.md
-│   ├── nodes.example.json
+│   ├── hub-config.example.json  # 个人仓库、白名单、高危审查路径、合入核实命令
+│   ├── shared-rules.example.md  # 多端共享规则与先问清单模板
+│   ├── nodes.example.json       # 可选：多机同步节点清单
 │   └── hub-env.example.env
 ├── skills/                      # 可直接导入 Agent 的技能说明（SOP）
 │   ├── multi-model-collab/SKILL.md

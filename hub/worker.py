@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Single-consumer task worker. Models edit locally; fixed code validates and publishes."""
 from contextlib import closing
-import fcntl
 import fnmatch
 import json
 import os
@@ -15,73 +14,34 @@ import time
 
 import claude_bridge
 import gemini_bridge
+import hub_config
 import receipt_triage
 import shared_memory
 import tasks
 import telemetry
 
 HOME = Path.home()
-GH = HOME/'.local/bin/gh'
-CODEX = HOME/'.local/bin/codex'
+GH = Path(hub_config.resolve_cmd('gh', fallback='~/.local/bin/gh'))
+CODEX = Path(hub_config.resolve_cmd('codex', fallback='~/.local/bin/codex'))
+GIT_BIN = hub_config.resolve_cmd('git')
 TASK_MODEL = 'gpt-6.2-sol'
 MODEL_TIMEOUT = 900
 MODEL_RETRY_TIMEOUT = 600
 REPO = tasks.DEFAULT_REPO
-GIT = ['git','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','core.attributesFile=/dev/null',
-       '-c','credential.helper=!'+str(GH)+' auth git-credential']
-ALLOWED = {
-    REPO: [
-        'src/**', 'bench/**', 'bin/*.sh', 'bin/**/*.sh',
-        'tests/**', 'scripts/**',
-        'configs/templates/**', 'configs/training/**',
-        'docs/*.md', 'docs/**/*.md',
-        'results/scale_up_v1/*.md', 'results/scale_up_v1/*.json', 'results/scale_up_v1/*.csv', 'results/scale_up_v1/**/*.md', 'results/scale_up_v1/**/*.json', 'results/scale_up_v1/**/*.csv',
-        'results/v2_p0/*.md', 'results/v2_p0/*.json', 'results/v2_p0/*.csv', 'results/v2_p0/**/*.md', 'results/v2_p0/**/*.json', 'results/v2_p0/**/*.csv',
-        'results/v2_p1/*.md', 'results/v2_p1/*.json', 'results/v2_p1/*.csv', 'results/v2_p1/**/*.md', 'results/v2_p1/**/*.json', 'results/v2_p1/**/*.csv',
-        'README.md', 'PROJECT_CONTEXT.md', 'EXPERIMENT_PLAN.md',
-    ],
-    tasks.ROBOCOOP_REPO: ['bench/**', 'lib/**', 'tests/**', 'scripts/**', 'docs/*.md', 'docs/**/*.md'],
-}
-DENIED = {
-    REPO: [
-        'scripts/summarize.py',
-        'configs/scale_up_v1.json',
-        'configs/acceptance_goals_v1.json',
-        'results/closed_loop/**',
-        'ops/**', '.github/**', 'AGENTS.md', '.local/**',
-    ],
-    tasks.ROBOCOOP_REPO: ['scripts/summarize.py', 'bench/ablation/summary.py'],
-}
-
-WAN_TASKS = ('wan-8ed919e7-1-link', 'wan-8ed919e7-2-shaping', 'wan-8ed919e7-3-evidence')
-WAN_README_LINE = '- [WAN 模拟与链路排查](docs/wan-emulation.md)'.encode('utf-8')
-WAN_NEXT = {
-    WAN_TASKS[0]: '链路排查草稿已交付。双容器整形由第 2 段独立实现。',
-    WAN_TASKS[1]: '双容器整形草稿已交付。路径核验、smoke 计划和说明由第 3 段独立实现。',
-    WAN_TASKS[2]: '三段各有独立台账记录。验收时核对各草稿及组合后的使用说明。',
-}
+GIT = [GIT_BIN, '-c', f'core.hooksPath={os.devnull}', '-c', 'core.fsmonitor=false',
+       '-c', f'core.attributesFile={os.devnull}',
+       '-c', f'credential.helper=!{GH} auth git-credential']
 
 
-def wan_task(task, identity):
-    return task.get('repo') == tasks.ROBOCOOP_REPO and task.get('id') == identity
+def _repo_rules(repo):
+    policy = hub_config.get_repo_policy(repo)
+    return policy['allowed_paths'], policy['blocked_paths']
 
 
 def path_allowed(repo, path, task=None):
-    if path == 'README.md' and task and wan_task(task, WAN_TASKS[2]):
-        return True
-    return (any(fnmatch.fnmatch(path, rule) for rule in ALLOWED[repo])
-            and not any(fnmatch.fnmatch(path, rule) for rule in DENIED[repo]))
-
-
-def _verify_allowlist_invariants():
-    assert path_allowed(REPO, 'results/v2_p0/p0_3_summary.json')
-    assert path_allowed(REPO, 'results/v2_p0/README.md')
-    assert path_allowed(REPO, 'results/v2_p1/summary.json')
-    assert path_allowed(REPO, 'README.md')
-    assert not path_allowed(REPO, 'configs/scale_up_v1.json')
-    assert not path_allowed(REPO, 'scripts/summarize.py')
-
-_verify_allowlist_invariants()
+    allowed, blocked = _repo_rules(repo)
+    return (any(fnmatch.fnmatch(path, rule) for rule in allowed)
+            and not any(fnmatch.fnmatch(path, rule) for rule in blocked))
 
 
 def readme_link_only(folder, before):
@@ -120,7 +80,7 @@ def api(path, repo=REPO):
             time.sleep(3)
 
 def create_draft(repo, branch, title, body, query):
-    # For example-repo, open ready PR directly with deliver + autofix labels for hands-free auto-delivery.
+    # For default repo, open ready PR directly with deliver + autofix labels for hands-free auto-delivery.
     if repo == REPO:
         argv = [GH,'pr','create','--repo',repo,'--base','main','--head',branch,
                 '--title',title,'--body-file',str(body),'--label','deliver','--label','autofix']
@@ -472,15 +432,11 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
                      'Do not change files, run project code, install dependencies or access credentials. '
                      'Return a plan with source references and concrete verification steps.')
     if develop:
-        if repo==tasks.ROBOCOOP_REPO:
-            project=('Read README.md, relevant project instructions and the target middleware README. '
-                     'Edit only bench, lib, tests, scripts, or Markdown in docs. Preserve experimental evidence, '
-                     'results, configs, top-level README and the protected summary scripts.')
-        else:
-            project=('Read project AGENTS.md and its required context first. '
-                     'Editable path globs (exact allowlist): ' + ', '.join(ALLOWED[REPO]) + '. '
-                     'Forbidden path globs (exact denylist): ' + ', '.join(DENIED[REPO]) + '. '
-                     'Never add configs/main_contract.json, never touch sealed test split, and never write private IPs, private hostnames, credentials, or local absolute paths into the repo.')
+        allowed_globs, blocked_globs = _repo_rules(repo)
+        project=('Read project README.md / AGENTS.md and its required context first. '
+                 'Editable path globs (exact allowlist): ' + ', '.join(allowed_globs) + '. '
+                 'Forbidden path globs (exact denylist): ' + ', '.join(blocked_globs) + '. '
+                 'Never write private IPs, private hostnames, credentials, or local absolute paths into the repo.')
         constraints=(project+' Do not run project code, tests, installs, training or GPU experiments. '
                      'Do not commit, push, create PRs, change git configuration or read credentials. '
                      'Final reply must list changes, evidence and remaining work. '
@@ -554,13 +510,14 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
     if len(patch.encode())>200000 or any(x.startswith('-\t') for x in command(GIT+['diff','--cached','--numstat'],folder).splitlines()):
         raise RuntimeError('Patch exceeds 200KB or contains binary data')
     # GitHub and model credentials never enter the guest; only committed source does.
-    identity_env = dict(
-        os.environ,
-        GIT_AUTHOR_NAME='<your-name>',
-        GIT_AUTHOR_EMAIL='<your-id>+<your-github>@users.noreply.github.com',
-        GIT_COMMITTER_NAME='<your-name>',
-        GIT_COMMITTER_EMAIL='<your-id>+<your-github>@users.noreply.github.com',
-    )
+    identity_env = dict(os.environ)
+    author_name, author_email = hub_config.get_git_author()
+    if author_name:
+        identity_env['GIT_AUTHOR_NAME'] = author_name
+        identity_env['GIT_COMMITTER_NAME'] = author_name
+    if author_email:
+        identity_env['GIT_AUTHOR_EMAIL'] = author_email
+        identity_env['GIT_COMMITTER_EMAIL'] = author_email
     command(GIT+['commit','-m','task: '+task['title'][:120],
                  '-m','Generated by the authorized Autoloop task workflow.'],folder,env=identity_env)
     sha=command(GIT+['rev-parse','HEAD'],folder)
@@ -571,8 +528,7 @@ def repair_authorized(db, task, head):
     row = db.execute('SELECT result FROM tasks WHERE id=?', (task['id'],)).fetchone()
     authorization = json.loads(row['result']).get('review_repair') or {}
     codex = task.get('codex_develop') and authorization.get('policy') == 'codex-develop'
-    wan = task['repo'] == tasks.ROBOCOOP_REPO and task['id'] in WAN_TASKS
-    return ((codex or wan) and authorization.get('head') == head
+    return (codex and authorization.get('head') == head
             and type(authorization.get('remaining')) is int and authorization['remaining'] > 0)
 
 
@@ -675,7 +631,7 @@ def execute(db, task):
         if cur_row and cur_row['result']:
             cur_res = json.loads(cur_row['result'])
             skip_review = (cur_res.get('skip_review_head') == sha)
-    # Consolidate Codex review into post-PR delivery-autofix for example-repo (avoid duplicate pre-PR + post-PR reviews).
+    # Consolidate Codex review into post-PR delivery-autofix for default repo (avoid duplicate pre-PR + post-PR reviews).
     if repo == tasks.ROBOCOOP_REPO and not skip_review:
         review_candidate(task,root,folder,sha)
 
@@ -745,15 +701,13 @@ def execute(db, task):
         raise RuntimeError('现有 PR 的提交或状态已变化，请核对交付记录。')
     next_step=('本人审查 PR 后 accept，或发送绑定提交的 revise 评论。' if repo==REPO
                else '在 GitHub 审查草稿 PR，确认后在任务台账点击验收完成。')
-    if repo == tasks.ROBOCOOP_REPO and identity in WAN_NEXT:
-        next_step = WAN_NEXT[identity]
     return 'review',{'pr':pr['html_url'],'head':sha,'vm':record['id'],'report':str(resultfile),
                      'completed':'代码与隔离 CPU 检查完成，PR 已提交',
                      'next':next_step,**extra}
 
 def main(*, develop_only=False):
-    with closing(tasks.connect()) as db, (tasks.ROOT/'worker.lock').open('w') as lock:
-        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    with closing(tasks.connect()) as db, (tasks.ROOT/'worker.lock').open('a+b') as lock:
+        try:hub_config.acquire_lock(lock, blocking=False)
         except BlockingIOError:
             print('任务领取器已在运行。');return
         run_queue(db, develop_only=develop_only)
