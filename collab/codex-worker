@@ -2,9 +2,23 @@
 """codex-worker: Lightweight local CLI for rigorous backend dev, debugging, and tiered code review."""
 import argparse
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+
+
+def resolve_bin(raw: str) -> str:
+    expanded = os.path.expanduser(os.path.expandvars(raw))
+    if os.path.sep in expanded or (os.path.altsep and os.path.altsep in expanded):
+        if Path(expanded).is_file():
+            return expanded
+        raise SystemExit(f"Error: codex binary not found at {expanded}. Run `python3 scripts/setup.py` to auto-detect.")
+    found = shutil.which(expanded)
+    if not found:
+        raise SystemExit(f"Error: `{expanded}` not found in PATH. Run `python3 scripts/setup.py` to configure.")
+    return found
 
 CONFIG_PATH = Path.home() / ".agent-autoloop" / "collab-config.json"
 
@@ -45,7 +59,7 @@ def main() -> int:
     args = ap.parse_args()
 
     prov = load_codex_provider()
-    codex_bin = prov["bin"]
+    codex_bin = resolve_bin(prov["bin"])
     model = args.model or prov["model"]
     effort = "xhigh" if args.xhigh else (args.effort or prov.get("effort", "high"))
     timeout = args.timeout or int(prov.get("timeout", 360))

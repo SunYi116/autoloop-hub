@@ -2,10 +2,24 @@
 """agy-ask: Lightweight CLI for Gemini / Antigravity Opus planning, copywriting, PPT & proposals."""
 import argparse
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+
+
+def resolve_bin(raw: str) -> str:
+    expanded = os.path.expanduser(os.path.expandvars(raw))
+    if os.path.sep in expanded or (os.path.altsep and os.path.altsep in expanded):
+        if Path(expanded).is_file():
+            return expanded
+        raise SystemExit(f"Error: agy binary not found at {expanded}. Run `python3 scripts/setup.py` to auto-detect.")
+    found = shutil.which(expanded)
+    if not found:
+        raise SystemExit(f"Error: `{expanded}` not found in PATH. Run `python3 scripts/setup.py` to configure.")
+    return found
 
 CONFIG_PATH = Path.home() / ".agent-autoloop" / "collab-config.json"
 DENY = [
@@ -65,7 +79,7 @@ def main() -> int:
     prov = load_provider(args.provider)
     model = args.model or prov["model"]
     timeout = args.timeout or int(prov.get("timeout", 240))
-    agy_bin = prov["bin"]
+    agy_bin = resolve_bin(prov["bin"])
 
     parts = [MODE_PROMPTS[args.mode]]
     user_text = " ".join(args.prompt).strip()

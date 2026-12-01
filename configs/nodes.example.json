@@ -1,0 +1,19 @@
+{
+  "comment": "可选：仅在多机部署（Linux/Mac 中台 + 多台客户端）时复制到 ~/.agent-autoloop/nodes.json 并按需增删节点；单机模式无需此文件。",
+  "nodes": {
+    "mac": {
+      "os": "darwin",
+      "worker": "mac-main",
+      "anchor": "mac-connectivity",
+      "label": "同步共享记忆 · Mac",
+      "python_bin": "python3",
+      "installer": "~/.agent-autoloop/bin/shared_memory.py"
+    },
+    "windows": {
+      "os": "windows",
+      "worker": "windows-main",
+      "anchor": "windows-connectivity",
+      "label": "同步共享记忆 · Windows"
+    }
+  }
+}

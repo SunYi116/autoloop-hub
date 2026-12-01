@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,16 @@ CONFIG_PATH = Path.home() / ".agent-autoloop" / "collab-config.json"
 COLLAB_DIR = Path.home() / ".agent-autoloop" / "bin" / "collab"
 AGY_ASK = str(COLLAB_DIR / "agy-ask")
 CODEX_WORKER = str(COLLAB_DIR / "codex-worker")
+
+
+def resolve_bin(raw: str) -> str | None:
+    """Resolve a configured binary across macOS / Linux / Windows (env vars, ~, and PATH)."""
+    if not raw:
+        return None
+    expanded = os.path.expanduser(os.path.expandvars(raw))
+    if os.path.sep in expanded or (os.path.altsep and os.path.altsep in expanded):
+        return expanded if Path(expanded).is_file() else None
+    return shutil.which(expanded)
 
 
 def load_config() -> dict:
@@ -30,7 +42,7 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
     kind = prov["kind"]
     if kind == "agy":
         flag = {"plan": "--plan", "copy": "--copy", "ppt": "--ppt", "proposal": "--proposal"}.get(mode)
-        cmd = [AGY_ASK, "--provider", provider_key]
+        cmd = [sys.executable, AGY_ASK, "--provider", provider_key]
         if flag:
             cmd.append(flag)
         proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=int(prov.get("timeout", 240)) + 20)
@@ -39,7 +51,7 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
         return proc.stdout.strip()
     if kind == "codex":
         cmode = mode if mode in ("review", "debug", "dev") else "debug"
-        cmd = [CODEX_WORKER, "--mode", cmode, "--cwd", cwd]
+        cmd = [sys.executable, CODEX_WORKER, "--mode", cmode, "--cwd", cwd]
         proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=int(prov.get("timeout", 360)) + 20)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"codex-worker failed ({proc.returncode})")
@@ -47,7 +59,10 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
     if kind == "claude":
         if not prov.get("enabled"):
             raise RuntimeError("claude_cli is disabled in collab-config.json; subscribe first and run `collab-dispatch switch-coordinator claude_cli`.")
-        cmd = [prov["bin"], "-p", prompt, "--output-format", "text"]
+        claude_bin = resolve_bin(prov["bin"])
+        if not claude_bin:
+            raise RuntimeError(f"claude binary not found: {prov['bin']} (run `python3 scripts/setup.py --check`)")
+        cmd = [claude_bin, "-p", prompt, "--output-format", "text"]
         if prov.get("model"):
             cmd.extend(["--model", prov["model"]])
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=int(prov.get("timeout", 300)) + 20)
@@ -58,15 +73,16 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
 
 
 def cmd_status(cfg: dict) -> int:
-    print("=== 三模型动态调度当前配置 ===")
+    print("=== 多模型动态调度当前配置 ===")
     for role, pkey in cfg["roles"].items():
         p = cfg["providers"][pkey]
-        exists = Path(p["bin"]).exists()
-        state = "ON" if (p.get("enabled", True) and exists) else "OFF"
+        resolved = resolve_bin(p["bin"])
+        state = "ON" if (p.get("enabled", True) and resolved) else "OFF"
         print(f"- {role:18s} -> {pkey:12s} ({p['kind']} / {p.get('model')}) [{state}]")
     print("\n=== 可用 Provider ===")
     for pkey, p in cfg["providers"].items():
-        exists = "bin:OK" if Path(p["bin"]).exists() else "bin:MISSING"
+        resolved = resolve_bin(p["bin"])
+        exists = f"bin:OK ({resolved})" if resolved else f"bin:MISSING ({p['bin']})"
         en = "enabled" if p.get("enabled", True) else "disabled"
         print(f"- {pkey:12s}: {p['kind']:6s} model={p.get('model')} ({en}, {exists}) — {p.get('notes','')}")
     print("\n切换大管家示例：collab-dispatch switch-coordinator agy_opus  或  collab-dispatch switch-coordinator claude_cli")

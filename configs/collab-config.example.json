@@ -8,37 +8,37 @@
   "providers": {
     "agy_gemini": {
       "kind": "agy",
-      "bin": "$HOME/.local/bin/agy",
+      "bin": "agy",
       "model": "gemini-4-neon-high",
       "timeout": 240,
       "enabled": true,
-      "notes": "默认军师/文案/规划与当前大管家（无独立 Claude 订阅时使用）"
+      "notes": "默认军师/文案/规划，以及无独立 Claude 订阅时的默认总调度"
     },
     "agy_opus": {
       "kind": "agy",
-      "bin": "$HOME/.local/bin/agy",
+      "bin": "agy",
       "model": "claude-opus-5-5-medium",
       "timeout": 240,
       "enabled": true,
-      "notes": "Antigravity 内置 Claude Opus 5.5，可随时切换为 coordinator"
+      "notes": "Antigravity 内置 Claude Opus，可随时切换为 coordinator"
     },
     "codex_local": {
       "kind": "codex",
-      "bin": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+      "bin": "codex",
       "model": "gpt-6.2-sol",
       "effort": "high",
       "xhigh_effort": "xhigh",
       "timeout": 360,
       "enabled": true,
-      "notes": "后端/算法开发、排错与分级 Code Review"
+      "notes": "后端/算法开发、排错与分级代码审查（运行 scripts/setup.py 会自动探测本机路径）"
     },
     "claude_cli": {
       "kind": "claude",
-      "bin": "$HOME/.local/bin/claude",
+      "bin": "claude",
       "model": "opus",
       "timeout": 300,
       "enabled": false,
-      "notes": "订阅 Claude 后运行 `collab-dispatch switch-coordinator claude_cli` 即可一键接入"
+      "notes": "安装并登录 Claude Code 后，运行 `collab-dispatch switch-coordinator claude_cli` 即可接管总调度"
     }
   }
 }
