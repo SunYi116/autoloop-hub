@@ -232,6 +232,19 @@ class TaskTests(unittest.TestCase):
             self.assertTrue(af_ok, 'autofix should allow ' + path)
         for path in denied_cases:
             self.assertFalse(worker.path_allowed(tasks.DEFAULT_REPO, path), path)
+
+    def test_cross_platform_guards_and_strict_arbiter(self):
+        import hub_config
+        import gemini_arbiter
+        self.assertFalse(hub_config.path_allowed(tasks.DEFAULT_REPO, 'configs/.env'))
+        self.assertFalse(hub_config.path_allowed(tasks.DEFAULT_REPO, 'sub/dir/.env.prod'))
+        self.assertIsInstance(hub_config.subprocess_kwargs(), dict)
+        fake_bad = mock.Mock(returncode=0, stdout='VERDICT: MUST_FIX (not OVERRIDE_OK)\nreason', stderr='')
+        with mock.patch('subprocess.run', return_value=fake_bad):
+            self.assertEqual(gemini_arbiter.arbitrate('test')['verdict'], 'UNAVAILABLE')
+        fake_ok = mock.Mock(returncode=0, stdout='VERDICT: OVERRIDE_OK\nstyle only', stderr='')
+        with mock.patch('subprocess.run', return_value=fake_ok):
+            self.assertEqual(gemini_arbiter.arbitrate('test')['verdict'], 'OVERRIDE_OK')
             af_ok = (any(fnmatch.fnmatch(path, g) for g in autofix.ALLOWED)
                      and not any(fnmatch.fnmatch(path, g) for g in autofix.DENIED))
             self.assertFalse(af_ok, 'autofix should deny ' + path)

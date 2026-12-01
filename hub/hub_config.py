@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -197,3 +198,42 @@ def file_lock(path: Path, blocking: bool = False):
 
 def os_family() -> str:
     return platform.system().lower()
+
+
+def subprocess_kwargs() -> dict:
+    """Return OS-specific subprocess kwargs (suppress console window popups on Windows)."""
+    if platform.system() == "Windows" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def find_codex_binary() -> str | None:
+    """Resolve Codex CLI across macOS / Linux / Windows, including auto-updated Windows desktop folders."""
+    found = shutil.which("codex")
+    if found:
+        return found
+    sys_name = platform.system()
+    candidates: list[Path] = []
+    if sys_name == "Darwin":
+        candidates.extend([
+            Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+            Path("/opt/homebrew/bin/codex"),
+            Path("/usr/local/bin/codex"),
+        ])
+    elif sys_name == "Windows":
+        appdata = os.environ.get("APPDATA", "")
+        localapp = os.environ.get("LOCALAPPDATA", "")
+        if appdata:
+            candidates.append(Path(appdata) / "npm" / "codex.cmd")
+        if localapp:
+            base = Path(localapp)
+            candidates.append(base / "Programs" / "codex" / "codex.exe")
+            # Auto-updated Windows desktop app versioned folders (pick newest mtime)
+            for pattern in ("Programs/*/codex*.exe", "Programs/*/*/codex.exe", "Packages/OpenAI.*/LocalCache/Local/*/codex.exe"):
+                matches = sorted(base.glob(pattern), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+                candidates.extend(matches[:3])
+    candidates.extend([HOME / ".local" / "bin" / "codex", HOME / ".npm-global" / "bin" / "codex"])
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return None

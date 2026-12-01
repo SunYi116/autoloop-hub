@@ -54,7 +54,11 @@ def candidate_paths(tool: str) -> list[Path]:
             if appdata:
                 paths.append(Path(appdata) / "npm" / "codex.cmd")
             if localapp:
-                paths.append(Path(localapp) / "Programs" / "codex" / "codex.exe")
+                base = Path(localapp)
+                paths.append(base / "Programs" / "codex" / "codex.exe")
+                for pattern in ("Programs/*/codex*.exe", "Programs/*/*/codex.exe", "Packages/OpenAI.*/LocalCache/Local/*/codex.exe"):
+                    matches = sorted(base.glob(pattern), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+                    paths.extend(matches[:3])
         paths.extend([LOCAL_BIN / "codex", HOME / ".npm-global" / "bin" / "codex"])
     elif tool == "agy":
         paths.extend([

@@ -57,7 +57,7 @@ function askGeminiArbiter(number: number, prTitle: string, head: string, items: 
     "data = gemini_bridge.plan(sys.argv[1], sys.argv[2], diagnostics=Path(tempfile.gettempdir()) / (sys.argv[1] + '.diag.json'), timeout=90)",
     "print(json.dumps(data, ensure_ascii=False))",
   ].join("; ");
-  const res = spawnSync(pythonCmd, ["-c", py, `pr-${number}-arbiter`, prompt], { encoding: "utf8", timeout: 105_000 });
+  const res = spawnSync(pythonCmd, ["-c", py, `pr-${number}-arbiter`, prompt], { encoding: "utf8", timeout: 105_000, windowsHide: true });
   if (res.status !== 0 || !res.stdout?.trim()) {
     return { verdict: "UNAVAILABLE", reason: (res.stderr || "gemini_bridge failed").trim().slice(0, 160) };
   }

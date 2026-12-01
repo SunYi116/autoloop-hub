@@ -23,7 +23,7 @@ AUTOLOOP = hub_config.resolve_cmd("agent-autoloop", env_var="AUTOLOOP_BIN", fall
 
 
 def run(cmd, cwd=None, timeout=300):
-    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, timeout=timeout)
+    return subprocess.run(cmd, cwd=cwd, text=True, encoding="utf-8", capture_output=True, timeout=timeout, **hub_config.subprocess_kwargs())
 
 
 def notify_failure(sha: str, summary: str):

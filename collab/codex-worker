@@ -92,15 +92,22 @@ def main() -> int:
         cmd.extend(["-o", out_file])
     cmd.append("-")
 
-    proc = subprocess.run(
-        cmd,
-        cwd=args.cwd,
-        input=full_prompt,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=timeout,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=args.cwd,
+            input=full_prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+        )
+    except BrokenPipeError:
+        # Codex exited before consuming full stdin (e.g., not logged in or invalid model)
+        probe = subprocess.run(cmd[:-1], cwd=args.cwd, capture_output=True, text=True, encoding="utf-8", timeout=15)
+        detail = (probe.stderr or probe.stdout or "codex exited early before reading prompt").strip()
+        sys.stderr.write(f"[codex-worker] exited early (model={model}, effort={effort}): {detail[-800:]}\n")
+        return probe.returncode or 1
     if proc.returncode != 0:
         sys.stderr.write(f"[codex-worker] failed (model={model}, effort={effort}, rc={proc.returncode}):\n{proc.stderr[-1200:]}\n")
         return proc.returncode

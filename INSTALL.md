@@ -75,7 +75,7 @@ python3 scripts/setup.py
 ## 第 4 步：仅当用户需要启用“常驻自动化中台”时才执行（Windows / macOS / Linux 均可）
 
 中台不限 Linux——用户的 **Windows、macOS 或 Linux** 机器都可以直接跑中台（单机跑中台或多机连远程中台均可）：
-1. 在中台机上安装开源内核 [`KKKKhazix/agent-autoloop`](https://github.com/KKKKhazix/agent-autoloop)；
+1. 在中台机上安装开源内核 [`KKKKhazix/agent-autoloop`](https://github.com/KKKKhazix/agent-autoloop)（若使用本仓库的 **Gemini 跨模型仲裁 + 红线文件 `xhigh` 升档**，推荐上游内核锁在 `v1.10.5`；因为上游 `v1.10.6+` 取消了 `review.xhigh` 深度升档，`v1.11.0+` 移除了 `delivery-owner/<PR>` 状态）；
 2. 编辑 `~/.agent-autoloop/hub-config.json`（已由 `setup.py` 从 `configs/hub-config.example.json` 生成），填入用户自己的 GitHub 账号、仓库名、允许/禁止修改的路径、高危审查路径和合入核实命令；
 3. 若为多机模式：复制 `configs/hub-env.example.env` 为本地私有 `.env`（**严禁提交到任何 Git 仓库**）填写 `AUTOLOOP_HUB_SSH`，并按需配置 `~/.agent-autoloop/nodes.json`（单机跳过此步）；
 4. 按需把 `hub/` 中需要的自动化脚本接入中台的 `rules.json` 或系统定时任务（Windows 任务计划程序 / macOS `launchd` / Linux `cron`）。
