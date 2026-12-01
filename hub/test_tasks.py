@@ -1,0 +1,251 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import tasks
+import reviews
+import worker
+
+class TaskTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.patch=patch.object(tasks,'ROOT',Path(self.tmp.name));self.patch.start()
+        self.telemetry_patch=patch.object(worker.telemetry,'ROOT',Path(self.tmp.name));self.telemetry_patch.start()
+        self.db=tasks.connect()
+    def tearDown(self):
+        self.db.close();self.patch.stop();self.telemetry_patch.stop();self.tmp.cleanup()
+    def add(self,identity,priority=2,deps=None):
+        return tasks.add(self.db,dict(id=identity,title='Task',goal='Goal',acceptance='Evidence',priority=priority,dependencies=deps or []))
+    def test_priority_dependencies_and_single_claim(self):
+        self.add('first',2);self.add('dependent',0,['first']);self.add('urgent',1)
+        self.assertEqual(tasks.claim(self.db)['id'],'urgent')
+        other=tasks.connect();self.assertIsNone(tasks.claim(other));other.close()
+        tasks.finish(self.db,'urgent','review',{})
+        self.assertEqual(tasks.claim(self.db)['id'],'first')
+        tasks.finish(self.db,'first','done',{})
+        self.assertEqual(tasks.claim(self.db)['id'],'dependent')
+    def test_replayed_task_cannot_change_scope(self):
+        self.add('x');self.add('x')
+        with self.assertRaises(ValueError):tasks.add(self.db,dict(id='x',title='Changed',goal='Goal',acceptance='Evidence'))
+    def test_blocked_dependencies_do_not_run(self):
+        self.add('x');self.add('y',0,['x']);tasks.claim(self.db)
+        tasks.finish(self.db,'x','blocked',{},'Model offline')
+        self.assertIsNone(tasks.claim(self.db))
+        self.assertTrue((tasks.ROOT/'handoffs/x.json').exists())
+    def test_double_finish_is_rejected(self):
+        self.add('x');tasks.claim(self.db);tasks.finish(self.db,'x','done',{})
+        with self.assertRaises(RuntimeError):tasks.finish(self.db,'x','done',{})
+    def test_decision_scope_expiry_and_revoke(self):
+        with self.db:
+            for row in [('a','repo','q','user',None,tasks.now(),1),('b','repo','q','user','2000-01-01',tasks.now(),1),('c','other','q','user',None,tasks.now(),1),('d','repo','q','user',None,tasks.now(),0)]:self.db.execute('INSERT INTO decisions VALUES(?,?,?,?,?,?,?)',row)
+        self.assertEqual([r['id'] for r in tasks.decisions(self.db,'repo')],['a'])
+    def test_feishu_policy_is_opt_in_and_replay_cannot_restore_revoked_decision(self):
+        proposal={'title':'Analyze','goal':'Compare the observed results','acceptance':'Identify the main cause'}
+        for identity in ('x','y'):
+            self.add(identity)
+            self.assertEqual(tasks.claim(self.db)['id'],identity)
+            tasks.finish(self.db,identity,'review',{'proposal':proposal})
+        with self.assertRaises(ValueError):tasks.enqueue_followup(self.db,'x',use_policy=True)
+        child=tasks.enqueue_followup(self.db,'x',card=42)
+        self.assertTrue(tasks.followup_policy(self.db))
+        self.assertIsNone(tasks.claim(self.db))
+        child2=tasks.enqueue_followup(self.db,'y',use_policy=True)
+        self.assertNotEqual(child,child2)
+        self.assertEqual(tasks.enqueue_followup(self.db,'x',card=42),child)
+        with self.db:self.db.execute('UPDATE decisions SET active=0')
+        self.assertEqual(tasks.enqueue_followup(self.db,'x',card=42),child)
+        self.assertFalse(tasks.followup_policy(self.db))
+        with self.db:self.db.execute("UPDATE tasks SET state='done' WHERE id='x'")
+        row=tasks.claim(self.db)
+        self.assertEqual((row['id'],row['kind'],json.loads(row['dependencies'])),(child,'plan',['x']))
+
+    def test_model_retries_only_clean_transient_failure(self):
+        def simulate(code):
+            def call(args,**kw):
+                if args[-2].endswith('-1.report'):
+                    kw['stderr'].write(code)
+                    return worker.sp.CompletedProcess(args,1)
+                Path(args[-2]).write_text('Second attempt worked')
+                return worker.sp.CompletedProcess(args,0)
+            return call
+        with patch.object(worker.sp,'run',side_effect=simulate('503 Service Unavailable')) as run, patch.object(worker.time,'sleep'), patch.object(worker,'command',side_effect=['base','']):
+            report,note=worker.run_model({'attempts':0},tasks.ROOT,tasks.ROOT,'base','prompt')
+            self.assertEqual((report,run.call_count),('Second attempt worked',2))
+            self.assertIn('重试一次',note)
+        with patch.object(worker.sp,'run',side_effect=simulate('503 Service Unavailable')) as run, patch.object(worker,'command',side_effect=['base',' M docs/example.md']):
+            with self.assertRaises(RuntimeError):worker.run_model({'attempts':1},tasks.ROOT,tasks.ROOT,'base','prompt')
+            self.assertEqual(run.call_count,1)
+        with patch.object(worker.sp,'run',side_effect=simulate('401 Unauthorized')) as run:
+            with self.assertRaisesRegex(RuntimeError,'恢复登录'):worker.run_model({'attempts':2},tasks.ROOT,tasks.ROOT,None,'prompt')
+            self.assertEqual(run.call_count,1)
+
+    def test_optional_proposal_stays_in_ledger(self):
+        proposal={'title':'Analyze','goal':'Compare evidence','acceptance':'Write a conclusion'}
+        with patch.object(worker,'execute',return_value=('review',{'proposal':proposal})),contextlib.redirect_stdout(io.StringIO()) as output:
+            self.add('parent')
+            worker.main()
+        self.assertNotIn('agent-autoloop',output.getvalue())
+        row=self.db.execute('SELECT result FROM tasks WHERE id=?',('parent',)).fetchone()
+        self.assertEqual(json.loads(row['result'])['proposal'],proposal)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM tasks').fetchone()[0],1)
+        self.assertFalse(tasks.followup_policy(self.db))
+
+    def test_checkout_failure_goes_to_model_and_recovers_without_card(self):
+        self.add('parent')
+        diagnosis={'decision':'retry','summary':'下载暂时中断。','source':'test'}
+        with patch.object(worker,'execute',side_effect=[worker.CheckoutFailure('checkout'),('review',{})]) as run, patch.object(worker.receipt_triage,'diagnose',return_value=diagnosis) as triage, contextlib.redirect_stdout(io.StringIO()) as output:
+            worker.run_queue(self.db)
+        triage.assert_called_once_with('checkout',can_retry=True,task_id='parent')
+        self.assertEqual(run.call_count,2)
+        self.assertNotIn('agent-autoloop',output.getvalue())
+        row=self.db.execute('SELECT state,result FROM tasks').fetchone()
+        self.assertEqual(row['state'],'review')
+        self.assertIn('自动重试',json.loads(row['result'])['recovery'])
+
+    def test_login_failure_needs_owner_and_raw_error_is_private(self):
+        self.add('parent')
+        diagnosis={'decision':'hold','summary':'工位机需要恢复登录。','source':'test'}
+        error=RuntimeError('登录或授权失效 secret-command')
+        with patch.object(worker,'execute',side_effect=error) as run, patch.object(worker.receipt_triage,'diagnose',return_value=diagnosis) as triage, contextlib.redirect_stdout(io.StringIO()) as output:
+            worker.run_queue(self.db)
+        triage.assert_called_once_with('codex_login',can_retry=False,task_id='parent')
+        self.assertEqual(run.call_count,1)
+        card=json.loads(output.getvalue().splitlines()[2])['ask'][0]
+        self.assertIn('登录已恢复',card['options'][0])
+        self.assertNotIn('secret-command',output.getvalue())
+        self.assertIn('secret-command',(tasks.ROOT/'work/parent/failure-1.log').read_text())
+
+    def test_development_retry_preserves_the_checked_candidate(self):
+        root=tasks.ROOT/'work/x'
+        (root/'repo').mkdir(parents=True)
+        sha='a'*40
+        (root/'candidate.json').write_text(json.dumps({'sha':sha,'summary':'Existing candidate','extra':{}}))
+        task={'id':'x','kind':'develop','attempts':1,'repo':tasks.DEFAULT_REPO}
+        vm={'id':'vm-fixture','exit_code':0,'disk_and_keys_removed':True}
+        pr={'head':{'sha':sha,'repo':{'full_name':tasks.DEFAULT_REPO}},'base':{'ref':'main'},'state':'open','html_url':'https://example.test/pr/17'}
+        origin='https://github.com/'+tasks.DEFAULT_REPO+'.git'
+        git=[origin,'autoloop/task-x',sha,'','',origin,origin,sha+' refs/heads/autoloop/task-x']
+        with patch.object(worker,'command',side_effect=git),patch.object(worker,'prepare') as prepare, patch.object(worker.sp,'run',return_value=worker.sp.CompletedProcess([],0,json.dumps(vm),'')),patch.object(worker,'api',return_value=[pr]):
+            state,result=worker.execute(self.db,task)
+            prepare.assert_not_called()
+            self.assertEqual((state,result['head'],result['vm']),('review',sha,'vm-fixture'))
+        with patch.object(worker,'command',side_effect=[origin,'autoloop/task-x','b'*40,'']),patch.object(worker.sp,'run') as run:
+            with self.assertRaisesRegex(RuntimeError,'偏离'):worker.execute(self.db,task)
+            run.assert_not_called()
+
+    def test_inline_receipt_replies_to_root_and_deduplicates(self):
+        owner={'login':'<your-github>'}
+        row={'pr':17,'id':'inline-21','candidate':'a'*40,'vm':'vm-fixture','summary':'Fixed','url':'https://example.test'}
+        root={'id':20,'user':owner,'body':'original'}
+        request={'id':21,'in_reply_to_id':20,'user':owner,'body':'command'}
+        with patch.object(reviews,'pages',return_value=[root,request]),patch.object(reviews,'command') as send:
+            reviews.publish_receipt(row)
+            args=send.call_args.args[0]
+            self.assertIn('repos/<your-github>/<your-repo>/pulls/17/comments/20/replies',args)
+            self.assertIn('<!-- autoloop-review:inline-21 -->',args[-1])
+        reply={'id':22,'in_reply_to_id':20,'user':owner,'body':'<!-- autoloop-review:inline-21 -->'}
+        with patch.object(reviews,'pages',return_value=[root,request,reply]),patch.object(reviews,'command') as send:
+            reviews.publish_receipt(row)
+            send.assert_not_called()
+
+    def test_thread_resolves_only_after_owner_confirms_the_repaired_head(self):
+        head='a'*40
+        owner={'login':'<your-github>'}
+        root={'id':20,'node_id':'comment-node','user':owner,'body':'request'}
+        receipt={'id':22,'in_reply_to_id':20,'user':owner,'body':'<!-- autoloop-review:inline-20 -->'}
+        reply={'id':23,'in_reply_to_id':20,'user':owner,'body':'/autoloop resolve '+head}
+        with self.db:
+            self.db.execute('INSERT INTO reviews VALUES(?,?,?,?,?,?,?)',('inline-20',17,'b'*40,'request','url','handled',tasks.now()))
+            self.db.execute('INSERT INTO review_receipts VALUES(?,?,?,?,?)',('inline-20',head,'vm-fixture','summary',1))
+        pr={'number':17,'node_id':'pr-node','head':{'sha':head}}
+        live={'node':{'headRefOid':head,'state':'OPEN','baseRefName':'main','isCrossRepository':False,
+                      'reviewThreads':{'nodes':[{'id':'thread-node','isResolved':False,'viewerCanResolve':True,
+                                                 'comments':{'nodes':[{'id':'comment-node'}]}}],
+                                       'pageInfo':{'hasNextPage':False}}}}
+        with patch.object(reviews,'graphql',side_effect=[live,{'resolveReviewThread':{'thread':{'isResolved':True}}}]) as gql, patch.object(reviews,'api',return_value=reply):
+            reviews.resolve_threads(self.db,pr,[root,receipt,{**reply,'user':{'login':'outsider'}}])
+            gql.assert_not_called()
+            reviews.resolve_threads(self.db,pr,[root,receipt,reply])
+            reviews.resolve_threads(self.db,pr,[root,receipt,reply])
+            self.assertEqual(gql.call_count,2)
+    def test_owner_comment_must_bind_current_head(self):
+        head='a'*40
+        item={'user':{'login':'<your-github>'},'body':'/autoloop revise '+head+'\nFix this issue'}
+        self.assertEqual(reviews.instruction(item,head),'Fix this issue')
+        self.assertIsNone(reviews.instruction(item,'b'*40))
+        self.assertIsNone(reviews.instruction({**item,'user':{'login':'outsider'}},head))
+        self.assertIsNone(reviews.instruction({**item,'commit_id':'b'*40},head))
+        self.assertIsNone(reviews.instruction({**item,'body':'Please fix'},head))
+
+    def test_review_receipt_waits_for_push_and_reuses_existing_reply(self):
+        old,candidate='a'*40,'b'*40
+        url='https://github.com/<your-github>/<your-repo>/pull/17'
+        self.add('x')
+        tasks.claim(self.db)
+        tasks.finish(self.db,'x','review',{'pr':url,'head':old})
+        with self.db:
+            self.db.execute('INSERT INTO reviews VALUES(?,?,?,?,?,?,?)',('issue-17',17,old,'request',url+'#issuecomment-17','pending',tasks.now()))
+            self.db.execute('INSERT INTO review_receipts(id,candidate,vm,summary) VALUES(?,?,?,?)',('issue-17',candidate,'vm-fixture','修正字段说明'))
+        pr={'html_url':url,'head':{'sha':old,'repo':{'full_name':'<your-github>/<your-repo>'}},'base':{'ref':'main'}}
+        def github(path):
+            if path=='pulls/17':return pr
+            if path.startswith('compare/'):return {'status':'behind'}
+            raise AssertionError(path)
+        with patch.object(reviews,'api',side_effect=github),patch.object(reviews,'command') as reply:
+            reviews.reconcile(self.db)
+            reply.assert_not_called()
+            self.assertEqual(self.db.execute('SELECT state FROM reviews').fetchone()[0],'pending')
+        pr['head']['sha']=candidate
+        existing=[{'body':'<!-- autoloop-review:issue-17 -->','user':{'login':'<your-github>'}}]
+        with patch.object(reviews,'api',side_effect=github),patch.object(reviews,'pages',return_value=existing),patch.object(reviews,'command') as reply:
+            reviews.reconcile(self.db)
+            reply.assert_not_called()
+        self.assertEqual(self.db.execute('SELECT replied FROM review_receipts').fetchone()[0],1)
+        handoff=json.loads((tasks.ROOT/'handoffs/x.json').read_text())
+        self.assertEqual(handoff['result']['head'],candidate)
+        self.assertEqual(handoff['result']['vm'],'vm-fixture')
+
+
+    def test_vla_phase_bc_scope_allows_bench_and_blocks_frozen_contracts(self):
+        import autofix
+        import fnmatch
+        allowed_cases = [
+            'src/vla_adapter/phase_b.py',
+            'bench/closed_loop/phase_b.py',
+            'bench/closed_loop/phase_c_smoke.py',
+            'bench/training/phase_b_inner_loop.py',
+            'bin/run_phase_c_val_smoke.sh',
+            'configs/training/scale_up_phaseB_v1.json',
+            'configs/templates/phaseC_smoke_resources.example.json',
+            'results/scale_up_v1/inner_loop/ledger.csv',
+            'results/scale_up_v1/final_test/phase_c_admission.json',
+            'results/scale_up_v1/final_test/README.md',
+            'docs/phaseC-val-smoke.md',
+            'tests/test_phase_c_smoke.py',
+        ]
+        denied_cases = [
+            'scripts/summarize.py',
+            'configs/scale_up_v1.json',
+            'configs/acceptance_goals_v1.json',
+            'results/closed_loop/r43/episodes.csv',
+            'results/scale_up_v1/inner_loop/update-003000.pt',
+            'ops/delivery.json',
+            '.github/workflows/cpu.yml',
+            'AGENTS.md',
+            '.local/machines.json',
+        ]
+        for path in allowed_cases:
+            self.assertTrue(worker.path_allowed(tasks.DEFAULT_REPO, path), path)
+            af_ok = (any(fnmatch.fnmatch(path, g) for g in autofix.ALLOWED)
+                     and not any(fnmatch.fnmatch(path, g) for g in autofix.DENIED))
+            self.assertTrue(af_ok, 'autofix should allow ' + path)
+        for path in denied_cases:
+            self.assertFalse(worker.path_allowed(tasks.DEFAULT_REPO, path), path)
+            af_ok = (any(fnmatch.fnmatch(path, g) for g in autofix.ALLOWED)
+                     and not any(fnmatch.fnmatch(path, g) for g in autofix.DENIED))
+            self.assertFalse(af_ok, 'autofix should deny ' + path)
+
+if __name__=='__main__':unittest.main()

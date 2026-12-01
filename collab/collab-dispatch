@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""collab-dispatch: Plug-and-play 3-model dynamic router (Gemini / Antigravity Opus / Codex / future Claude Code)."""
+from __future__ import annotations
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+CONFIG_PATH = Path.home() / ".agent-autoloop" / "collab-config.json"
+COLLAB_DIR = Path.home() / ".agent-autoloop" / "bin" / "collab"
+AGY_ASK = str(COLLAB_DIR / "agy-ask")
+CODEX_WORKER = str(COLLAB_DIR / "codex-worker")
+
+
+def load_config() -> dict:
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def save_config(cfg: dict) -> None:
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
+
+
+def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = "ask", cwd: str = ".") -> str:
+    prov = cfg["providers"][provider_key]
+    kind = prov["kind"]
+    if kind == "agy":
+        flag = {"plan": "--plan", "copy": "--copy", "ppt": "--ppt", "proposal": "--proposal"}.get(mode)
+        cmd = [AGY_ASK, "--provider", provider_key]
+        if flag:
+            cmd.append(flag)
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=int(prov.get("timeout", 240)) + 20)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"agy-ask failed ({proc.returncode})")
+        return proc.stdout.strip()
+    if kind == "codex":
+        cmode = mode if mode in ("review", "debug", "dev") else "debug"
+        cmd = [CODEX_WORKER, "--mode", cmode, "--cwd", cwd]
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=int(prov.get("timeout", 360)) + 20)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"codex-worker failed ({proc.returncode})")
+        return proc.stdout.strip()
+    if kind == "claude":
+        if not prov.get("enabled"):
+            raise RuntimeError("claude_cli is disabled in collab-config.json; subscribe first and run `collab-dispatch switch-coordinator claude_cli`.")
+        cmd = [prov["bin"], "-p", prompt, "--output-format", "text"]
+        if prov.get("model"):
+            cmd.extend(["--model", prov["model"]])
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=int(prov.get("timeout", 300)) + 20)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"claude failed ({proc.returncode})")
+        return proc.stdout.strip()
+    raise RuntimeError(f"Unsupported provider kind: {kind}")
+
+
+def cmd_status(cfg: dict) -> int:
+    print("=== 三模型动态调度当前配置 ===")
+    for role, pkey in cfg["roles"].items():
+        p = cfg["providers"][pkey]
+        exists = Path(p["bin"]).exists()
+        state = "ON" if (p.get("enabled", True) and exists) else "OFF"
+        print(f"- {role:18s} -> {pkey:12s} ({p['kind']} / {p.get('model')}) [{state}]")
+    print("\n=== 可用 Provider ===")
+    for pkey, p in cfg["providers"].items():
+        exists = "bin:OK" if Path(p["bin"]).exists() else "bin:MISSING"
+        en = "enabled" if p.get("enabled", True) else "disabled"
+        print(f"- {pkey:12s}: {p['kind']:6s} model={p.get('model')} ({en}, {exists}) — {p.get('notes','')}")
+    print("\n切换大管家示例：collab-dispatch switch-coordinator agy_opus  或  collab-dispatch switch-coordinator claude_cli")
+    return 0
+
+
+def cmd_switch(cfg: dict, target: str) -> int:
+    if target not in cfg["providers"]:
+        raise SystemExit(f"Unknown provider: {target}. Choices: {', '.join(cfg['providers'])}")
+    cfg["providers"][target]["enabled"] = True
+    cfg["roles"]["coordinator"] = target
+    save_config(cfg)
+    print(f"已将 coordinator 切换为 {target}（model={cfg['providers'][target].get('model')}）。")
+    return 0
+
+
+def cmd_plan(cfg: dict, text: str, file_path: str | None, cwd: str, synthesize: bool, save_dir: str | None) -> int:
+    if file_path:
+        text = f"{text}\n\n## 参考材料（{Path(file_path).name}）\n{Path(file_path).read_text(encoding='utf-8')}"
+    strat_key = cfg["roles"]["strategist_copy"]
+    exec_key = cfg["roles"]["rigorous_executor"]
+    coord_key = cfg["roles"]["coordinator"]
+
+    critique_prompt = (
+        "请从严谨工程/算法落地与风险排查视角，针对以下需求独立给出你的方案骨架、关键技术风险点、隐含边界条件与最小验证步骤：\n\n"
+        + text
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_strat = pool.submit(run_provider_text, strat_key, cfg, text, mode="plan", cwd=cwd)
+        f_exec = pool.submit(run_provider_text, exec_key, cfg, critique_prompt, mode="debug", cwd=cwd)
+        strat_out = f_strat.result()
+        exec_out = f_exec.result()
+
+    out_dir = Path(save_dir) if save_dir else None
+    if out_dir:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "plan-strategist.md").write_text(strat_out + "\n", encoding="utf-8")
+        (out_dir / "plan-rigorous.md").write_text(exec_out + "\n", encoding="utf-8")
+
+    if not synthesize:
+        print(f"## 方案 A（军师：{strat_key}）\n\n{strat_out}\n\n---\n\n## 方案 B（严谨视角：{exec_key}）\n\n{exec_out}")
+        return 0
+
+    merge_prompt = (
+        "你是大管家（Coordinator）。下面有两份针对同一需求的独立规划：方案 A 偏架构与可读性，方案 B 偏严谨边界与落地风险。\n"
+        "请交叉核验两份方案，去伪存真、取长补短，输出一份**最终可执行中文 Markdown 方案**（并简短列出你采纳了双方哪些关键点、舍弃了哪些过度设计）。\n\n"
+        f"### 原始需求\n{text}\n\n### 方案 A（{strat_key}）\n{strat_out}\n\n### 方案 B（{exec_key}）\n{exec_out}"
+    )
+    final_out = run_provider_text(coord_key, cfg, merge_prompt, mode="ask", cwd=cwd)
+    if out_dir:
+        (out_dir / "plan-final.md").write_text(final_out + "\n", encoding="utf-8")
+    print(final_out)
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="3-model dynamic orchestration dispatcher.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show active 3-model role mapping")
+    sw = sub.add_parser("switch-coordinator", help="Switch coordinator provider (agy_gemini, agy_opus, claude_cli)")
+    sw.add_argument("provider")
+
+    for name in ("plan", "copy", "ppt", "proposal", "work", "review"):
+        sp_cmd = sub.add_parser(name)
+        sp_cmd.add_argument("--file", default=None)
+        sp_cmd.add_argument("--cwd", default=".")
+        if name == "plan":
+            sp_cmd.add_argument("--no-synthesize", action="store_true")
+            sp_cmd.add_argument("--save-dir", default=None)
+        if name == "review":
+            sp_cmd.add_argument("--xhigh", action="store_true")
+        sp_cmd.add_argument("prompt", nargs="*")
+
+    args = ap.parse_args()
+    cfg = load_config()
+
+    if args.cmd == "status":
+        return cmd_status(cfg)
+    if args.cmd == "switch-coordinator":
+        return cmd_switch(cfg, args.provider)
+
+    user_text = " ".join(args.prompt).strip()
+    if not user_text and not sys.stdin.isatty():
+        user_text = sys.stdin.read().strip()
+
+    if args.cmd == "plan":
+        return cmd_plan(cfg, user_text, args.file, args.cwd, not args.no_synthesize, args.save_dir)
+    if args.cmd in ("copy", "ppt", "proposal"):
+        cmd = [AGY_ASK, f"--{args.cmd}", "--provider", cfg["roles"]["strategist_copy"]]
+        if args.file:
+            cmd.extend(["--file", args.file])
+        return subprocess.run(cmd, input=user_text, text=True).returncode
+    if args.cmd == "work":
+        cmd = [CODEX_WORKER, "--mode", "dev", "--cwd", args.cwd]
+        if args.file:
+            cmd.extend(["--file", args.file])
+        return subprocess.run(cmd, input=user_text, text=True).returncode
+    if args.cmd == "review":
+        cmd = [CODEX_WORKER, "--mode", "review", "--cwd", args.cwd]
+        if args.xhigh:
+            cmd.append("--xhigh")
+        if args.file:
+            cmd.extend(["--file", args.file])
+        return subprocess.run(cmd, input=user_text, text=True).returncode
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

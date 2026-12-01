@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Durable local task queue and explicitly recorded owner decisions."""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import tempfile
+import uuid
+
+ROOT = Path(os.environ.get('AUTOLOOP_TASK_HOME', str(Path.home()/'.agent-autoloop/tasks')))
+DEFAULT_REPO = '<your-github>/<your-repo>'
+ROBOCOOP_REPO = '<your-org>/<second-repo>'
+REPOSITORIES = (DEFAULT_REPO, ROBOCOOP_REPO)
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def connect():
+    ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    db = sqlite3.connect(ROOT/'tasks.db', timeout=20)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA journal_mode=WAL')
+    db.executescript('''
+    CREATE TABLE IF NOT EXISTS tasks(
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, acceptance TEXT NOT NULL,
+      priority INTEGER NOT NULL, dependencies TEXT NOT NULL, kind TEXT NOT NULL,
+      state TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL,
+      result TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS history(
+      seq INTEGER PRIMARY KEY, task TEXT NOT NULL, at TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS decisions(
+      id TEXT PRIMARY KEY, scope TEXT NOT NULL, quote TEXT NOT NULL, source TEXT NOT NULL,
+      expires TEXT, created TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, pr INTEGER NOT NULL, head TEXT NOT NULL,
+      body TEXT NOT NULL, url TEXT NOT NULL, state TEXT NOT NULL, updated TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS review_receipts(
+      id TEXT PRIMARY KEY REFERENCES reviews(id), candidate TEXT NOT NULL, vm TEXT NOT NULL,
+      summary TEXT NOT NULL, replied INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS resolved_reviews(
+      comment INTEGER PRIMARY KEY, pr INTEGER NOT NULL, head TEXT NOT NULL, at TEXT NOT NULL);
+    ''')
+    if not any(row['name'] == 'repo' for row in db.execute('PRAGMA table_info(tasks)')):
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if not any(row['name'] == 'repo' for row in db.execute('PRAGMA table_info(tasks)')):
+                db.execute(f"ALTER TABLE tasks ADD COLUMN repo TEXT NOT NULL DEFAULT '{DEFAULT_REPO}'")
+    os.chmod(ROOT/'tasks.db', 0o600)
+    return db
+
+def add(db, value, source='Owner submitted task'):
+    for key in ('title', 'goal', 'acceptance'):
+        if not isinstance(value.get(key), str) or not value[key].strip():
+            raise ValueError('Required nonempty field: '+key)
+    identity = value.get('id', uuid.uuid4().hex[:12])
+    if not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', identity):
+        raise ValueError('Invalid task ID')
+    priority = value.get('priority', 2)
+    if type(priority) is not int or priority not in range(4):
+        raise ValueError('Priority must be 0..3; 0 is highest')
+    kind = value.get('kind', 'plan')
+    if kind not in ('plan', 'develop'):
+        raise ValueError('Kind must be plan or develop')
+    repo = value.get('repo', DEFAULT_REPO)
+    if repo not in REPOSITORIES:
+        raise ValueError('Repository is not enabled for tasks')
+    dependencies = value.get('dependencies', [])
+    if not isinstance(dependencies, list) or any(not isinstance(x,str) or x==identity for x in dependencies):
+        raise ValueError('Invalid dependencies')
+    with db:
+        if any(not db.execute('SELECT 1 FROM tasks WHERE id=?',(x,)).fetchone() for x in dependencies):
+            raise ValueError('Dependencies must already exist')
+        old = db.execute('SELECT * FROM tasks WHERE id=?',(identity,)).fetchone()
+        if old:
+            same = (old['title'],old['goal'],old['acceptance'],old['priority'],old['kind'],old['repo'],json.loads(old['dependencies']))
+            if same != (value['title'],value['goal'],value['acceptance'],priority,kind,repo,dependencies):
+                raise ValueError('Existing task differs; use a new ID')
+            return identity
+        db.execute('INSERT INTO tasks(id,title,goal,acceptance,priority,dependencies,kind,repo,state,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                   (identity,value['title'],value['goal'],value['acceptance'],priority,json.dumps(dependencies),kind,repo,'ready',now(),now()))
+        db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(identity,now(),'ready',source))
+    return identity
+
+def claim(db, *, kind=None):
+    if kind is not None and kind not in ('plan', 'develop'):
+        raise ValueError('Invalid queue kind')
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        if db.execute("SELECT 1 FROM tasks WHERE state='running'").fetchone():
+            db.commit()
+            return None
+        candidates = db.execute(
+            "SELECT * FROM tasks WHERE state='ready' AND (? IS NULL OR kind=?) ORDER BY priority,created,id",
+            (kind, kind),
+        ).fetchall()
+        for row in candidates:
+            deps = [db.execute('SELECT state FROM tasks WHERE id=?',(x,)).fetchone()[0] for x in json.loads(row['dependencies'])]
+            if any(x!='done' for x in deps):
+                continue
+            db.execute("UPDATE tasks SET state='running',updated=?,error='',attempts=attempts+1 WHERE id=?",(now(),row['id']))
+            detail = 'Worker claimed '+kind+' task' if kind else 'Worker claimed task'
+            db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(row['id'],now(),'running',detail))
+            db.commit()
+            return dict(row)
+        db.commit()
+        return None
+    except BaseException:
+        db.rollback()
+        raise
+
+def finish(db, identity, state, result, error=''):
+    if state not in ('done','review','blocked','cancelled'):
+        raise ValueError('Invalid final state')
+    with db:
+        changed = db.execute("UPDATE tasks SET state=?,result=?,error=?,updated=? WHERE id=? AND state='running'",
+                            (state,json.dumps(result,ensure_ascii=False),error,now(),identity)).rowcount
+        if changed!=1:
+            raise RuntimeError('Task no longer running')
+        db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                   (identity,now(),state,json.dumps({'result':result,'error':error},ensure_ascii=False)))
+    write_handoff(db, identity)
+
+def write_handoff(db, identity):
+    row=db.execute('SELECT * FROM tasks WHERE id=?',(identity,)).fetchone()
+    state=row['state'];result=json.loads(row['result']);error=row['error']
+    folder=ROOT/'handoffs'
+    folder.mkdir(exist_ok=True)
+    p=folder/(identity+'.json')
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False) as temporary:
+        json.dump({'id':identity,'repo':row['repo'],'state':state,'at':row['updated'],'result':result,'error':error},
+                  temporary,ensure_ascii=False,indent=2)
+        temporary.write('\n')
+    Path(temporary.name).replace(p)
+
+def decisions(db, scope):
+    return [dict(x) for x in db.execute('SELECT * FROM decisions WHERE active=1 AND scope IN (?,?) AND (expires IS NULL OR expires>?)',('*',scope,now()))]
+
+FOLLOWUP_SCOPE = DEFAULT_REPO
+FOLLOWUP_POLICY = '允许为此项目的本人任务自动加入一项后续只读分析，等前置任务验收后领取。'
+
+def followup_policy(db):
+    return any(row['scope']==FOLLOWUP_SCOPE and row['id'].startswith('followup-feishu-')
+               and row['quote']==FOLLOWUP_POLICY for row in decisions(db,FOLLOWUP_SCOPE))
+
+def enqueue_followup(db, parent, card=None, use_policy=False):
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        row=db.execute('SELECT * FROM tasks WHERE id=?',(parent,)).fetchone()
+        if not row or row['repo']!=FOLLOWUP_SCOPE or parent.startswith('followup-') or row['state'] not in ('review','done'):
+            raise ValueError('This task has no available follow-up')
+        proposal=json.loads(row['result']).get('proposal')
+        if not proposal or (use_policy and not followup_policy(db)):
+            raise ValueError('Follow-up proposal or authorization is missing')
+        source='Owner accepted follow-up from '+parent
+        if card is not None:
+            db.execute('INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?,?,1)',
+                       ('followup-feishu-'+str(card),FOLLOWUP_SCOPE,FOLLOWUP_POLICY,
+                        '飞书决定卡 #'+str(card),None,now()))
+        if use_policy:
+            source='Recorded owner decision for follow-up from '+parent
+        identity='followup-'+hashlib.sha256(parent.encode()).hexdigest()[:20]
+        return add(db,{**proposal,'id':identity,'kind':'plan','repo':row['repo'],
+                       'dependencies':[parent],'priority':row['priority']},source)
+
+def main():
+    p=argparse.ArgumentParser()
+    sub=p.add_subparsers(dest='action',required=True)
+    sub.add_parser('list')
+    a=sub.add_parser('add');a.add_argument('file',help='JSON task file, or - for stdin')
+    a=sub.add_parser('retry');a.add_argument('id')
+    a=sub.add_parser('accept');a.add_argument('id')
+    a=sub.add_parser('cancel');a.add_argument('id')
+    a=sub.add_parser('decision');a.add_argument('file',help='Owner decision JSON with id, scope, quote, source, optional expires')
+    a=sub.add_parser('revoke');a.add_argument('id')
+    a=sub.add_parser('recover');a.add_argument('id',help='Mark an interrupted running task blocked after inspecting its workspace')
+    args=p.parse_args();db=connect()
+    if args.action=='list':
+        print(json.dumps([dict(x) for x in db.execute('SELECT * FROM tasks ORDER BY priority,created')],ensure_ascii=False,indent=2))
+    elif args.action=='add':
+        v=json.loads(sys.stdin.read() if args.file=='-' else Path(args.file).read_text());print(add(db,v))
+    elif args.action=='decision':
+        v=json.loads(Path(args.file).read_text())
+        for k in ('id','scope','quote','source'):
+            if not isinstance(v.get(k),str) or not v[k].strip():raise ValueError('Missing '+k)
+        expires=v.get('expires')
+        if expires:expires=datetime.datetime.fromisoformat(expires).astimezone(datetime.timezone.utc).isoformat()
+        with db:
+            db.execute('INSERT INTO decisions VALUES(?,?,?,?,?,?,1)',(v['id'],v['scope'],v['quote'],v['source'],expires,now()))
+        print(v['id'])
+    elif args.action=='revoke':
+        with db:db.execute('UPDATE decisions SET active=0 WHERE id=?',(args.id,))
+    else:
+        row=db.execute('SELECT * FROM tasks WHERE id=?',(args.id,)).fetchone()
+        if not row:raise ValueError('Unknown task')
+        allowed={'retry':('blocked',),'accept':('review',),'cancel':('ready','blocked','review'),'recover':('running',)}
+        if row['state'] not in allowed[args.action]:raise ValueError('Action not allowed in current state')
+        state={'retry':'ready','accept':'done','cancel':'cancelled','recover':'blocked'}[args.action]
+        with db:
+            changed=db.execute('UPDATE tasks SET state=?,updated=? WHERE id=? AND state=?',
+                               (state,now(),args.id,row['state'])).rowcount
+            if changed!=1:raise ValueError('Task state changed; refresh before retrying')
+            db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(args.id,now(),state,'Owner action: '+args.action))
+        write_handoff(db,args.id)
+        print(state)
+
+if __name__=='__main__':
+    main()

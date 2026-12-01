@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Publish CPU check statuses; run PR code only inside the Linux ephemeral VM."""
+import datetime
+import shutil
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import urllib.request
+import uuid
+
+REPO = '<your-github>/<your-repo>'
+REMOTE = '<linux-user>@<linux-host>'
+CONTEXT = 'isolated-vm-cpu'
+env = dict(os.environ)
+env['PATH'] = os.path.expanduser('~/.local/bin') + ':/usr/bin:/bin:/usr/sbin:/sbin'
+for scheme, proxy in urllib.request.getproxies().items():
+    if scheme in ('http', 'https', 'all'):
+        env[scheme.upper() + '_PROXY'] = proxy
+env.update(GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_0='credential.helper',
+           GIT_CONFIG_VALUE_0='!$HOME/.local/bin/gh auth git-credential',
+           GIT_CONFIG_KEY_1='core.hooksPath', GIT_CONFIG_VALUE_1='/dev/null',
+           GIT_CONFIG_KEY_2='core.fsmonitor', GIT_CONFIG_VALUE_2='false')
+
+def gh(path, body=None):
+    argv = [os.path.expanduser('~/.local/bin/gh'), 'api', f'repos/{REPO}/{path}']
+    if body is not None:
+        argv += ['--method', 'POST', '--input', '-']
+    r = sp.run(argv, input=None if body is None else json.dumps(body), env=env,
+               text=True, capture_output=True, check=True, timeout=60)
+    return json.loads(r.stdout)
+
+def status(sha, state, text):
+    gh('statuses/' + sha, {'state': state, 'context': CONTEXT, 'description': text[:140]})
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--rerun', type=int, help='rerun the current head of one explicitly selected PR')
+    args = parser.parse_args()
+    prs = gh('pulls?state=open&base=main&per_page=100')
+    completed = 0
+    for pr in prs:
+        if args.rerun is not None and pr['number'] != args.rerun:
+            continue
+        if not {'deliver', 'ci-vm'}.intersection(label['name'] for label in pr['labels']):
+            continue
+        if pr['head']['repo']['full_name'] != REPO:
+            continue
+        sha = pr['head']['sha']
+        previous = next((s for s in gh(f'commits/{sha}/status')['statuses'] if s['context'] == CONTEXT), None)
+        if previous and args.rerun != pr['number']:
+            if previous['state'] in ('success', 'failure'):
+                continue
+            age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(previous['updated_at'].replace('Z', '+00:00'))
+            if age.total_seconds() < 1200:
+                continue
+        if completed >= 2:
+            break
+        remote_file = os.path.expanduser('~/agent-ci/source-') + uuid.uuid4().hex + '.tar'
+        status(sha, 'pending', 'Waiting for isolated KVM CPU checks (2 vCPU / 2 GiB)')
+        try:
+            with tempfile.TemporaryDirectory(prefix='autoloop-vm-ci-') as tmp:
+                root = Path(tmp)
+                git = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false']
+                def run(args, **kw):
+                    return sp.run(args, env=env, check=True, timeout=120, capture_output=True, **kw)
+                run(git + ['init', '--bare', '--template=', str(root / 'objects.git')])
+                bare = git + ['--git-dir=' + str(root / 'objects.git')]
+                run(bare + ['fetch', '--no-tags', f'https://github.com/{REPO}.git', sha])
+                run(bare + ['archive', '--format=tar', '--output=' + str(root / 'source.tar'), sha])
+                shutil.copyfile(root / 'source.tar', remote_file)
+                r = sp.run([os.path.expanduser('~/agent-ci/bin/vm-ci.py'), '--archive', remote_file],
+                           env=env, capture_output=True, text=True, timeout=720)
+                receipt = json.loads(r.stdout.strip().splitlines()[-1])
+                exit_code = receipt['exit_code']
+                if (r.returncode != exit_code or not receipt['disk_and_keys_removed']
+                        or receipt.get('error') or exit_code < 0 or exit_code in (124, 125, 255)):
+                    raise RuntimeError('VM execution or cleanup did not complete')
+                status(sha, 'success' if exit_code == 0 else 'failure',
+                       ('CPU contracts passed; ' if exit_code == 0 else 'CPU contracts failed in guest; ') + receipt['id'])
+                print(f'PR #{pr["number"]} {sha[:12]}: ' + json.dumps(receipt))
+        except Exception as e:
+            status(sha, 'error', 'VM infrastructure error; merge blocked until a successful rerun')
+            # Exception strings may contain transport diagnostics; keep logs free of command environments.
+            print(f'PR #{pr["number"]}: infrastructure error ({type(e).__name__})')
+            raise
+        finally:
+            Path(remote_file).unlink(missing_ok=True)
+        completed += 1
+    if not completed:
+        print('没有新的 PR 提交需要 VM CPU 检查。')
+
+if __name__ == '__main__':
+    main()
