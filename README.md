@@ -1,29 +1,62 @@
-# Autoloop Hub · 多模型协同与 Agent 自动化中台
+# Autoloop Hub · 全平台多模型协同与 Agent 自动化中台
 
 > **人的注意力是最宝贵的资产。**
-> 同时开 3–5 个聊天窗口催不同 AI 干活，人很快就会变成给 AI 打工的“人工消息中转站”。
-> 这套工具的核心目标只有一句话：**把多模型各放回最擅长的位置，把日常流程自动化，让人只出现在「提需求」和「最后拍板（批奏折）」两个节点。**
+> 当你同时开 3–5 个 AI 聊天窗口，一边催这个写代码、一边让那个改方案、再手动把报错贴给第三个查 Bug 时，其实不是 AI 在给你打工，而是你在给 AI 当“人工消息中转站”。
+>
+> 这套系统的核心目标只有一句话：
+> **把每个模型放回它最擅长的位置，把重复流程自动化，把电脑环境与个人项目彻底解耦，让人只出现在「提需求」和「最后拍板（批奏折）」两个节点。**
 
 ---
 
-## 一、为什么不靠单一模型？（御三家性格公式）
+## 一、从“聊天式”到“中台式”：这套系统解决什么问题？
 
-每个大模型都有明显“偏科”，多模型协同本质上是**管理学问题**：搞清楚每个模型的性格，放在最合适的位置上。
+| 维度 | 传统聊天式用法 | Autoloop Hub 中台用法 |
+| :--- | :--- | :--- |
+| **启动方式** | 人是一切的起点，不开窗口就不干活 | 支持手动一键协同，也支持 PR/Issue/定时事件自动触发 |
+| **模型使用** | 单一模型包打天下，遇到偏科反复返工 | **总调度 + 独立军师 + 硬核执行/铁面审查**各司其职 |
+| **人类介入点** | 每走一小步就被追问“要不要继续” | **先问清单**明确红线：清单外直接做完实测，只在关键节点请示 |
+| **电脑与环境** | 换一台电脑或换系统就满屏报错 | **Windows / macOS / Linux 全适配**，单机/多机自动切换 |
+| **记忆与规则** | 换个工具或新开对话就要把偏好重新说一遍 | 共享记忆 + 多端规则自动同步，记住「已定的事」和「定了不做的事」 |
 
-| 角色定位 | 推荐模型 / 工具 | 性格特点（强项 + 短板） | 在本套系统里干什么 |
+### 全景工作流架构
+
+```mermaid
+flowchart LR
+    U["人类：提需求 / 最后拍板"] --> C["总调度 Coordinator<br/>(Claude / Opus / Gemini)"]
+    E["外部信号（可选）<br/>GitHub PR · Issue · 定时巡检"] --> C
+
+    C -->|"1. 背靠背独立规划（不喂草稿）"| G["军师 / 文案<br/>Gemini (agy-ask)"]
+    C -->|"2. 接口定死的硬核开发 / 排障"| X["硬核执行 / 铁面审查<br/>Codex (codex-worker)"]
+    G -->|"方案对比 & 文案润色"| C
+    X -->|"代码 Diff & 分级审查结论"| C
+
+    X -.->|"审查僵局"| A["跨模型仲裁<br/>(gemini_arbiter)"]
+    A -->|"MUST_FIX / OVERRIDE_OK"| C
+
+    C -->|"命中先问清单 / 最终验收"| U
+    C <-->|"读写偏好与项目结论"| M["共享记忆 & 多端规则层<br/>remember · shared-rules.md"]
+```
+
+---
+
+## 二、御三家性格公式：为什么不靠单一模型？
+
+多模型协同本质上是**管理学问题**——搞清楚每个模型的“性格”，放在最合适的位置上，扬长避短：
+
+| 岗位 | 推荐模型 / 工具 | 性格公式（强项 + 短板） | 在本套系统里的职责 |
 | :--- | :--- | :--- | :--- |
-| **总调度（大管家）** | Claude Opus（或 Antigravity 内置 Opus / Gemini 平替） | 理解半截话能力强、架构与前端审美在线；偶尔偷懒漏边界 | 听懂人的需求、拆任务、派活给下属、验收 diff 并向人汇报 |
-| **独立军师 / 文案** | Gemini（`agy-ask`） | 沟通舒服、有灵性、全局规划与文案结构极佳；细节执行偏粗心 | **背靠背独立出方案**（不喂主控草稿防回声室）、润色汇报/PPT、审查僵局仲裁 |
+| **总调度（大管家）** | Claude Opus（或 Antigravity 内置 Opus / Gemini 平替） | 理解半截话能力强、架构与前端审美在线；偶尔偷懒漏边界 | 听懂人的真实意图、拆解任务、派活给下属、验收 diff 并用“人话”汇报 |
+| **独立军师 / 文案** | Gemini（`agy-ask`） | 沟通舒服、有灵性、全局规划与文档/PPT 结构极佳；细节执行偏粗心 | **背靠背独立出方案**（不喂主控草稿防回声室）、润色汇报与项目书、审查僵局仲裁 |
 | **硬核后端 / 铁面审查** | GPT / Codex（`codex-worker`） | 后端、算法、查修 Bug、找边界漏洞极强；沟通较生硬 | 接口定死的独立模块开发、只读排障、**分级代码审查**（只拦真错，不挑风格） |
 
-> **没订全三家也能用！**
-> 哪怕你现在只有 1–2 个模型（比如只有 Antigravity，或只有 Codex + Claude），`scripts/setup.py` 会自动探测你电脑上实际装了什么，只启用可用模型并自动选好默认大管家；以后新订了模型，一条命令 `collab-dispatch switch-coordinator <provider>` 就能无痛换帅。
+> **没订全三家也能直接用！**
+> 哪怕你目前只有 1 个或 2 个模型（例如只有 Antigravity，或只有 Codex + Claude），运行 `python3 scripts/setup.py` 会自动扫描你电脑上实际安装了什么，只点亮可用模型并自动选定大管家；以后新订了模型，一条 `collab-dispatch switch-coordinator <provider>` 即可无痛换帅。
 
 ---
 
-## 二、电脑环境彻底解耦（什么电脑都能用）
+## 三、全平台 & 个人项目彻底解耦（对号入座）
 
-每个人的电脑、系统和机器数量都不一样，因此本仓库把**「电脑环境」与「协作逻辑」完全拆开**：
+每个人的电脑系统、订阅情况、机器数量、代码仓库和团队规范都不同，因此本仓库把**“电脑环境”与“个人项目”完全抽离出代码**：
 
 | 解耦维度 | 你可能的情况 | 本仓库如何自动适配 |
 | :--- | :--- | :--- |
@@ -32,32 +65,41 @@
 | **个人代码仓库与规则** | 每个人仓库路径、高危文件、测试命令不同 | 全部抽离至 `~/.agent-autoloop/hub-config.json`（`allowed_paths` / `blocked_paths` / `high_risk_paths` / `forbidden_files` / `verify_commands`），代码里零个人项目硬编码 |
 | **已装模型与 Agent** | 任意 1/2/3 家订阅组合 | 自动扫描 `PATH` 与常见目录生成 `collab-config.json`；`sync_agent_rules.py` 默认只同步本机已安装工具的配置文件，不强行建空目录 |
 
+### 4 种常见使用姿势（按需渐进，不用一步到位）
+
+| 你的现状 | 推荐起步方式 | 需要配置的文件 |
+| :--- | :--- | :--- |
+| **A. 只有 1 台电脑 + 1–2 个模型** | 单机极速版（5 分钟跑通多模型 CLI + 本地记忆） | 运行 `setup.py` 自动生成，几乎零手改 |
+| **B. 1 台主力机 + 订齐多家模型** | 单机满血版（双模型并行规划 + Codex 分级审查 + 三端规则同步） | `collab-config.json` + `shared-rules.md` |
+| **C. 主力机 + 闲置电脑（Win/Mac/Linux 均可）** | 24h 无人值守中台版（PR 自动审查/修复/仲裁 + 合入核实） | 额外填写 `hub-config.json` + 接入 `agent-autoloop` |
+| **D. 多台设备切换办公（家/公司/服务器）** | 跨机共享记忆与规则同步版 | 额外设置 `AUTOLOOP_HUB_SSH` + `nodes.json` |
+
 ---
 
-## 三、30 秒上手：直接交给你的 Agent 装（推荐）
+## 四、30 秒上手：直接交给你的 Agent 装（推荐）
 
-不用自己一行行抄命令、也不用管自己是 Mac 还是 Windows。把仓库克隆下来（或直接把下面这段话发给你的 **Claude Code / Antigravity / Codex / Cursor**）：
+不用自己一行行抄命令、也不用管自己是 Windows、macOS 还是 Linux。把仓库克隆下来后，直接把下面这段话发给你的 **Claude Code / Antigravity / Codex / Cursor**：
 
 > **复制这段提示词发给你的 Agent：**
 >
-> 「请先克隆（或打开）`autoloop-hub` 仓库，完整阅读里面的 `README.md` 和 `INSTALL.md`。先运行 `python3 scripts/setup.py --json` 探测我这台电脑的环境，用人话告诉我发现了哪些可用工具，问我确认是单机用还是多机用、要不要同步通用规则，然后再照着装好并做一次真实试跑。跑通以后，问问我平时最想自动化或让双模型把关的一件事，帮我配好第一条规则。」
+> 「请先打开 `autoloop-hub` 仓库，完整阅读里面的 `README.md` 和 `INSTALL.md`。先运行 `python3 scripts/setup.py --json`（Windows 可用 `py -3`）探测我这台电脑的环境，用人话告诉我发现了哪些可用工具，问我确认是单机用还是多机用、要不要同步通用规则，然后再照着装好并做一次真实试跑。跑通以后，问问我平时最想自动化或让双模型把关的一件事，帮我配好第一条规则。」
 
-### 如果你想手动装（2 条命令）
+### 如果你想手动安装（3 条命令）
 
 ```bash
 git clone <this-repo-url> autoloop-hub
 cd autoloop-hub
-python3 scripts/setup.py          # 自动探测 OS 与本机 CLI，生成配置并安装命令
-collab-dispatch status            # 核对本机已点亮的模型与默认大管家
+python3 scripts/setup.py          # Windows 可用 py -3 scripts/setup.py；自动探测 OS 与本机 CLI
+collab-dispatch status            # 核对本机已点亮的模型、路径与默认大管家
 ```
 
 ---
 
-## 四、核心配置 + 逐句“人话翻译”
+## 五、三份核心配置 + 逐句“人话翻译”
+
+运行 `scripts/setup.py` 后，会在 `~/.agent-autoloop/` 下自动为你生成 3 份可自由编辑的本地配置（均与代码解耦，互不覆盖）：
 
 ### 1. 多模型调度配置：`~/.agent-autoloop/collab-config.json`
-
-安装脚本会自动按你电脑的真实路径生成这份文件（模板见 `configs/collab-config.example.json`）：
 
 ```json
 {
@@ -76,69 +118,133 @@ collab-dispatch status            # 核对本机已点亮的模型与默认大�
 
 **翻译成人话就是：**
 - `roles` 管**岗位分工**：平时谁当总指挥（`coordinator`）、谁当军师改文案（`strategist_copy`）、谁干硬核开发和代码审查（`rigorous_executor`）。
-- `providers` 管**具体工具在哪、开没开**：路径可以是命令名（如 `"codex"`），也可以是完整路径；还没订阅的模型把 `enabled` 设为 `false`，随时订阅随时开。
+- `providers` 管**具体工具在哪、开没开**：路径可以是命令名（如 `"codex"`），也可以是自动探测出的完整路径；还没订阅的模型设为 `"enabled": false` 即可。
 - 以后订阅了 Claude Code，不用改代码，运行 `collab-dispatch switch-coordinator claude_cli` 一行切大管家。
 
-### 2. 多端共享规则与「先问清单」：`~/.agent-autoloop/shared-rules.md`
+### 2. 项目与中台策略配置：`~/.agent-autoloop/hub-config.json`
 
-模板见 `configs/shared-rules.example.md`，改完运行 `python3 ~/.agent-autoloop/bin/sync_agent_rules.py` 即可同步到本机已安装的 `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`：
+```json
+{
+  "owner": "<your-github>",
+  "owner_id": 0,
+  "default_repo": "<your-github>/<your-repo>",
+  "repos": {
+    "<your-github>/<your-repo>": {
+      "allowed_paths": ["src/**", "tests/**", "docs/**", "README.md"],
+      "blocked_paths": [".env", ".env.*", "*.pem", "*.key", "*.pt", "*.ckpt"],
+      "high_risk_paths": ["src/auth/**", "src/billing/**", "configs/production*.json"],
+      "forbidden_files": [],
+      "verify_commands": ["pytest -q"],
+      "memory_doc": "project.md"
+    }
+  }
+}
+```
 
-- **先问清单（Ask-first List）**：只把**删数据、停服、花钱、对外发消息、改主线方向、动密钥/权限**放进“必须先请示”；**清单之外直接查清、改全、实测、交结果**，彻底告别 Agent 走一步问一句“要不要继续”。
+**翻译成人话就是：**
+- `allowed_paths` / `blocked_paths`：给自动开发和自动修复划好**电子围栏**——哪些目录允许 AI 改，哪些文件（密钥、环境变量、大模型权重）碰都不许碰。
+- `high_risk_paths`：**分级审查升档清单**——普通文件默认 `high` 档审查省额度，一旦 PR 改到了鉴权、计费、生产配置等高危路径，自动升档 `xhigh` 深度审查。
+- `forbidden_files` / `verify_commands`：PR 合入 `main` 后，`post_merge_verify.py` 自动拉取最新主干，检查有没有违规文件、跑一遍你的测试命令，**全绿静默零打扰，失败才告警**。
+
+### 3. 多端共享规则与「先问清单」：`~/.agent-autoloop/shared-rules.md`
+
+编辑完运行 `python3 ~/.agent-autoloop/bin/sync_agent_rules.py`，自动同步到你本机已安装的 `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`：
+
+- **先问清单（Ask-first List）**：只有**删数据、停服、花钱、对外发消息、改产品/实验主线方向、新建或轮换密钥、修改权限**必须先请示；**清单之外直接查清、改全、实测、交结果**，绝不走一步问一句“要不要继续”。
 - **纠偏升级阶梯（防“屎山”）**：
-  1. 能机械拦截的，优先在当次 PR 固化成**单元测试 / 类型检查 / 静态守卫**（报错写清改法）；
-  2. 能靠结构防错的，调整接口或目录让错误写不出来；
-  3. 文字规则只做兜底，一旦被自动检查完全守住，就把旧文字删掉。
-- **决策记忆**：把「已定的事（带日期与原话）」和「定了不做的事」记进记忆或仓库文档，避免 Agent 反复弹窗打扰你。
+  1. **能机械拦截的写成检查**：每次被你纠正或审查退回，优先在当次 PR 固化为单元测试、类型检查或静态守卫（报错写清改法），严禁靠删测试过关；
+  2. **能靠结构防错的改结构**：调整接口或目录边界，让错误写法从根本上写不出来；
+  3. **文字规则只作兜底**：只写做什么/不做什么，不堆事故流水账；一旦被自动检查守住，就删掉对应文字。
+- **决策记忆**：把「已定的事（带日期与原话）」和「定了不做的事」沉淀进记忆或文档，防止 Agent 反复弹窗确认已经拍过板的事。
 
 ---
 
-## 五、第一天就能抄的 4 个实战场景
+## 六、第一天就能抄的 6 个实战场景
 
-### 场景 1：大方案背靠背并行规划（防单一模型盲区）
+### 场景 1：大方案背靠背并行规划（防一言堂与盲区）
 ```bash
-collab-dispatch plan --file docs/spec.md "给这个需求出架构方案与风险边界"
+collab-dispatch plan --file docs/spec.md "给这个需求出架构方案、里程碑与风险边界"
 ```
-Gemini 独立出方案（不看别人草稿）+ Codex 独立抓边界漏洞与实现风险，大管家汇总后再给你拍板。
+Gemini 独立出方案（不看别人草稿）+ Codex 独立抓边界漏洞与实现风险，大管家核对后合并给你拍板。
 
 ### 场景 2：提 PR 前让 Codex 做“分级代码审查”
 ```bash
-# 普通改动用默认 high 推理
+# 普通改动用默认 high 推理（省 30%–50% 额度）
 codex-worker --mode review --cwd . "只读审查当前 git diff，严格区分挡上线与建议"
 
 # 涉及资金、权限、数据防泄漏等高危文件，一键升档 xhigh
 codex-worker --mode review --xhigh --cwd . "高危合同与安全审查"
 ```
-只拦会算错结果、丢数据、越权或崩溃的**真错**，不拿代码风格浪费你的注意力。
+只拦会算错结果、丢数据、越权、泄露凭据或导致崩溃的**真错**，不拿代码风格浪费你的注意力。
 
-### 场景 3：跨会话/跨端共享记忆（单机开箱即用，多机自动广播）
+### 场景 3：汇报、PPT、项目书与“人话文案”润色
 ```bash
-remember profile add "回复默认简明中文，先给结论再给细节"
-remember project add my-app "后端测试统一用 pytest -q，禁止跳过集成测试"
+agy-ask --copy --file docs/release-notes.md "改写成面向非技术用户的更新说明，只写发生了什么和要做什么"
+agy-ask --ppt --file docs/progress.md "整理成 8 页阶段汇报 PPT 大纲"
+agy-ask --proposal --file notes.md "起草一份带量化验收指标的项目书"
+```
+严格忠于原始事实与数字，绝不编造指标，缺失数据自动标 `[待补]`。
+
+### 场景 4：复杂 Bug 根因深挖 & 独立后端模块派活
+```bash
+# 只读排障（不改文件、不提交，只找根因与最小复现）
+codex-worker --mode debug --cwd . "定位并发写入偶尔丢状态的原因，并给出验证步骤"
+
+# 接口已定死的独立模块开发（限制在当前目录，不 push）
+codex-worker --mode dev --cwd . "按 docs/api.md 实现限流中间件及单元测试"
+```
+
+### 场景 5：跨会话 / 跨设备共享记忆（单机开箱即用，多机自动广播）
+```bash
+remember profile "回复默认简明中文，先给结论再给细节"
+remember project "后端测试统一用 pytest -q，禁止跳过集成测试"
 remember list
 ```
 - **单机用户**：直接读写本机记忆，零额外依赖。
-- **多机用户**：设置环境变量 `AUTOLOOP_HUB_SSH=user@your-hub`（Windows OpenSSH / macOS / Linux 均可）并在中台配置 `~/.agent-autoloop/nodes.json`，一条命令自动广播同步到所有登记设备。
+- **多机用户**：设置 `AUTOLOOP_HUB_SSH=user@your-hub`（Windows OpenSSH / macOS / Linux 均可）并在中台配置 `~/.agent-autoloop/nodes.json`，一条命令自动广播同步到所有登记设备。
 
-### 场景 4：进阶 24 小时常驻自动化中台（Windows / macOS / Linux 全适配，可选）
-无论你用的是 **Windows 电脑、Mac Mini 还是 Linux 服务器**，都可以搭配开源内核 [`KKKKhazix/agent-autoloop`](https://github.com/KKKKhazix/agent-autoloop) 与本仓库 `hub/` 脚本，在 `~/.agent-autoloop/hub-config.json` 里填上你自己的仓库与规则，即可跑通无人值守闭环：
-- **事件驱动**：GitHub Issue/PR、定时巡检（Windows 任务计划程序 / macOS `launchd` / Linux `cron` 均可）自动触发，无新事件零 Token 消耗；
-- **PR 自动交付**：Codex 分级审查（命中 `high_risk_paths` 自动升档 `xhigh`）→ 退回自动修复（`autofix.py`）→ 僵局由 Gemini 跨模型仲裁（`gemini_arbiter.py`）→ 合入后自动跑 `verify_commands` 核实（`post_merge_verify.py`）；
-- **安全护栏**：有界重试、额度耗尽自动挂起并在刷新后恢复（`cron_quota_resume.py`），绝不无限烧钱死循环。
+### 场景 6：进阶 24 小时常驻自动化中台（Windows / macOS / Linux 全适配）
+无论你用的是 **Windows 电脑、Mac Mini 还是 Linux 服务器**，都可以搭配开源内核 [`KKKKhazix/agent-autoloop`](https://github.com/KKKKhazix/agent-autoloop) 与本仓库 `hub/` 脚本，构建无人值守的工程闭环：
+- **四项硬核保障（人话版）**：
+  1. **挂起零消耗**：发完请示就“游戏存档”下班，不空轮询、不烧 Token，等你拍板后再读档接续原对话；
+  2. **任务与事件账本**：本地 SQLite 任务台账（`tasks.db`），断电或网络抖动重启后不重跑、不漏单；
+  3. **指令与数据分离**：外部 Issue/PR 评论作为证据输入，配合电子围栏（`allowed_paths` / `blocked_paths`）防越权修改；
+  4. **有界重试与自动续跑**：审查退回最多有限轮自动修复（`autofix.py`），僵局触发 Gemini 跨模型仲裁（`gemini_arbiter.py`）；额度耗尽自动挂起并在刷新后恢复（`cron_quota_resume.py`），绝不无限烧钱死循环。
+- **零 Token 定时巡检**（Windows 任务计划程序 / macOS `launchd` / Linux `cron` 均可）：
+  - `post_merge_verify.py`：主干有新合入才拉取并跑验收命令，无新提交零开销直接退出；
+  - `cron_neat_freak_check.py`：每周检查记忆长度、规则一致性与文档漂移，自动清理“历史包袱”。
 
 ---
 
-## 六、仓库目录一览
+## 七、常用命令速查表
+
+| 命令 | 作用 |
+| :--- | :--- |
+| `python3 scripts/setup.py --check` | 只读探测本机 OS、Python、PATH 与已安装 CLI |
+| `python3 scripts/setup.py` | 跨平台安装 CLI、生成本机 `collab-config.json` / `hub-config.json` / `shared-rules.md` |
+| `collab-dispatch status` | 查看当前大管家、可用 Provider 与真实可执行路径状态 |
+| `collab-dispatch switch-coordinator <name>` | 一键切换大管家（如 `agy_opus`、`agy_gemini`、`claude_cli`） |
+| `collab-dispatch plan "需求"` | 并行触发 Gemini 规划 + Codex 审视 |
+| `agy-ask [--plan\|--copy\|--ppt\|--proposal]` | 独立调用 Gemini / Opus 做规划、润色、PPT 或项目书 |
+| `codex-worker --mode [review\|debug\|dev]` | 调用 Codex 做分级代码审查（支持 `--xhigh`）、排障或独立开发 |
+| `remember [list\|profile\|project\|update\|delete]` | 维护共享记忆（自动适配单机本机模式 / 多机中台模式） |
+| `python3 ~/.agent-autoloop/bin/sync_agent_rules.py` | 将 `shared-rules.md` 同步到本机已安装的 Claude/Codex/Gemini 规则文件 |
+| `python3 scripts/sanitize_check.py` | 提交前全量校验 Python 语法 + 拦截私网 IP/路径/密钥泄露 |
+
+---
+
+## 八、仓库目录结构
 
 ```text
 autoloop-hub/
-├── README.md                    # 本文档（理念、解耦设计、上手指南）
-├── INSTALL.md                   # 写给 Agent 的自动探测与安装说明书
+├── README.md                    # 本文档（理念、架构、解耦设计、实战场景与速查）
+├── INSTALL.md                   # 写给 Agent 的自动环境探测与安装引导说明书
 ├── collab/                      # 本机多模型协作 CLI（跨平台）
 │   ├── collab-dispatch          # 动态路由 / 并行规划 / 一键切换大管家
 │   ├── agy-ask                  # Gemini / Opus 独立规划、文案、PPT、项目书
 │   └── codex-worker             # Codex 后端开发、排障、分级审查（high/xhigh）
 ├── memory/                      # 共享记忆与多端规则同步（单机/多机自适应）
-│   ├── remember                 # 统一入口（有 SSH 走中台，无 SSH 走本地）
+│   ├── remember                 # 统一入口（有 AUTOLOOP_HUB_SSH 走中台，无则走本地）
 │   ├── remember.py              # 记忆 CRUD 与修订管理
 │   ├── shared_memory.py         # 记忆编译与本地安装
 │   ├── publish_shared_memory.py # 本地发布 + 按 nodes.json 可选多机广播
@@ -146,7 +252,11 @@ autoloop-hub/
 │   └── shared-memory-windows.ps1
 ├── hub/                         # 进阶：全平台中台自动化脚本（Windows / macOS / Linux）
 │   ├── hub_config.py            # 统一读取 hub-config.json + 跨平台文件锁与路径解析
-│   └── ...                      # 任务调度、PR 审查/修复、Gemini 仲裁、合入核实、额度恢复
+│   ├── tasks.py / worker.py / plan_worker.py
+│   ├── autofix.py / delivery-autofix.ts / delivery-entry.py / reviews.py
+│   ├── gemini_bridge.py / gemini_arbiter.py / claude_bridge.py
+│   ├── post_merge_verify.py / cron_quota_resume.py / cron_neat_freak_check.py
+│   └── quotas.py / telemetry.py / monitor_data.py / receipt_triage.py / test_tasks.py
 ├── configs/                     # 脱敏配置模板（复制后按本机环境与项目填写）
 │   ├── collab-config.example.json
 │   ├── hub-config.example.json  # 个人仓库、白名单、高危审查路径、合入核实命令
@@ -164,19 +274,20 @@ autoloop-hub/
 
 ---
 
-## 七、提交前安全自检
+## 九、常见问题排查（FAQ）
 
-如果你基于本仓库做二次定制或分享给他人，推送前务必运行：
-
-```bash
-python3 scripts/sanitize_check.py
-```
-
-自动检查全部 Python 脚本语法，并拦截私网/Tailscale IP、本机绝对路径、个人账号与 Token/密钥，确保 **0 语法错误、0 敏感泄露**。
+- **Q1：Windows 上没有 `python3` 命令怎么办？**
+  使用 `py -3 scripts/setup.py` 或 `python scripts/setup.py` 即可；安装器会在 `%USERPROFILE%\.local\bin` 下自动生成 `.cmd` 包装脚本。
+- **Q2：`collab-dispatch status` 显示某个模型 `bin:MISSING`？**
+  说明该 CLI 未安装或不在常见目录。先确认本机是否已安装（如 `which codex` / `where codex`），再把真实路径填进 `~/.agent-autoloop/collab-config.json`，或直接重跑 `python3 scripts/setup.py --force-config`。
+- **Q3：我只有一台电脑，不想折腾 SSH 和远程服务器，能用吗？**
+  完全可以。不要设置 `AUTOLOOP_HUB_SSH`，也不用建 `nodes.json`，所有 CLI（`collab-dispatch`、`agy-ask`、`codex-worker`、`remember`、`sync_agent_rules.py`）和本地中台都会自动以纯单机模式运行。
+- **Q4：我想分享给朋友或二次开发，怎么保证不泄露隐私？**
+  推送前运行 `python3 scripts/sanitize_check.py`，自动检查全部 Python 语法并拦截私网/Tailscale IP、本机绝对路径、个人账号与密钥/Token。
 
 ---
 
 ## 致谢与灵感来源
 
-- 自动化中台内核与“极简内核 + 万物皆插件 + 交给 Agent 安装”的工程范式致敬开源项目 [**`KKKKhazix/agent-autoloop`**](https://github.com/KKKKhazix/agent-autoloop) 与数字生命卡兹克的多模型协同实践分享。
-- 本仓库在其理念之上，整理了跨平台多模型本地调度 CLI、单机/多机自适应共享记忆与规则同步，以及一套可按需裁剪的实战中台脚本。
+- 自动化中台内核与“极简内核 + 万物皆插件 + 交给 Agent 安装”的工程范式致敬开源项目 [**`KKKKhazix/agent-autoloop`**](https://github.com/KKKKhazix/agent-autoloop) 与数字生命卡兹克关于多模型协同与 Agent 自动化的实践分享。
+- 本仓库在其理念之上，整理了全平台（Windows / macOS / Linux）多模型本地调度 CLI、单机/多机自适应共享记忆与规则同步，以及与个人项目彻底解耦的可裁剪中台脚本。
