@@ -1,0 +1,19 @@
+{
+  "comment": "可选示例：在 ~/.agent-autoloop/config.json 的 channels 字段中同时启用国内飞书与国际版 Lark 双通道（独立 CLI / profile，互不干扰）。所有密钥与 ID 请替换为你的真实值，切勿提交到公开仓库。",
+  "channels": {
+    "desktop": {
+      "key": "<your-desktop-channel-key>"
+    },
+    "feishu": {
+      "key": "<your-feishu-channel-key>",
+      "user": "<your-feishu-open-id>",
+      "lark": "~/.local/bin/lark-cli"
+    },
+    "lark": {
+      "use": "feishu",
+      "key": "<your-lark-intl-channel-key>",
+      "user": "<your-lark-intl-open-id>",
+      "lark": "~/.local/bin/lark-cli-intl"
+    }
+  }
+}

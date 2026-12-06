@@ -114,7 +114,29 @@ def add_routes(rules: dict, bundle: dict, nodes: dict) -> dict:
     return rules
 
 
+def ensure_repo_docs(source: Path, repositories: tuple[str, ...] | None = None) -> list[str]:
+    """Auto-create starter <repo>.md memory files for configured repositories."""
+    repos = repositories if repositories is not None else tuple(memory.PROJECTS.keys())
+    created: list[str] = []
+    source.mkdir(parents=True, exist_ok=True)
+    for repo in repos:
+        stem = memory.PROJECTS.get(repo) or repo.rsplit("/", 1)[-1].lower()
+        if not memory.DOC_NAME.match(stem) or stem in memory.META_DOCUMENTS:
+            continue
+        target = source / f"{stem}.md"
+        if not target.exists():
+            starter = (
+                f"# {repo}\n\n"
+                f"- 仓库：`{repo}`\n"
+                f"- 说明：已自动接入 Autoloop 共享记忆；可通过 `remember project --doc {stem} \"<结论>\"` 补充项目事实。\n"
+            )
+            memory.atomic(target, starter.encode("utf-8"))
+            created.append(stem)
+    return created
+
+
 def _publish_inner(check_only: bool) -> None:
+    ensure_repo_docs(SOURCE)
     bundle = memory.compile_source(SOURCE)
     nodes = load_nodes()
 

@@ -72,7 +72,7 @@ flowchart LR
 | **A. 只有 1 台电脑 + 1–2 个模型** | 单机极速版（5 分钟跑通多模型 CLI + 本地记忆） | 运行 `setup.py` 自动生成，几乎零手改 |
 | **B. 1 台主力机 + 订齐多家模型** | 单机满血版（双模型并行规划 + Codex 分级审查 + 三端规则同步） | `collab-config.json` + `shared-rules.md` |
 | **C. 主力机 + 闲置电脑（Win/Mac/Linux 均可）** | 24h 无人值守中台版（PR 自动审查/修复/仲裁 + 合入核实） | 额外填写 `hub-config.json` + 接入 `agent-autoloop` |
-| **D. 多台设备切换办公（家/公司/服务器）** | 跨机共享记忆与规则同步版 | 额外设置 `AUTOLOOP_HUB_SSH` + `nodes.json` |
+| **D. 多台设备切换办公（家/公司/服务器，可选）** | 跨机共享记忆与规则同步版（按需叠加 `optional/syncbox/` 非代码文件同步） | 额外设置 `AUTOLOOP_HUB_SSH` + `nodes.json`（可选 `optional/syncbox/`） |
 
 ---
 
@@ -262,7 +262,16 @@ autoloop-hub/
 │   ├── hub-config.example.json  # 个人仓库、白名单、高危审查路径、合入核实命令
 │   ├── shared-rules.example.md  # 多端共享规则与先问清单模板
 │   ├── nodes.example.json       # 可选：多机同步节点清单
+│   ├── gitignore.global.example # 可选：全局 Git 忽略模板（LaTeX/Office/缓存/权重）
+│   ├── channels-dual-feishu-lark.example.json # 可选：国内飞书 + 国际版 Lark 双通道模板
 │   └── hub-env.example.env
+├── optional/                    # 可选扩展模块（仅多机协作等进阶场景按需启用，单机无需安装）
+│   └── syncbox/                 # 仅多机可选：跨机非代码文件同步（Syncthing + 30天历史版本 + 双轨规范）
+│       ├── README.md
+│       └── init_syncbox.py
+├── docs/                        # 进阶与跨平台实战指南
+│   ├── agent-handoff-template.md # 知识分层（单机即用/多机可选）+ 新机/新 AI 交接 Prompt 模板
+│   └── windows-bootstrap.md     # Windows 11 接入指南（含多机可选 OpenSSH/Node 24/Tailscale 避坑）
 ├── skills/                      # 可直接导入 Agent 的技能说明（SOP）
 │   ├── multi-model-collab/SKILL.md
 │   └── autoloop-ops/SKILL.md
