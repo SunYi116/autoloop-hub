@@ -22,7 +22,7 @@ DENY_TOOLS = [
 
 
 def configure_stdio() -> None:
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
             try:
@@ -106,6 +106,8 @@ def run_gemini(req: dict) -> dict:
             )
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": f"timeout after {wait}s"}
+        except OSError as exc:
+            return {"ok": False, "error": f"failed to launch agy: {exc}"}
     try:
         data = json.loads(res.stdout)
     except ValueError:
@@ -187,12 +189,17 @@ def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.ag
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"ssh transport timeout after {timeout + 30}s"}
-    lines = [line for line in res.stdout.strip().splitlines() if line.strip()]
-    if lines:
+    raw_out = res.stdout.strip()
+    if raw_out:
         try:
-            return json.loads(lines[-1])
+            return json.loads(raw_out)
         except ValueError:
-            pass
+            lines = [line for line in raw_out.split("\n") if line.strip()]
+            if lines:
+                try:
+                    return json.loads(lines[-1])
+                except ValueError:
+                    pass
     return {"ok": False, "error": (res.stderr or res.stdout or f"ssh exited {res.returncode}").strip()}
 
 

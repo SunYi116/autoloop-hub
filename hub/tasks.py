@@ -182,9 +182,9 @@ def main():
     if args.action=='list':
         print(json.dumps([dict(x) for x in db.execute('SELECT * FROM tasks ORDER BY priority,created')],ensure_ascii=False,indent=2))
     elif args.action=='add':
-        v=json.loads(sys.stdin.read() if args.file=='-' else Path(args.file).read_text());print(add(db,v))
+        v=json.loads(sys.stdin.read() if args.file=='-' else Path(args.file).read_text(encoding='utf-8'));print(add(db,v))
     elif args.action=='decision':
-        v=json.loads(Path(args.file).read_text())
+        v=json.loads(Path(args.file).read_text(encoding='utf-8'))
         for k in ('id','scope','quote','source'):
             if not isinstance(v.get(k),str) or not v[k].strip():raise ValueError('Missing '+k)
         expires=v.get('expires')

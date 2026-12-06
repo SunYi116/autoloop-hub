@@ -222,6 +222,13 @@ def publish(check_only: bool) -> None:
 
 
 if __name__ == "__main__":
+    for _stream in (sys.stdout, sys.stderr):
+        _rec = getattr(_stream, "reconfigure", None)
+        if callable(_rec):
+            try:
+                _rec(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     publish(parser.parse_args().check)

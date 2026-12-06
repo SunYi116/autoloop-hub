@@ -35,7 +35,13 @@ BASE_DOCUMENTS = tuple(dict.fromkeys((*CORE_DOCUMENTS, *PROJECTS.values())))
 DOCUMENTS = BASE_DOCUMENTS + ('workflow',)
 START = '<!-- autoloop-shared-memory:start -->'
 END = '<!-- autoloop-shared-memory:end -->'
-SECRET = re.compile(r'-----BEGIN [^-]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-ant-|sk-proj-)\S+|Authorization:\s*Bearer\s+\S+', re.I)
+SECRET = re.compile(
+    r'-----BEGIN [^-]*PRIVATE KEY-----'
+    r'|\b(?:gh[pousr]_|github_pat_|sk-ant-|sk-proj-)\S+'
+    r'|Authorization:\s*Bearer\s+\S+'
+    r'|open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/\S+',
+    re.I,
+)
 
 
 def atomic(path, data):
@@ -194,9 +200,12 @@ def requested_prompt(text, include_profile=False):
         if repo.lower() in scope and doc_name in docs and doc_name not in matched_docs:
             matched_docs.append(doc_name)
     for name in docs:
-        if name not in META_DOCUMENTS and name.lower() in scope and name not in matched_docs:
+        if name in META_DOCUMENTS or name == 'project' or name in matched_docs:
+            continue
+        if re.search(rf'(?<![a-z0-9_-]){re.escape(name.lower())}(?![a-z0-9_-])', scope):
             matched_docs.append(name)
-    resources = any(term in scope for term in ('ssh','机器','工位机','资源清单','windows','tailscale','远程'))
+    cleaned_scope = re.sub(r'机器学习|机器人', '', scope)
+    resources = any(term in cleaned_scope for term in ('ssh', '机器', '工位机', '资源清单', 'windows', 'tailscale', '远程'))
     if not matched_docs and not resources and not include_profile:
         return ''
     return prompt(matched_docs[0] if len(matched_docs)==1 else None, resources=resources)

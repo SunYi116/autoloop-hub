@@ -29,7 +29,22 @@ PRESET_SUBDIRS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-STIGNORE_CONTENT = """// Ignore incomplete browser downloads, Office temp locks, OS metadata, and huge disk images
+STIGNORE_CONTENT = """// Ignore Git repos, secrets, model weights, caches, incomplete downloads, and OS metadata
+.git
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.bin
+node_modules
+.venv
+__pycache__
 *.crdownload
 *.part
 *.download

@@ -57,6 +57,7 @@ SECRET_PATTERNS = [
     ("GitHub Token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b")),
     ("API Key / Secret", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})\b")),
     ("Bearer Token", re.compile(r"Bearer\s+[A-Za-z0-9._-]{16,}", re.I)),
+    ("Feishu/Lark Webhook", re.compile(r"open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9_-]+", re.I)),
     ("Private/Tailscale IP", re.compile(
         r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
         r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
@@ -106,9 +107,9 @@ def check_no_secrets(text: str) -> None:
 
 def resolve_doc(name: str, *, allow_create: bool = False) -> Path:
     ensure_default_docs()
-    stem = name[:-3] if name.endswith(".md") else name
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", stem):
-        raise ValueError(f"非法记忆文档名 '{name}'（仅允许字母、数字、下划线与连字符）")
+    stem = (name[:-3] if name.endswith(".md") else name).lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", stem):
+        raise ValueError(f"非法记忆文档名 '{name}'（仅允许小写字母/数字开头，含字母、数字、点、下划线与连字符）")
     path = (SOURCE / f"{stem}.md").resolve()
     if path.parent != SOURCE.resolve():
         raise ValueError("拒绝访问记忆源目录之外的路径")
@@ -122,7 +123,8 @@ def resolve_doc(name: str, *, allow_create: bool = False) -> Path:
 
 
 def run_publish(sync_rules: bool = False) -> int:
-    r = subprocess.run([sys.executable, str(PUBLISH)], text=True, encoding="utf-8", capture_output=True)
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    r = subprocess.run([sys.executable, str(PUBLISH)], text=True, encoding="utf-8", errors="replace", capture_output=True, env=env)
     if r.returncode != 0:
         print("PUBLISH_FAILED:", r.stdout, r.stderr, file=sys.stderr)
         return r.returncode
@@ -273,4 +275,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        _rec = getattr(_stream, "reconfigure", None)
+        if callable(_rec):
+            try:
+                _rec(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     raise SystemExit(main())

@@ -36,7 +36,7 @@ def apply_answers(db):
     context = os.environ.get('AGENT_AUTOLOOP_CONTEXT')
     if not context:
         return
-    for answer in json.loads(Path(context).read_text()).get('answers', []):
+    for answer in json.loads(Path(context).read_text(encoding='utf-8')).get('answers', []):
         try:
             about = json.loads(answer.get('about') or '{}')
         except ValueError:
@@ -163,7 +163,7 @@ def run_queue(db):
         hold(db, task, response['failure'], result)
         return
     report = folder/f'gemini-plan-{task["attempts"]}.md'
-    report.write_text(response['report']+'\n')
+    report.write_text(response['report']+'\n', encoding='utf-8')
     result.update(report=str(report), summary=response['report'], completed='Gemini 规划报告已生成')
     question = response['question']
     if question:

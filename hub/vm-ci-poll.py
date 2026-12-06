@@ -73,9 +73,15 @@ def main():
                 run(bare + ['fetch', '--no-tags', f'https://github.com/{REPO}.git', sha])
                 run(bare + ['archive', '--format=tar', '--output=' + str(root / 'source.tar'), sha])
                 shutil.copyfile(root / 'source.tar', remote_file)
-                r = sp.run([os.path.expanduser('~/agent-ci/bin/vm-ci.py'), '--archive', remote_file],
-                           env=env, capture_output=True, text=True, timeout=720)
-                receipt = json.loads(r.stdout.strip().splitlines()[-1])
+                r = sp.run([sys.executable, os.path.expanduser('~/agent-ci/bin/vm-ci.py'), '--archive', remote_file],
+                           env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=720)
+                stdout_lines = [l for l in r.stdout.strip().splitlines() if l.strip()]
+                if not stdout_lines and ('BlockingIOError' in r.stderr or 'fcntl.flock' in r.stderr):
+                    print(f'PR #{pr["number"]} {sha[:12]}: VM busy (lock contention), skipping until next poll')
+                    continue
+                if not stdout_lines:
+                    raise RuntimeError('VM returned empty output')
+                receipt = json.loads(stdout_lines[-1])
                 exit_code = receipt['exit_code']
                 if (r.returncode != exit_code or not receipt['disk_and_keys_removed']
                         or receipt.get('error') or exit_code < 0 or exit_code in (124, 125, 255)):

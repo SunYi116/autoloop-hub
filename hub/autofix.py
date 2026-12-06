@@ -29,7 +29,7 @@ env['GIT_CONFIG_NOSYSTEM'] = '1'
 for scheme, proxy in urllib.request.getproxies().items():
     if scheme in ('http', 'https', 'all'):
         env[scheme.upper() + '_PROXY'] = proxy
-GIT = [GIT_BIN, '-c', f'credential.helper=!{GH} auth git-credential', '-c', f'core.hooksPath={os.devnull}',
+GIT = [GIT_BIN, '-c', 'core.quotePath=false', '-c', f'credential.helper=!"{GH}" auth git-credential', '-c', f'core.hooksPath={os.devnull}',
        '-c', 'core.fsmonitor=false', '-c', f'core.attributesFile={os.devnull}', '-c', 'commit.gpgsign=false']
 _POLICY = hub_config.get_repo_policy(REPO)
 ALLOWED = _POLICY['allowed_paths']
@@ -68,8 +68,7 @@ def run_codex(checkout, before, folder, turn, prompt):
         if not paths:
             return report,'Codex 未形成可提交修复，需要核实审查结论或缩小任务。'
         if len(paths)>20 or any(
-            not any(fnmatch.fnmatch(path, pattern) for pattern in ALLOWED)
-            or any(fnmatch.fnmatch(path, pattern) for pattern in DENIED)
+            not hub_config.path_allowed(REPO, path)
             or (work/path).is_symlink() for path in paths
         ):
             return report,'修复超出授权路径范围，或一次改动超过 20 个文件。'
@@ -127,7 +126,7 @@ def summarize_findings(findings, limit=5):
     return '\n'.join(lines)
 
 def wait_owner(number,why,allow_extra=False):
-    pending=json.loads((ROOT/'repairs'/str(number)/'request.json').read_text())
+    pending=json.loads((ROOT/'repairs'/str(number)/'request.json').read_text(encoding='utf-8'))
     if pending.get('ownerComment'):
         import tasks
         db=tasks.connect()
@@ -146,7 +145,7 @@ def wait_owner(number,why,allow_extra=False):
             'about':json.dumps({'repo':REPO,'number':number,'head':pending['head'],'allow_extra':allow_extra,'allow_override':allow_override},ensure_ascii=False)}]})
 
 def main():
-    context=json.loads(Path(os.environ['AGENT_AUTOLOOP_CONTEXT']).read_text())
+    context=json.loads(Path(os.environ['AGENT_AUTOLOOP_CONTEXT']).read_text(encoding='utf-8'))
     event=next((e for e in context.get('events',[]) if e.get('type')=='delivery.repair'),None)
     answer=context.get('answers',[])[-1] if context.get('answers') else None
     about=json.loads(answer.get('about','{}')) if answer else None
@@ -155,7 +154,7 @@ def main():
             receipt('本轮没有修复事件或本人决定，未修改。');return
         number=about.get('number')
         if about.get('repo')!=REPO or type(number) is not int or number<1:raise ValueError('Invalid resumed target')
-        request=json.loads((ROOT/'repairs'/str(number)/'request.json').read_text())
+        request=json.loads((ROOT/'repairs'/str(number)/'request.json').read_text(encoding='utf-8'))
         if about.get('head')!=request.get('head'):
             receipt('本人决定对应的提交已过期，未将旧决定用于新的修复任务。');return
     else:
@@ -168,7 +167,7 @@ def main():
     folder=ROOT/'repairs'/str(number);folder.mkdir(parents=True,exist_ok=True);folder.chmod(0o700)
     with (folder/'lock').open('a+b') as lock:
         hub_config.acquire_lock(lock, blocking=False)
-        ledger=folder/'history.json';history=json.loads(ledger.read_text()) if ledger.exists() else {'turns':0,'pushes':[]}
+        ledger=folder/'history.json';history=json.loads(ledger.read_text(encoding='utf-8')) if ledger.exists() else {'turns':0,'pushes':[]}
         pr=gh(f'pulls/{number}')
         if pr['head']['sha']!=expected:
             receipt('修复事件已过期，当前 PR 提交已变化，未覆盖新提交。');return
@@ -182,7 +181,7 @@ def main():
         if answer and answer.get('choice')==2 and about and about.get('allow_override'):
             owner_note = f'本人通过中台决定卡确认放行（head {expected[:12]}）'
             fill_pr_review_ledger(number, owner_note)
-            cmd([os.path.expanduser('~/.local/bin/gh'),'api',f'repos/{REPO}/statuses/{expected}','-X','POST',
+            cmd([GH,'api',f'repos/{REPO}/statuses/{expected}','-X','POST',
                  '-f','state=success','-f',f'context=delivery-owner/{number}',
                  '-f',f'description={owner_note}'])
             stopped=history.setdefault('stopped_heads',[])
@@ -204,7 +203,7 @@ def main():
                 history['limit']=history.get('limit',3)+1
                 approvals.append({'card':answer['card'],'by':answer.get('by'),'at':answer.get('at'),'additional_turns':1})
                 save(ledger,history)
-        (folder/'request.json').write_text(json.dumps(request,ensure_ascii=False,indent=2))
+        (folder/'request.json').write_text(json.dumps(request,ensure_ascii=False,indent=2), encoding='utf-8')
         if history['turns']>=history.get('limit',3):
             wait_owner(number,'已达到当前 PR 的模型修复预算。保留代码、独立审查与检查门禁，未合并；只有本人明确授权才增加 1 次。',True);return
         checkout=folder/('head-'+expected[:12])
@@ -228,7 +227,7 @@ def main():
             if not belongs or reviews.instruction(current_comment,expected)!=request['findings'][0]['text']:
                 receipt('本人审查意见已编辑、撤回或过期，未应用旧指令。');return
         main_points=cmd(GIT+['show','origin/main:AGENTS.md'],checkout)
-        guidance=(ROOT/'skills/autofix/SKILL.md').read_text()+shared_memory.prompt(REPO)
+        guidance=(ROOT/'skills/autofix/SKILL.md').read_text(encoding='utf-8')+shared_memory.prompt(REPO)
         import tasks
         decision_db=tasks.connect()
         try:guidance+='\n本人已记录的决定（不扩大执行权限）：\n'+json.dumps(tasks.decisions(decision_db,REPO),ensure_ascii=False)
@@ -241,7 +240,7 @@ def main():
             from worker import execute, prepare
             from reviews import instruction, main as poll_reviews, reconcile
             reference=('\n\n中台部署源码（用于核对 docs/autoloop.md 的事实）：\n'
-                       +(ROOT/'dashboard/tasks.html').read_text()
+                       +(ROOT/'dashboard/tasks.html').read_text(encoding='utf-8')
                        +'\n'+'\n'.join(inspect.getsource(fn) for fn in
                                       (tasks.claim,tasks.finish,tasks.write_handoff,tasks.main,
                                        prepare,execute,instruction,poll_reviews,reconcile)))
@@ -260,7 +259,7 @@ def main():
         elif request.get('kind')=='cpu':
             runs=gh(f'actions/workflows/cpu.yml/runs?head_sha={expected}&event=pull_request&per_page=10')['workflow_runs']
             if runs:
-                try:diagnostics=cmd([os.path.expanduser('~/.local/bin/gh'),'run','view',str(runs[0]['id']),'--repo',REPO,'--log-failed'])[-16000:]
+                try:diagnostics=cmd([GH,'run','view',str(runs[0]['id']),'--repo',REPO,'--log-failed'])[-16000:]
                 except sp.CalledProcessError:diagnostics='无法读取失败日志；仅按现有 CPU 合同定位，不猜测新预算。'
         while history['turns']<history.get('limit',3):
             if gh(f'pulls/{number}')['head']['sha']!=expected:
@@ -291,7 +290,7 @@ def main():
                     try:
                         import gemini_bridge
                         f_summary = summarize_findings(request.get('findings') or [])
-                        rep_txt = report.read_text()[:1200] if report.exists() else '无'
+                        rep_txt = report.read_text(encoding='utf-8')[:1200] if report.exists() else '无'
                         arb_prompt = (
                             f'你是跨模型 PR 审查仲裁员。PR #{number}（head {expected[:12]}）的修复 Agent 核对代码后未做任何改动（认为审查意见可能为误报或无需修改）。\n'
                             + f_summary + '\n修复 Agent 说明：' + rep_txt + '\n\n'
@@ -305,7 +304,7 @@ def main():
                             reason_txt = ' '.join(lines[1:])[:110] or 'Gemini 仲裁确认为误报/非阻断'
                             note = f'Gemini 仲裁放行（head {expected[:12]}）：{reason_txt}'
                             fill_pr_review_ledger(number, note)
-                            cmd([os.path.expanduser('~/.local/bin/gh'), 'api', f'repos/{REPO}/statuses/{expected}', '-X', 'POST',
+                            cmd([GH, 'api', f'repos/{REPO}/statuses/{expected}', '-X', 'POST',
                                  '-f', 'state=success', '-f', f'context=delivery-owner/{number}', '-f', f'description={note[:135]}'])
                             receipt(f'PR #{number} 修复未改动，经 Gemini 仲裁确认误报/非阻断，已自动放行推进合并：{reason_txt}')
                             return
@@ -313,7 +312,7 @@ def main():
                         pass
                 wait_owner(number,'开发 Agent 未形成可提交修复；需要核实审查结论或缩小任务。',
                            history['turns']>=history.get('limit',3));return
-            if len(paths)>20 or any(not any(fnmatch.fnmatch(p,g) for g in ALLOWED) or any(fnmatch.fnmatch(p,g) for g in DENIED) or (checkout/p).is_symlink() for p in paths):
+            if len(paths)>20 or any(not hub_config.path_allowed(REPO, p) or (checkout/p).is_symlink() for p in paths):
                 wait_owner(number,'修复超出可信路径范围或一次超过 20 个文件，已保留现场，未推送。');return
             code_changed = any(
                 fp.startswith(('src/', 'bench/', 'scripts/')) and fp.endswith('.py') and fp != 'scripts/check.py'
@@ -379,7 +378,7 @@ def main():
                 verified=gh(endpoints[source]+comment_id)
                 if reviews.instruction(verified,expected)!=request['findings'][0]['text']:
                     receipt('修订期间本人评论已变化，未推送。');return
-                summary=report.read_text()[:3000] if report.exists() else '请查阅提交差异。'
+                summary=report.read_text(encoding='utf-8')[:3000] if report.exists() else '请查阅提交差异。'
                 # Save the intended result first. The poller publishes a reply only after seeing the commit on GitHub.
                 reply_db=tasks.connect()
                 with reply_db:

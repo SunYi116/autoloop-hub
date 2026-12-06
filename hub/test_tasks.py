@@ -407,4 +407,74 @@ class TaskTests(unittest.TestCase):
             self.assertNotIn('--cwd ~/', doc_text)
             self.assertIn("--cwd '~/", doc_text)
 
+    def test_full_repo_audit_hardening_guards(self):
+        import importlib.util, os, subprocess, tempfile
+        from unittest import mock
+        import shared_memory
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. shared_memory: Feishu/Lark webhook blocked & requested_prompt avoids false positives
+        feishu_sample = 'https://open.' + 'feishu.cn/open-apis/bot/v2/hook/' + 'sample01'
+        lark_sample = 'https://open.' + 'larksuite.com/open-apis/bot/v2/hook/' + 'sample02'
+        self.assertIsNotNone(shared_memory.SECRET.search(feishu_sample))
+        self.assertIsNotNone(shared_memory.SECRET.search(lark_sample))
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / 'source'
+            src_dir.mkdir()
+            (src_dir / 'profile.md').write_text('# Profile\n- ok\n', encoding='utf-8')
+            (src_dir / 'resources.md').write_text('# Resources\n- secret-host\n', encoding='utf-8')
+            (src_dir / 'project.md').write_text('# Generic\n- default-proj\n', encoding='utf-8')
+            orig_cache = shared_memory.CACHE
+            try:
+                shared_memory.CACHE = Path(td) / 'current.json'
+                bundle = shared_memory.compile_source(src_dir)
+                shared_memory.CACHE.write_text(json.dumps(bundle, ensure_ascii=False), encoding='utf-8')
+                self.assertEqual(shared_memory.requested_prompt('审查机器学习代码'), '')
+                self.assertEqual(shared_memory.requested_prompt('review other/project'), '')
+            finally:
+                shared_memory.CACHE = orig_cache
+
+        # 2. remember.py: blocks webhook & lowercases --doc names so publish never bricks
+        spec_rem = importlib.util.spec_from_file_location('remember_mod', repo_root / 'memory' / 'remember.py')
+        rem = importlib.util.module_from_spec(spec_rem)
+        spec_rem.loader.exec_module(rem)
+        with self.assertRaises(ValueError):
+            rem.check_no_secrets('webhook ' + feishu_sample)
+        with tempfile.TemporaryDirectory() as td:
+            orig_src = rem.SOURCE
+            try:
+                rem.SOURCE = Path(td) / 'src'
+                doc_p = rem.resolve_doc('MyProject', allow_create=True)
+                self.assertEqual(doc_p.name, 'myproject.md')
+            finally:
+                rem.SOURCE = orig_src
+
+        # 3. SyncBox .stignore blocks .git, .env, and model weights
+        spec_sb = importlib.util.spec_from_file_location('init_syncbox', repo_root / 'optional' / 'syncbox' / 'init_syncbox.py')
+        sb = importlib.util.module_from_spec(spec_sb)
+        spec_sb.loader.exec_module(sb)
+        for pat in ('.git', '.env', '.env.*', '*.safetensors', '*.pem', '*.key'):
+            self.assertIn(pat, sb.STIGNORE_CONTENT)
+
+        # 4. remote_ask.dispatch preserves JSON containing U+2028/U+2029
+        spec_ra = importlib.util.spec_from_file_location('remote_ask', repo_root / 'collab' / 'remote_ask.py')
+        ra = importlib.util.module_from_spec(spec_ra)
+        spec_ra.loader.exec_module(ra)
+        payload = json.dumps({'ok': True, 'response': 'line1\u2028line2\u2029line3'}, ensure_ascii=False)
+        fake_cp = subprocess.CompletedProcess(['ssh'], 0, stdout=payload + '\n', stderr='')
+        with mock.patch.object(ra.subprocess, 'run', return_value=fake_cp):
+            out = ra.dispatch({'target': 'gemini', 'prompt': 'hi', 'timeout': 30}, ssh_host='demo-hub')
+        self.assertTrue(out['ok'])
+        self.assertIn('\u2028', out['response'])
+
+        # 5. hub static regression guards (no ROBOCOOP_REPO, core.quotePath=false, path_allowed in autofix, AUTOLOOP_TASK_HOME in claude_bridge)
+        w_text = (repo_root / 'hub' / 'worker.py').read_text(encoding='utf-8')
+        self.assertNotIn('ROBOCOOP_REPO', w_text)
+        self.assertIn('core.quotePath=false', w_text)
+        a_text = (repo_root / 'hub' / 'autofix.py').read_text(encoding='utf-8')
+        self.assertIn('hub_config.path_allowed(REPO', a_text)
+        self.assertNotIn("os.path.expanduser('~/.local/bin/gh')", a_text)
+        cb_text = (repo_root / 'hub' / 'claude_bridge.py').read_text(encoding='utf-8')
+        self.assertIn('AUTOLOOP_TASK_HOME', cb_text)
+
 if __name__=='__main__':unittest.main()

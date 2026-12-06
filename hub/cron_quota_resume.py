@@ -98,6 +98,14 @@ def main():
         rows = db.execute("SELECT id, state, error, result FROM tasks WHERE state='blocked'").fetchall()
         for row in rows:
             tid = row["id"]
+            try:
+                res_meta = json.loads(row["result"] or "{}")
+            except ValueError:
+                res_meta = {}
+            diag = res_meta.get("diagnosis") or {}
+            current_reason = f"{row['error'] or ''} {diag.get('kind') or ''} {diag.get('summary') or ''}"
+            if not (diag.get("kind") in ("quota", "rate_limit", "usage_limit") or LIMIT_RE.search(current_reason)):
+                continue
             is_limit, resume_ts, detail = find_limit_evidence(tid, row["error"] or "")
             if not is_limit:
                 continue
