@@ -68,7 +68,7 @@ class TaskTests(unittest.TestCase):
                 if args[-2].endswith('-1.report'):
                     kw['stderr'].write(code)
                     return worker.sp.CompletedProcess(args,1)
-                Path(args[-2]).write_text('Second attempt worked')
+                Path(args[-2]).write_text('Second attempt worked', encoding='utf-8')
                 return worker.sp.CompletedProcess(args,0)
             return call
         with patch.object(worker.sp,'run',side_effect=simulate('503 Service Unavailable')) as run, patch.object(worker.time,'sleep'), patch.object(worker,'command',side_effect=['base','']):
@@ -116,13 +116,13 @@ class TaskTests(unittest.TestCase):
         card=json.loads(output.getvalue().splitlines()[2])['ask'][0]
         self.assertIn('登录已恢复',card['options'][0])
         self.assertNotIn('secret-command',output.getvalue())
-        self.assertIn('secret-command',(tasks.ROOT/'work/parent/failure-1.log').read_text())
+        self.assertIn('secret-command',(tasks.ROOT/'work/parent/failure-1.log').read_text(encoding='utf-8'))
 
     def test_development_retry_preserves_the_checked_candidate(self):
         root=tasks.ROOT/'work/x'
         (root/'repo').mkdir(parents=True)
         sha='a'*40
-        (root/'candidate.json').write_text(json.dumps({'sha':sha,'summary':'Existing candidate','extra':{}}))
+        (root/'candidate.json').write_text(json.dumps({'sha':sha,'summary':'Existing candidate','extra':{}}), encoding='utf-8')
         task={'id':'x','kind':'develop','attempts':1,'repo':tasks.DEFAULT_REPO}
         vm={'id':'vm-fixture','exit_code':0,'disk_and_keys_removed':True}
         pr={'head':{'sha':sha,'repo':{'full_name':tasks.DEFAULT_REPO}},'base':{'ref':'main'},'state':'open','html_url':'https://example.test/pr/17'}
@@ -204,7 +204,7 @@ class TaskTests(unittest.TestCase):
             reviews.reconcile(self.db)
             reply.assert_not_called()
         self.assertEqual(self.db.execute('SELECT replied FROM review_receipts').fetchone()[0],1)
-        handoff=json.loads((tasks.ROOT/'handoffs/x.json').read_text())
+        handoff=json.loads((tasks.ROOT/'handoffs/x.json').read_text(encoding='utf-8'))
         self.assertEqual(handoff['result']['head'],candidate)
         self.assertEqual(handoff['result']['vm'],'vm-fixture')
 
