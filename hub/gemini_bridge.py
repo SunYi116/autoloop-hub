@@ -16,7 +16,7 @@ from claude_bridge import HOME, SSH, hub, serve
 EVENT = 'internal.gemini.plan'
 RULE = 'Gemini 规划执行'
 DIRECTORY = 'gemini-exchange'
-BRIDGE_TIMEOUT = 480
+BRIDGE_TIMEOUT = 900
 RECEIPT_BYTES = 285_000  # Reserve space for the ticket's task ID below the 300 KB transport limit.
 OPTION_LABEL_LENGTH = 70
 REPORT_MARKER = '<<<AUTOLOOP_REPORT>>>'
@@ -182,7 +182,7 @@ def parse_response(data):
 def run_gemini(prompt, wait):
     settings = json.dumps({'useG1Credits': False, 'permissions': {'deny': DENY}})
     prompt += ('\n返回下列两个区段，标记各占一行，不要把整个回复包进代码块。'
-               f'\n{REPORT_MARKER}\n中文 Markdown 报告直接写在这里，原样使用引号和代码块。'
+               f'\n{REPORT_MARKER}\nWrite the Markdown report here in the same language as the prompt/brief (English brief -> English report), keeping quotes and code blocks verbatim.'
                '选项的理由和后果也写在报告中。'
                f'\n{DECISION_MARKER}\n'
                '只写一个很短的 JSON 对象 {"question":"","options":[]}。确需本人决定时，question 写一个问题，'
@@ -226,7 +226,7 @@ def mac_main():
             or not re.fullmatch(r'[a-f0-9]{32}', ticket)):
         raise ValueError('Invalid Gemini planning event')
     request = json.loads(exchange_call('take', ticket))
-    wait = min(360, int(request['expires'] - time.time()) - 25)
+    wait = min(840, int(request['expires'] - time.time()) - 25)
     if wait < 15 or len(request['prompt'].encode()) > 90000:
         result = {'failure': 'worker'}
     else:

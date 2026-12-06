@@ -326,17 +326,21 @@ class TaskTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr.decode('utf-8', errors='replace'))
 
-    def test_ask_gemini_and_codex_local_and_ssh_dry_run(self):
-        import os, subprocess, sys, tempfile
+    def test_agy_ask_and_codex_worker_local_and_ssh_dry_run(self):
+        import importlib.util, os, subprocess, sys, tempfile
+        from unittest import mock
         repo_root = Path(__file__).resolve().parent.parent
-        env = dict(os.environ, PYTHONIOENCODING='utf-8')
-        env.pop('AUTOLOOP_REMOTE_SSH', None)
         with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / 'home'
+            fake_home.mkdir()
+            env = dict(os.environ, PYTHONIOENCODING='utf-8', HOME=str(fake_home), USERPROFILE=str(fake_home))
+            env.pop('AUTOLOOP_REMOTE_SSH', None)
             brief = Path(td) / 'brief.md'
             brief.write_text('Small project co-dev brief: 中文与英文混合测试\n', encoding='utf-8')
-            # 1. Cross-host SSH dry-run for ask-gemini
+
+            # 1. Cross-host SSH dry-run for agy-ask
             r1 = subprocess.run(
-                [sys.executable, str(repo_root / 'collab' / 'ask-gemini'), '--ssh', 'demo-hub', '--mode', 'plan', '--file', str(brief), '--dry-run'],
+                [sys.executable, str(repo_root / 'collab' / 'agy-ask'), '--ssh', 'demo-hub', '--plan', '--file', str(brief), '--dry-run'],
                 capture_output=True, text=True, encoding='utf-8', env=env,
             )
             self.assertEqual(r1.returncode, 0, msg=r1.stderr)
@@ -346,9 +350,17 @@ class TaskTests(unittest.TestCase):
             self.assertEqual(d1['request']['target'], 'gemini')
             self.assertIn('中文与英文混合测试', d1['request']['prompt'])
 
-            # 2. Cross-host SSH dry-run for ask-codex (e.g. SyncBox prototype path on remote host)
+            # 2. agy-ask must reject --ssh + --provider without --model (prevent silent wrong-model fallback)
+            r_bad_prov = subprocess.run(
+                [sys.executable, str(repo_root / 'collab' / 'agy-ask'), '--ssh', 'demo-hub', '--provider', 'agy_opus', '--dry-run', 'Plan'],
+                capture_output=True, text=True, encoding='utf-8', env=env,
+            )
+            self.assertNotEqual(r_bad_prov.returncode, 0)
+            self.assertIn('--model', r_bad_prov.stderr)
+
+            # 3. Cross-host SSH dry-run for codex-worker + caller-relative --output in SSH mode
             r2 = subprocess.run(
-                [sys.executable, str(repo_root / 'collab' / 'ask-codex'), '--ssh', 'demo-hub', '--mode', 'dev', '--cwd', '~/SyncBox/prototypes/demo', '--dry-run', 'Implement helper'],
+                [sys.executable, str(repo_root / 'collab' / 'codex-worker'), '--ssh', 'demo-hub', '--mode', 'dev', '--cwd', '~/SyncBox/prototypes/demo', '--output', 'out.md', '--dry-run', 'Implement helper'],
                 capture_output=True, text=True, encoding='utf-8', env=env,
             )
             self.assertEqual(r2.returncode, 0, msg=r2.stderr)
@@ -356,20 +368,43 @@ class TaskTests(unittest.TestCase):
             self.assertEqual(d2['transport'], 'ssh')
             self.assertEqual(d2['request']['mode'], 'dev')
             self.assertEqual(d2['request']['cwd'], '~/SyncBox/prototypes/demo')
+            self.assertEqual(d2['output_path'], 'out.md')
 
-            # 3. Single-machine local dry-run via remote_ask.py (using fake local binary)
+            # 4. Single-machine local dry-run with isolated HOME, --local overriding AUTOLOOP_REMOTE_SSH,
+            #    and --output resolved relative to --cwd in local mode
             fake_bin = Path(td) / 'fake-codex'
             fake_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
-            env_local = dict(env, CODEX_BIN=str(fake_bin))
+            subdir = Path(td) / 'my-tool'
+            subdir.mkdir()
+            env_local = dict(env, CODEX_BIN=str(fake_bin), AUTOLOOP_REMOTE_SSH='should-be-ignored')
             r3 = subprocess.run(
-                [sys.executable, str(repo_root / 'collab' / 'ask-codex'), '--mode', 'review', '--cwd', td, '--dry-run', 'Check code'],
+                [sys.executable, str(repo_root / 'collab' / 'codex-worker'), '--local', '--mode', 'review', '--cwd', str(subdir), '--output', 'review.md', '--dry-run', 'Check code'],
                 capture_output=True, text=True, encoding='utf-8', env=env_local,
             )
             self.assertEqual(r3.returncode, 0, msg=r3.stderr)
             d3 = json.loads(r3.stdout)
             self.assertTrue(d3['dry_run'])
             self.assertNotIn('transport', d3)
-            self.assertIn('--sandbox', d3['cmd'])
-            self.assertIn('read-only', d3['cmd'])
+            self.assertEqual(d3['cmd'][0], str(fake_bin))
+            self.assertEqual(Path(d3['output_path']), subdir / 'review.md')
+
+            # 5. collab-dispatch always passes --local so AUTOLOOP_REMOTE_SSH never hijacks local orchestration
+            cd_text = (repo_root / 'collab' / 'collab-dispatch').read_text(encoding='utf-8')
+            self.assertIn('[sys.executable, AGY_ASK, "--local"', cd_text)
+            self.assertIn('[sys.executable, CODEX_WORKER, "--local"', cd_text)
+
+            # 6. remote_ask.dispatch turns SSH TimeoutExpired into structured error instead of traceback
+            spec = importlib.util.spec_from_file_location('remote_ask', repo_root / 'collab' / 'remote_ask.py')
+            ra = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ra)
+            with mock.patch.object(ra.subprocess, 'run', side_effect=subprocess.TimeoutExpired('ssh', 60)):
+                res_timeout = ra.dispatch({'target': 'codex', 'prompt': 'hi', 'timeout': 30}, ssh_host='demo-hub')
+            self.assertFalse(res_timeout['ok'])
+            self.assertIn('timeout', res_timeout['error'].lower())
+
+            # 7. Docs quote remote tilde --cwd paths so local shells do not expand '~'
+            doc_text = (repo_root / 'docs' / 'small-project-co-dev.md').read_text(encoding='utf-8')
+            self.assertNotIn('--cwd ~/', doc_text)
+            self.assertIn("--cwd '~/", doc_text)
 
 if __name__=='__main__':unittest.main()

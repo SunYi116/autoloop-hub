@@ -241,11 +241,9 @@ autoloop-hub/
 ├── INSTALL.md                   # 写给 Agent 的自动环境探测与安装引导说明书
 ├── collab/                      # 本机多模型协作 CLI（跨平台）
 │   ├── collab-dispatch          # 动态路由 / 并行规划 / 一键切换大管家
-│   ├── agy-ask                  # Gemini / Opus 独立规划、文案、PPT、项目书
-│   ├── codex-worker             # Codex 后端开发、排障、分级审查（high/xhigh）
-│   ├── ask-gemini               # 同步调用 Gemini（单机本地默认，加 --ssh / AUTOLOOP_REMOTE_SSH 切跨机）
-│   ├── ask-codex                # 同步调用 Codex（单机本地默认，加 --ssh / AUTOLOOP_REMOTE_SSH 切跨机）
-│   └── remote_ask.py            # ask-gemini / ask-codex 统一执行引擎（单机直跑或跨机 SSH 远端调用）
+│   ├── agy-ask                  # Gemini / Opus 独立规划、评审、文案/PPT/项目书（单机默认，加 --ssh 切跨机）
+│   ├── codex-worker             # Codex 开发、排障、规划与分级审查（单机默认，加 --ssh / --cwd 切跨机）
+│   └── remote_ask.py            # agy-ask / codex-worker 共用执行引擎（本地直跑或 SSH 跨机转发）
 ├── memory/                      # 共享记忆与多端规则同步（单机/多机自适应）
 │   ├── remember                 # 统一入口（有 AUTOLOOP_HUB_SSH 走中台，无则走本地）
 │   ├── remember.py              # 记忆 CRUD 与修订管理

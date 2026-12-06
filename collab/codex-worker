@@ -1,118 +1,122 @@
 #!/usr/bin/env python3
-"""codex-worker: Lightweight local CLI for rigorous backend dev, debugging, and tiered code review."""
+"""codex-worker: Unified CLI for rigorous dev, debug, planning, and tiered code review (local or SSH)."""
+from __future__ import annotations
+
 import argparse
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-def resolve_bin(raw: str) -> str:
-    expanded = os.path.expanduser(os.path.expandvars(raw))
-    if os.path.sep in expanded or (os.path.altsep and os.path.altsep in expanded):
-        if Path(expanded).is_file():
-            return expanded
-        raise SystemExit(f"Error: codex binary not found at {expanded}. Run `python3 scripts/setup.py` to auto-detect.")
-    found = shutil.which(expanded)
-    if not found:
-        raise SystemExit(f"Error: `{expanded}` not found in PATH. Run `python3 scripts/setup.py` to configure.")
-    return found
+import remote_ask  # noqa: E402
 
 CONFIG_PATH = Path.home() / ".agent-autoloop" / "collab-config.json"
 
 MODE_HEADERS = {
     "review": (
-        "请作为严谨的独立代码审查专家，仅做只读审查（不要改文件、不要提交、不要联网）。\n"
-        "严格区分两级：\n"
-        "- **挡上线**：会算错结果/指标、丢数据、越权/数据泄漏、工作区泄露凭据/权重、或导致真实崩溃/CI 失败，并说得出当前用法下如何触发。\n"
-        "- **建议（不挡上线）**：极端假设边界（如双写入间 SIGKILL、手工错配旧目录）、风格或纯测试细节。\n"
-        "请输出清晰的中文 Markdown 审查结论。"
+        "Act as a rigorous independent code reviewer (read-only: do not edit files, commit, or access network). "
+        "Separate findings into:\n"
+        "- **Blocking (`MUST_FIX`)**: wrong metrics/logic, data loss, leaks, crashes, or CI failures.\n"
+        "- **Suggestions (`NON_BLOCKING`)**: style, minor refactors, or speculative edge cases.\n"
+        "Reply in concise Markdown matching the input language."
     ),
     "debug": (
-        "请作为严谨的系统排错与架构审视专家（只读，不改文件、不提交），给出根因分析、风险盲点、边界条件核对与可执行验证步骤。"
+        "Act as a rigorous systems debugger (read-only: do not edit files or commit). "
+        "Provide root-cause analysis, hidden edge cases, and concrete verification steps in Markdown matching the input language."
+    ),
+    "plan": (
+        "Act as a rigorous systems engineer reviewing a technical plan (read-only). Identify implementation risks, "
+        "missing invariants, contract violations, and testable acceptance criteria in Markdown matching the input language."
     ),
     "dev": (
-        "请作为严谨的后端/算法开发专家，在当前工作目录内按要求精准完成实现与最小必要测试。"
-        "不要修改超出任务范围的文件，不要 git push。"
+        "Act as a rigorous backend/systems engineer. Implement the requested scoped changes and minimal regression tests "
+        "in the target working directory. Do not edit out-of-scope files and never git push."
     ),
 }
 
 
 def load_codex_provider() -> dict:
+    if not CONFIG_PATH.is_file():
+        return {}
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    return cfg["providers"]["codex_local"]
+    return cfg.get("providers", {}).get("codex_local", {})
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run local Codex CLI for rigorous dev, debug, or tiered review.")
-    ap.add_argument("--mode", choices=["review", "debug", "dev"], default="review")
-    ap.add_argument("--model", default=None, help="Override Codex model (default from collab-config.json)")
+    remote_ask.configure_stdio()
+    ap = argparse.ArgumentParser(
+        description="Run Codex locally by default, or over SSH with --ssh / AUTOLOOP_REMOTE_SSH."
+    )
+    ap.add_argument("--mode", choices=list(MODE_HEADERS.keys()), default="review")
+    ap.add_argument("--model", default=None, help="Override Codex model (default: collab-config / AUTOLOOP_CODEX_MODEL / gpt-6.2-sol)")
     ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh"], default=None)
     ap.add_argument("--xhigh", action="store_true", help="Shortcut for --effort xhigh")
-    ap.add_argument("--cwd", default=".", help="Working directory for Codex")
+    ap.add_argument("--cwd", default=".", help="Working directory (local path by default, or remote path when using --ssh)")
     ap.add_argument("--file", default=None, help="Optional input file to include as context")
-    ap.add_argument("--output", default=None, help="Optional output file path")
-    ap.add_argument("--timeout", type=int, default=None, help="Timeout in seconds")
+    ap.add_argument("--output", default=None, help="Optional output file path (relative to --cwd in local mode, or caller cwd in --ssh mode)")
+    transport = ap.add_mutually_exclusive_group()
+    transport.add_argument("--ssh", default=None, help="Optional SSH host alias for multi-machine mode (or AUTOLOOP_REMOTE_SSH)")
+    transport.add_argument("--local", action="store_true", help="Force local execution even when AUTOLOOP_REMOTE_SSH is set")
+    ap.add_argument("--remote-runner", default="~/.agent-autoloop/bin/remote_ask.py", help="Remote runner path when using --ssh")
+    ap.add_argument("--timeout", type=int, default=None, help="Timeout in seconds (max 900)")
+    ap.add_argument("--dry-run", action="store_true", help="Print resolved execution plan as JSON without calling codex")
     ap.add_argument("prompt", nargs="*", help="Prompt text (or pipe via stdin)")
     args = ap.parse_args()
 
-    prov = load_codex_provider()
-    codex_bin = resolve_bin(prov["bin"])
-    model = args.model or prov["model"]
-    effort = "xhigh" if args.xhigh else (args.effort or prov.get("effort", "high"))
-    timeout = args.timeout or int(prov.get("timeout", 360))
-    sandbox = "workspace-write" if args.mode == "dev" else "read-only"
+    ssh_host = None if args.local else (args.ssh or os.environ.get("AUTOLOOP_REMOTE_SSH") or None)
+    prov = {} if ssh_host else load_codex_provider()
+    model = args.model or prov.get("model") or os.environ.get("AUTOLOOP_CODEX_MODEL") or "gpt-6.2-sol"
+    effort = "xhigh" if args.xhigh else (args.effort or prov.get("effort") or "high")
+    timeout = max(30, min(900, int(args.timeout or prov.get("timeout") or 600)))
 
     parts = [MODE_HEADERS[args.mode]]
     user_text = " ".join(args.prompt).strip()
     if not user_text and not sys.stdin.isatty():
         user_text = sys.stdin.read().strip()
     if user_text:
-        parts.append(f"## 任务 / 目标\n{user_text}")
+        parts.append(f"## Task\n{user_text}")
     if args.file:
-        ctx = Path(args.file).read_text(encoding="utf-8")
-        parts.append(f"## 参考材料（{Path(args.file).name}）\n{ctx}")
+        ctx_path = Path(args.file)
+        parts.append(f"## Context ({ctx_path.name})\n{ctx_path.read_text(encoding='utf-8')}")
     if len(parts) == 1:
         raise SystemExit("Error: provide a prompt, stdin, or --file.")
 
-    full_prompt = "\n\n".join(parts)
-    cmd = [
-        codex_bin, "exec",
-        "--skip-git-repo-check",
-        "--sandbox", sandbox,
-        "-m", model,
-        "-c", f'model_reasoning_effort="{effort}"',
-        "-c", 'approval_policy="never"',
-    ]
-    out_file = args.output
-    if out_file:
-        Path(out_file).parent.mkdir(parents=True, exist_ok=True)
-        cmd.extend(["-o", out_file])
-    cmd.append("-")
+    req = {
+        "target": "codex",
+        "prompt": "\n\n".join(parts),
+        "mode": args.mode,
+        "model": model,
+        "effort": effort,
+        "cwd": args.cwd,
+        "timeout": timeout,
+        "bin": None if ssh_host else prov.get("bin"),
+        "dry_run": args.dry_run,
+    }
+    out_path = None
+    if args.output:
+        raw_out = Path(args.output)
+        out_path = (Path(args.cwd) / raw_out) if (not ssh_host and not raw_out.is_absolute()) else raw_out
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=args.cwd,
-            input=full_prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=timeout,
-        )
-    except BrokenPipeError:
-        # Codex exited before consuming full stdin (e.g., not logged in or invalid model)
-        probe = subprocess.run(cmd[:-1], cwd=args.cwd, capture_output=True, text=True, encoding="utf-8", timeout=15)
-        detail = (probe.stderr or probe.stdout or "codex exited early before reading prompt").strip()
-        sys.stderr.write(f"[codex-worker] exited early (model={model}, effort={effort}): {detail[-800:]}\n")
-        return probe.returncode or 1
-    if proc.returncode != 0:
-        sys.stderr.write(f"[codex-worker] failed (model={model}, effort={effort}, rc={proc.returncode}):\n{proc.stderr[-1200:]}\n")
-        return proc.returncode
-    if not out_file:
-        print(proc.stdout.strip())
+    out = remote_ask.dispatch(req, ssh_host=ssh_host, remote_runner=args.remote_runner)
+    if args.dry_run:
+        if out_path is not None:
+            out["output_path"] = str(out_path)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if out.get("ok") else 1
+    if not out.get("ok"):
+        sys.stderr.write(f"[codex-worker] failed: {out.get('error', 'unknown')}\n")
+        return 1
+
+    reply = (out.get("response") or "").strip()
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(reply + "\n", encoding="utf-8")
+    else:
+        print(reply)
     return 0
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified runner for ask-gemini and ask-codex (works locally or via SSH on a remote host)."""
+"""Unified runner for agy-ask and codex-worker (works locally or via SSH on a remote host)."""
 from __future__ import annotations
 
 import json
@@ -159,6 +159,41 @@ def execute_request(req: dict) -> dict:
     if target == "codex":
         return run_codex(req)
     return {"ok": False, "error": f"unknown target: {target}"}
+
+
+def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.agent-autoloop/bin/remote_ask.py") -> dict:
+    """Run locally when ssh_host is unset, or forward over SSH to remote_ask.py."""
+    if not ssh_host:
+        return execute_request(req)
+    if req.get("dry_run"):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "transport": "ssh",
+            "ssh_host": ssh_host,
+            "remote_cmd": f"python3 {remote_runner}",
+            "request": req,
+        }
+    timeout = max(30, min(900, int(req.get("timeout", 600))))
+    try:
+        res = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", ssh_host, f"python3 {remote_runner}"],
+            input=json.dumps(req, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout + 30,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"ssh transport timeout after {timeout + 30}s"}
+    lines = [line for line in res.stdout.strip().splitlines() if line.strip()]
+    if lines:
+        try:
+            return json.loads(lines[-1])
+        except ValueError:
+            pass
+    return {"ok": False, "error": (res.stderr or res.stdout or f"ssh exited {res.returncode}").strip()}
 
 
 def main() -> int:
