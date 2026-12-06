@@ -1,135 +1,123 @@
 #!/usr/bin/env python3
-"""agy-ask: Lightweight CLI for Gemini / Antigravity Opus planning, copywriting, PPT & proposals."""
+"""agy-ask: Unified CLI for Gemini / Antigravity planning, review, copywriting, PPT & proposals (local or SSH)."""
+from __future__ import annotations
+
 import argparse
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
-import tempfile
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-def resolve_bin(raw: str) -> str:
-    expanded = os.path.expanduser(os.path.expandvars(raw))
-    if os.path.sep in expanded or (os.path.altsep and os.path.altsep in expanded):
-        if Path(expanded).is_file():
-            return expanded
-        raise SystemExit(f"Error: agy binary not found at {expanded}. Run `python3 scripts/setup.py` to auto-detect.")
-    found = shutil.which(expanded)
-    if not found:
-        raise SystemExit(f"Error: `{expanded}` not found in PATH. Run `python3 scripts/setup.py` to configure.")
-    return found
+import remote_ask  # noqa: E402
 
 CONFIG_PATH = Path.home() / ".agent-autoloop" / "collab-config.json"
-DENY = [
-    "read_file(*)", "write_file(*)", "command(*)", "mcp(*)",
-    "read_url(*)", "execute_url(*)", "download_url(*)",
-]
 
 MODE_PROMPTS = {
-    "ask": "请作为资深技术军师与沟通专家，用清晰、结构化的中文回答以下问题。",
+    "ask": "Answer clearly and concisely in Markdown matching the language of the prompt.",
     "plan": (
-        "请作为独立架构与项目规划军师，仅基于给定需求独立输出一份结构化中文 Markdown 方案：\n"
-        "1. 核心目标与关键假设；2. 推荐架构/执行路线（分阶段里程碑）；3. 风险点与止损边界；4. 需本人拍板的关键决定（如有）。\n"
-        "要求简洁高信噪比，不要空话。"
+        "Act as an independent technical architect and planner. Based ONLY on the given brief, "
+        "produce a structured Markdown proposal matching the language of the brief:\n"
+        "1. Core goals and key assumptions\n"
+        "2. Recommended architecture / phased milestones\n"
+        "3. Risks, trade-offs, and stop conditions\n"
+        "4. Key decisions requiring owner approval\n"
+        "Stay concise, high-signal, and grounded strictly in verifiable facts."
+    ),
+    "review": (
+        "Act as an independent design and writing reviewer. Critique clarity, structure, edge cases, "
+        "and claims against verifiable evidence. Reply in concise Markdown matching the input language."
     ),
     "copy": (
-        "请作为顶级技术写作与汇报文案专家，对以下材料进行润色与结构重组：\n"
-        "- 严格保留所有原始事实、数字、指标和约束，绝不编造数据；\n"
-        "- 显著提升人类可读性、逻辑递进与重点突出（先结论后论据，善用小标题/要点/表格）；\n"
-        "- 直接输出可直接使用的中文 Markdown 成品。"
+        "Polish structure and readability in Markdown (matching the input language) while strictly preserving "
+        "all original facts, metrics, commit SHAs, and constraints. Never fabricate numbers."
     ),
     "ppt": (
-        "请作为高水准学术/项目答辩 PPT 策划专家，将以下内容整理为逐页 PPT 大纲（中文 Markdown）：\n"
-        "每页包含：【页标题】、【本页核心结论（1 句话）】、【3–5 条精炼要点】、【建议配图/图表形式】。\n"
-        "严格忠于原始事实与数据，绝不虚构指标。"
+        "Organize the material into a slide-by-slide Markdown outline (matching the input language). "
+        "Each slide must include: Title, 1-sentence takeaway, 3-5 concise bullets, and suggested visual/chart. "
+        "Strictly preserve original facts and numbers."
     ),
     "proposal": (
-        "请作为资深科研与工程项目书撰写专家，基于以下素材起草/优化项目书或阶段汇报正文（中文 Markdown）：\n"
-        "包含：背景与痛点、核心目标与可量化验收指标、技术路线与分工、进度里程碑、风险与应对。\n"
-        "严格忠于给定事实，待补充数据处用 [待补] 标明。"
+        "Draft or refine a structured technical/research proposal in Markdown (matching the input language): "
+        "background & problem, measurable goals, technical approach & division of work, milestones, and risks. "
+        "Mark missing metrics as [TBD] instead of fabricating numbers."
     ),
 }
 
 
 def load_provider(name: str) -> dict:
+    if not CONFIG_PATH.is_file():
+        return {}
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    if name not in cfg["providers"]:
-        raise SystemExit(f"Unknown provider: {name}")
-    return cfg["providers"][name]
+    return cfg.get("providers", {}).get(name, {})
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Call Antigravity (Gemini / Opus) for planning, copy, PPT, or proposals.")
+    remote_ask.configure_stdio()
+    ap = argparse.ArgumentParser(
+        description="Call Antigravity (Gemini / Opus) locally by default, or over SSH with --ssh / AUTOLOOP_REMOTE_SSH."
+    )
     mode_grp = ap.add_mutually_exclusive_group()
     mode_grp.add_argument("--plan", action="store_const", const="plan", dest="mode")
+    mode_grp.add_argument("--review", action="store_const", const="review", dest="mode")
     mode_grp.add_argument("--copy", action="store_const", const="copy", dest="mode")
     mode_grp.add_argument("--ppt", action="store_const", const="ppt", dest="mode")
     mode_grp.add_argument("--proposal", action="store_const", const="proposal", dest="mode")
     ap.set_defaults(mode="ask")
-    ap.add_argument("--provider", default="agy_gemini", help="Provider key in collab-config.json (agy_gemini or agy_opus)")
-    ap.add_argument("--model", default=None, help="Override agy model name (e.g. gemini-4-neon-high, claude-opus-5-5-medium)")
+    ap.add_argument("--provider", default="agy_gemini", help="Provider key in collab-config.json (optional)")
+    ap.add_argument("--model", default=None, help="Optional model override")
     ap.add_argument("--file", default=None, help="Optional input file path to attach as context")
     ap.add_argument("--output", default=None, help="Optional output file path")
-    ap.add_argument("--timeout", type=int, default=None, help="Timeout in seconds")
+    ap.add_argument("--ssh", default=None, help="Optional SSH host alias for multi-machine mode (or AUTOLOOP_REMOTE_SSH)")
+    ap.add_argument("--remote-runner", default="~/.agent-autoloop/bin/remote_ask.py", help="Remote runner path when using --ssh")
+    ap.add_argument("--timeout", type=int, default=None, help="Timeout in seconds (max 900)")
+    ap.add_argument("--dry-run", action="store_true", help="Print resolved execution plan as JSON without calling agy")
     ap.add_argument("prompt", nargs="*", help="Prompt text (or pipe via stdin)")
     args = ap.parse_args()
 
-    prov = load_provider(args.provider)
-    model = args.model or prov["model"]
-    timeout = args.timeout or int(prov.get("timeout", 240))
-    agy_bin = resolve_bin(prov["bin"])
+    ssh_host = args.ssh or os.environ.get("AUTOLOOP_REMOTE_SSH") or None
+    prov = {} if ssh_host else load_provider(args.provider)
+    model = args.model or prov.get("model")
+    timeout = max(30, min(900, int(args.timeout or prov.get("timeout") or 600)))
 
     parts = [MODE_PROMPTS[args.mode]]
     user_text = " ".join(args.prompt).strip()
     if not user_text and not sys.stdin.isatty():
         user_text = sys.stdin.read().strip()
     if user_text:
-        parts.append(f"## 需求 / 指令\n{user_text}")
+        parts.append(f"## Brief\n{user_text}")
     if args.file:
-        ctx = Path(args.file).read_text(encoding="utf-8")
-        parts.append(f"## 参考材料（{Path(args.file).name}）\n{ctx}")
+        ctx_path = Path(args.file)
+        parts.append(f"## Context ({ctx_path.name})\n{ctx_path.read_text(encoding='utf-8')}")
     if len(parts) == 1:
         raise SystemExit("Error: provide a prompt, stdin, or --file.")
 
-    full_prompt = "\n\n".join(parts)
-    settings = json.dumps({"useG1Credits": False, "permissions": {"deny": DENY}})
-
-    with tempfile.TemporaryDirectory(prefix="agy-ask-") as tmpdir:
-        proc = subprocess.run(
-            [
-                agy_bin,
-                "--settings", settings,
-                "--sandbox",
-                "--disable-slash-commands",
-                "--model", model,
-                "-p", full_prompt,
-                "--output-format", "json",
-                "--print-timeout", f"{timeout}s",
-            ],
-            cwd=tmpdir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=timeout + 15,
-        )
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError:
-        data = {}
-    if proc.returncode != 0 or data.get("status") != "SUCCESS":
-        err = (proc.stderr or str(data.get("error", "")) or proc.stdout).strip()
-        sys.stderr.write(f"[agy-ask] failed (model={model}, rc={proc.returncode}): {err[:800]}\n")
+    req = {
+        "target": "gemini",
+        "prompt": "\n\n".join(parts),
+        "timeout": timeout,
+        "model": model,
+        "bin": None if ssh_host else prov.get("bin"),
+        "dry_run": args.dry_run,
+    }
+    out = remote_ask.dispatch(req, ssh_host=ssh_host, remote_runner=args.remote_runner)
+    if args.dry_run:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if out.get("ok") else 1
+    if not out.get("ok"):
+        sys.stderr.write(f"[agy-ask] failed: {out.get('error', 'unknown')}\n")
         return 1
 
-    text = (data.get("response") or "").strip()
+    reply = (out.get("response") or "").strip()
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(text + "\n", encoding="utf-8")
+        out_path.write_text(reply + "\n", encoding="utf-8")
     else:
-        print(text)
+        print(reply)
     return 0
 
 

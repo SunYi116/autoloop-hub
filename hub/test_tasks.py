@@ -326,7 +326,7 @@ class TaskTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr.decode('utf-8', errors='replace'))
 
-    def test_ask_gemini_and_codex_local_and_ssh_dry_run(self):
+    def test_agy_ask_and_codex_worker_local_and_ssh_dry_run(self):
         import os, subprocess, sys, tempfile
         repo_root = Path(__file__).resolve().parent.parent
         env = dict(os.environ, PYTHONIOENCODING='utf-8')
@@ -334,9 +334,9 @@ class TaskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             brief = Path(td) / 'brief.md'
             brief.write_text('Small project co-dev brief: 中文与英文混合测试\n', encoding='utf-8')
-            # 1. Cross-host SSH dry-run for ask-gemini
+            # 1. Cross-host SSH dry-run for agy-ask
             r1 = subprocess.run(
-                [sys.executable, str(repo_root / 'collab' / 'ask-gemini'), '--ssh', 'demo-hub', '--mode', 'plan', '--file', str(brief), '--dry-run'],
+                [sys.executable, str(repo_root / 'collab' / 'agy-ask'), '--ssh', 'demo-hub', '--plan', '--file', str(brief), '--dry-run'],
                 capture_output=True, text=True, encoding='utf-8', env=env,
             )
             self.assertEqual(r1.returncode, 0, msg=r1.stderr)
@@ -346,9 +346,9 @@ class TaskTests(unittest.TestCase):
             self.assertEqual(d1['request']['target'], 'gemini')
             self.assertIn('中文与英文混合测试', d1['request']['prompt'])
 
-            # 2. Cross-host SSH dry-run for ask-codex (e.g. SyncBox prototype path on remote host)
+            # 2. Cross-host SSH dry-run for codex-worker (e.g. SyncBox prototype path on remote host)
             r2 = subprocess.run(
-                [sys.executable, str(repo_root / 'collab' / 'ask-codex'), '--ssh', 'demo-hub', '--mode', 'dev', '--cwd', '~/SyncBox/prototypes/demo', '--dry-run', 'Implement helper'],
+                [sys.executable, str(repo_root / 'collab' / 'codex-worker'), '--ssh', 'demo-hub', '--mode', 'dev', '--cwd', '~/SyncBox/prototypes/demo', '--dry-run', 'Implement helper'],
                 capture_output=True, text=True, encoding='utf-8', env=env,
             )
             self.assertEqual(r2.returncode, 0, msg=r2.stderr)
@@ -362,7 +362,7 @@ class TaskTests(unittest.TestCase):
             fake_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
             env_local = dict(env, CODEX_BIN=str(fake_bin))
             r3 = subprocess.run(
-                [sys.executable, str(repo_root / 'collab' / 'ask-codex'), '--mode', 'review', '--cwd', td, '--dry-run', 'Check code'],
+                [sys.executable, str(repo_root / 'collab' / 'codex-worker'), '--mode', 'review', '--cwd', td, '--dry-run', 'Check code'],
                 capture_output=True, text=True, encoding='utf-8', env=env_local,
             )
             self.assertEqual(r3.returncode, 0, msg=r3.stderr)
