@@ -287,4 +287,29 @@ class TaskTests(unittest.TestCase):
             gi_path = mod.install_global_gitignore(Path(td) / '.gitignore_global', configure_git=False)
             self.assertIn('*.safetensors', gi_path.read_text(encoding='utf-8'))
 
+        # 3. Verify dynamic multi-project shared_memory discovery & validation
+        import shared_memory
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / 'source'
+            src_dir.mkdir()
+            (src_dir / 'profile.md').write_text('# Profile\n- concise\n', encoding='utf-8')
+            (src_dir / 'resources.md').write_text('# Resources\n- local\n', encoding='utf-8')
+            (src_dir / 'my-new-proj.md').write_text('# New Project\n- active\n', encoding='utf-8')
+            (src_dir / 'workflow.md').write_text('# Workflow\n- rule\n', encoding='utf-8')
+            orig_cache = shared_memory.CACHE
+            try:
+                shared_memory.CACHE = Path(td) / 'current.json'
+                bundle = shared_memory.compile_source(src_dir)
+                shared_memory.validate_bundle(bundle)
+                self.assertEqual(
+                    tuple(bundle['documents'].keys()),
+                    ('profile', 'resources', 'my-new-proj', 'workflow'),
+                )
+                self.assertEqual(
+                    shared_memory._resolve_project_doc('owner/my-new-proj', bundle['documents']),
+                    'my-new-proj',
+                )
+            finally:
+                shared_memory.CACHE = orig_cache
+
 if __name__=='__main__':unittest.main()

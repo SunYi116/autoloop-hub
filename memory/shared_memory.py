@@ -28,7 +28,10 @@ def _load_project_map():
 
 
 PROJECTS = _load_project_map()
-BASE_DOCUMENTS = tuple(dict.fromkeys(('profile', 'resources', 'project', *PROJECTS.values())))
+CORE_DOCUMENTS = ('profile', 'resources')
+META_DOCUMENTS = ('profile', 'resources', 'workflow')
+DOC_NAME = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
+BASE_DOCUMENTS = tuple(dict.fromkeys((*CORE_DOCUMENTS, *PROJECTS.values())))
 DOCUMENTS = BASE_DOCUMENTS + ('workflow',)
 START = '<!-- autoloop-shared-memory:start -->'
 END = '<!-- autoloop-shared-memory:end -->'
@@ -56,8 +59,26 @@ def read():
     return json.loads(CACHE.read_bytes())
 
 
+def ordered_document_names(names):
+    seen = set(names)
+    missing = [name for name in CORE_DOCUMENTS if name not in seen]
+    if missing:
+        raise ValueError(f"Missing required shared-memory documents: {', '.join(missing)}")
+    invalid = [name for name in seen if not isinstance(name, str) or not DOC_NAME.match(name)]
+    if invalid:
+        raise ValueError(f"Invalid shared-memory document names: {', '.join(map(str, sorted(invalid)))}")
+    projects = sorted(name for name in seen if name not in META_DOCUMENTS)
+    ordered = list(CORE_DOCUMENTS) + projects
+    if 'workflow' in seen:
+        ordered.append('workflow')
+    return tuple(ordered)
+
+
 def compile_source(folder):
-    docs = {name: (folder/(name+'.md')).read_text().strip() for name in DOCUMENTS}
+    folder = Path(folder)
+    stems = [path.stem for path in folder.glob('*.md') if path.is_file()]
+    names = ordered_document_names(stems)
+    docs = {name: (folder/(name+'.md')).read_text(encoding='utf-8').strip() for name in names}
     if any(not text or SECRET.search(text) or START in text or END in text for text in docs.values()):
         raise ValueError('A memory document is empty or contains protected material')
     revision = hashlib.sha256(encode(docs)).hexdigest()[:16]
@@ -90,10 +111,21 @@ def section(bundle):
              "`.agent-autoloop/docs/agent-workflow.md`。任务范围和当前可验证事实优先。")
 
 
-def install(bundle):
-    if (tuple(bundle['documents']) not in (BASE_DOCUMENTS, DOCUMENTS)
-            or hashlib.sha256(encode(bundle['documents'])).hexdigest()[:16] != bundle['revision']):
+def validate_bundle(bundle):
+    if not isinstance(bundle, dict):
         raise ValueError('Invalid shared-memory bundle')
+    docs = bundle.get('documents')
+    if not isinstance(docs, dict):
+        raise ValueError('Invalid shared-memory bundle')
+    ordered_document_names(docs.keys())
+    if any(not isinstance(text, str) or not text.strip() for text in docs.values()):
+        raise ValueError('Invalid shared-memory bundle')
+    if hashlib.sha256(encode(docs)).hexdigest()[:16] != bundle.get('revision'):
+        raise ValueError('Invalid shared-memory bundle')
+
+
+def install(bundle):
+    validate_bundle(bundle)
     try:
         current = read()
         if current['published_at'] > bundle['published_at']:
@@ -121,14 +153,28 @@ def install(bundle):
     return bundle['revision']
 
 
+def _resolve_project_doc(repo, docs):
+    if not repo:
+        return None
+    mapped = PROJECTS.get(repo)
+    if mapped and mapped in docs:
+        return mapped
+    short = repo.rsplit('/', 1)[-1].lower()
+    for name in docs:
+        if name not in META_DOCUMENTS and name.lower() == short:
+            return name
+    return None
+
+
 def prompt(repo=None, resources=False):
     """Return only the requested slice. Never treat memory as authorization."""
     try:
         bundle = read()
         docs = bundle['documents']
         names = ['profile']
-        if repo in PROJECTS:
-            names.append(PROJECTS[repo])
+        doc_name = _resolve_project_doc(repo, docs)
+        if doc_name:
+            names.append(doc_name)
         if resources:
             names.append('resources')
         return ('\n\n中台共享资料 '+bundle['revision']+'（只在本轮授权内参考）\n\n'
@@ -139,11 +185,21 @@ def prompt(repo=None, resources=False):
 
 def requested_prompt(text, include_profile=False):
     scope = text.lower()
-    repos = [repo for repo in PROJECTS if repo.lower() in scope]
+    try:
+        docs = read()['documents']
+    except (OSError, KeyError, ValueError):
+        docs = {}
+    matched_docs = []
+    for repo, doc_name in PROJECTS.items():
+        if repo.lower() in scope and doc_name in docs and doc_name not in matched_docs:
+            matched_docs.append(doc_name)
+    for name in docs:
+        if name not in META_DOCUMENTS and name.lower() in scope and name not in matched_docs:
+            matched_docs.append(name)
     resources = any(term in scope for term in ('ssh','机器','工位机','资源清单','windows','tailscale','远程'))
-    if not repos and not resources and not include_profile:
+    if not matched_docs and not resources and not include_profile:
         return ''
-    return prompt(repos[0] if len(repos)==1 else None, resources=resources)
+    return prompt(matched_docs[0] if len(matched_docs)==1 else None, resources=resources)
 
 
 if __name__ == '__main__':
