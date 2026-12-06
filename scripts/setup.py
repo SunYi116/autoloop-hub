@@ -239,7 +239,19 @@ def install_all(env: dict, force_config: bool) -> None:
         print("\n安装完成！运行 `collab-dispatch status` 查看本机已接入的模型。")
 
 
+def configure_stdio() -> None:
+    """Ensure stdout/stderr tolerate UTF-8 output on Windows CP1252/legacy consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    configure_stdio()
     parser = argparse.ArgumentParser(description="跨平台环境探测与安装脚本（macOS / Linux / Windows / WSL）")
     parser.add_argument("--check", action="store_true", help="仅探测并打印本机环境，不写入文件")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式输出探测结果（适合 Agent 读取）")

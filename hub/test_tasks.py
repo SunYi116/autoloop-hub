@@ -315,4 +315,15 @@ class TaskTests(unittest.TestCase):
             finally:
                 shared_memory.CACHE = orig_cache
 
+    def test_setup_check_survives_cp1252_stdout(self):
+        import os, subprocess, sys
+        repo_root = Path(__file__).resolve().parent.parent
+        env = dict(os.environ, PYTHONIOENCODING='cp1252')
+        res = subprocess.run(
+            [sys.executable, str(repo_root / 'scripts' / 'setup.py'), '--check'],
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr.decode('utf-8', errors='replace'))
+
 if __name__=='__main__':unittest.main()
