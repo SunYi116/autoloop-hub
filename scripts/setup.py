@@ -182,12 +182,19 @@ def install_all(env: dict, force_config: bool) -> None:
     bin_dst.mkdir(parents=True, exist_ok=True)
     LOCAL_BIN.mkdir(parents=True, exist_ok=True)
 
-    for tool in ("collab-dispatch", "agy-ask", "codex-worker"):
+    for tool in ("collab-dispatch", "agy-ask", "codex-worker", "ask-gemini", "ask-codex"):
         dst = collab_dst / tool
         shutil.copy2(REPO_ROOT / "collab" / tool, dst)
         make_executable(dst)
         install_wrapper(dst, LOCAL_BIN / tool, is_python=True)
         print(f"[OK] installed {tool}")
+
+    remote_ask_src = REPO_ROOT / "collab" / "remote_ask.py"
+    for target_dir in (collab_dst, bin_dst):
+        dst = target_dir / "remote_ask.py"
+        shutil.copy2(remote_ask_src, dst)
+        make_executable(dst)
+    print("[OK] installed remote_ask.py (单机本地执行 / 可选 SSH 跨机执行通用引擎)")
 
     for mem_file in ("remember.py", "shared_memory.py", "publish_shared_memory.py", "sync_agent_rules.py", "shared-memory-windows.ps1"):
         dst = bin_dst / mem_file

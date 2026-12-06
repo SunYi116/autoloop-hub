@@ -326,4 +326,50 @@ class TaskTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr.decode('utf-8', errors='replace'))
 
+    def test_ask_gemini_and_codex_local_and_ssh_dry_run(self):
+        import os, subprocess, sys, tempfile
+        repo_root = Path(__file__).resolve().parent.parent
+        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        env.pop('AUTOLOOP_REMOTE_SSH', None)
+        with tempfile.TemporaryDirectory() as td:
+            brief = Path(td) / 'brief.md'
+            brief.write_text('Small project co-dev brief: 中文与英文混合测试\n', encoding='utf-8')
+            # 1. Cross-host SSH dry-run for ask-gemini
+            r1 = subprocess.run(
+                [sys.executable, str(repo_root / 'collab' / 'ask-gemini'), '--ssh', 'demo-hub', '--mode', 'plan', '--file', str(brief), '--dry-run'],
+                capture_output=True, text=True, encoding='utf-8', env=env,
+            )
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            d1 = json.loads(r1.stdout)
+            self.assertEqual(d1['transport'], 'ssh')
+            self.assertEqual(d1['ssh_host'], 'demo-hub')
+            self.assertEqual(d1['request']['target'], 'gemini')
+            self.assertIn('中文与英文混合测试', d1['request']['prompt'])
+
+            # 2. Cross-host SSH dry-run for ask-codex (e.g. SyncBox prototype path on remote host)
+            r2 = subprocess.run(
+                [sys.executable, str(repo_root / 'collab' / 'ask-codex'), '--ssh', 'demo-hub', '--mode', 'dev', '--cwd', '~/SyncBox/prototypes/demo', '--dry-run', 'Implement helper'],
+                capture_output=True, text=True, encoding='utf-8', env=env,
+            )
+            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            d2 = json.loads(r2.stdout)
+            self.assertEqual(d2['transport'], 'ssh')
+            self.assertEqual(d2['request']['mode'], 'dev')
+            self.assertEqual(d2['request']['cwd'], '~/SyncBox/prototypes/demo')
+
+            # 3. Single-machine local dry-run via remote_ask.py (using fake local binary)
+            fake_bin = Path(td) / 'fake-codex'
+            fake_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            env_local = dict(env, CODEX_BIN=str(fake_bin))
+            r3 = subprocess.run(
+                [sys.executable, str(repo_root / 'collab' / 'ask-codex'), '--mode', 'review', '--cwd', td, '--dry-run', 'Check code'],
+                capture_output=True, text=True, encoding='utf-8', env=env_local,
+            )
+            self.assertEqual(r3.returncode, 0, msg=r3.stderr)
+            d3 = json.loads(r3.stdout)
+            self.assertTrue(d3['dry_run'])
+            self.assertNotIn('transport', d3)
+            self.assertIn('--sandbox', d3['cmd'])
+            self.assertIn('read-only', d3['cmd'])
+
 if __name__=='__main__':unittest.main()

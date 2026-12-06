@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""ask-gemini: Synchronous Gemini (agy) CLI supporting both single-machine local and optional SSH remote modes."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import remote_ask  # noqa: E402
+
+MODE_HEADERS = {
+    "ask": "Answer clearly and concisely in the same language as the prompt.",
+    "plan": (
+        "Act as an independent technical architect and planner. "
+        "Based ONLY on the neutral problem brief below, produce an independent structured Markdown proposal "
+        "in the same language as the brief:\n"
+        "1. Core problem formulation and key assumptions\n"
+        "2. Recommended architecture / phased milestones\n"
+        "3. Risks, trade-offs, and stop conditions\n"
+        "4. Key decisions requiring owner approval\n"
+        "Stay concise, high-signal, and grounded strictly in verifiable facts."
+    ),
+    "review": (
+        "Act as an independent design and writing reviewer. Critique clarity, structure, edge cases, "
+        "and claims against verifiable evidence. Reply in concise Markdown matching the input language."
+    ),
+    "copy": (
+        "Polish structure and readability in Markdown (matching the input language) while strictly preserving "
+        "all original facts, metrics, commit SHAs, and constraints. Never fabricate numbers."
+    ),
+}
+
+
+def dispatch(req: dict, ssh_host: str | None, remote_runner: str) -> dict:
+    if not ssh_host:
+        return remote_ask.execute_request(req)
+    if req.get("dry_run"):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "transport": "ssh",
+            "ssh_host": ssh_host,
+            "remote_cmd": f"python3 {remote_runner}",
+            "request": req,
+        }
+    timeout = max(30, min(900, int(req.get("timeout", 600))))
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", ssh_host, f"python3 {remote_runner}"],
+        input=json.dumps(req, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout + 30,
+    )
+    lines = [line for line in res.stdout.strip().splitlines() if line.strip()]
+    if lines:
+        try:
+            return json.loads(lines[-1])
+        except ValueError:
+            pass
+    return {"ok": False, "error": (res.stderr or res.stdout or f"ssh exited {res.returncode}").strip()}
+
+
+def main() -> int:
+    remote_ask.configure_stdio()
+    ap = argparse.ArgumentParser(
+        description="Invoke Gemini (agy) synchronously: runs locally by default, or over SSH with --ssh / AUTOLOOP_REMOTE_SSH."
+    )
+    ap.add_argument("--mode", choices=list(MODE_HEADERS.keys()), default="plan")
+    ap.add_argument("--file", default=None, help="Optional brief/context file to attach")
+    ap.add_argument("--model", default=None, help="Optional model override")
+    ap.add_argument("--ssh", default=None, help="Optional SSH host alias for multi-machine mode (or set AUTOLOOP_REMOTE_SSH)")
+    ap.add_argument("--remote-runner", default="~/.agent-autoloop/bin/remote_ask.py", help="Remote runner path when using --ssh")
+    ap.add_argument("--timeout", type=int, default=600, help="Timeout in seconds (default 600, max 900)")
+    ap.add_argument("--output", default=None, help="Optional output file path")
+    ap.add_argument("--dry-run", action="store_true", help="Print resolved execution plan as JSON without calling agy")
+    ap.add_argument("prompt", nargs="*", help="Prompt text (or pass via stdin)")
+    args = ap.parse_args()
+
+    parts = [MODE_HEADERS[args.mode]]
+    text = " ".join(args.prompt).strip()
+    if not text and not sys.stdin.isatty():
+        text = sys.stdin.read().strip()
+    if text:
+        parts.append(f"## Brief\n{text}")
+    if args.file:
+        p = Path(args.file)
+        parts.append(f"## Context ({p.name})\n{p.read_text(encoding='utf-8')}")
+    if len(parts) == 1:
+        raise SystemExit("Error: provide a prompt, stdin, or --file.")
+
+    ssh_host = args.ssh or os.environ.get("AUTOLOOP_REMOTE_SSH") or None
+    req = {
+        "target": "gemini",
+        "prompt": "\n\n".join(parts),
+        "timeout": max(30, min(900, args.timeout)),
+        "model": args.model,
+        "dry_run": args.dry_run,
+    }
+    out = dispatch(req, ssh_host=ssh_host, remote_runner=args.remote_runner)
+    if args.dry_run:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if out.get("ok") else 1
+    if not out.get("ok"):
+        sys.stderr.write(f"ask-gemini error: {out.get('error', 'unknown')}\n")
+        return 1
+    reply = out["response"].strip()
+    if args.output:
+        Path(args.output).write_text(reply + "\n", encoding="utf-8")
+    print(reply)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
