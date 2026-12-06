@@ -24,7 +24,7 @@ HOME = Path.home()/'.agent-autoloop'
 
 
 def hub_usage(now, today):
-    rules = json.loads((HOME/'rules.json').read_text())['agents']
+    rules = json.loads((HOME/'rules.json').read_text(encoding='utf-8'))['agents']
     since = lambda stamp: datetime.fromtimestamp(stamp,timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
     path = (HOME/'hub.db').as_uri()+'?mode=ro'
     sql = """

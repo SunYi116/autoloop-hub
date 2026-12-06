@@ -55,7 +55,7 @@ def request(model, facts, task_id):
             folder = Path(directory)
             schema_path = folder/'schema.json'
             output = folder/'answer.json'
-            schema_path.write_text(json.dumps(schema))
+            schema_path.write_text(json.dumps(schema), encoding='utf-8')
             subprocess.run([
                 str(Path.home()/'.local/bin/codex'), 'exec', '--ignore-user-config',
                 '--disable', 'memories', '--skip-git-repo-check', '--sandbox', 'read-only',
@@ -64,7 +64,7 @@ def request(model, facts, task_id):
                 '-o', str(output), '-',
             ], input=prompt, text=True, cwd=folder, capture_output=True,
                 check=True, timeout=45)
-            answer = output.read_text()
+            answer = output.read_text(encoding='utf-8')
             status = 200
             return answer
     finally:

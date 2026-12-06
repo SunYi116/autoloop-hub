@@ -42,7 +42,7 @@ def plan(task_id, prompt, *, diagnostics, timeout=BRIDGE_TIMEOUT):
         result = exchange / 'result.json'
         while time.monotonic() < deadline:
             if result.is_file():
-                data = json.loads(result.read_text())
+                data = json.loads(result.read_text(encoding='utf-8'))
                 if data.get('task') != task_id:
                     return {'failure': 'format'}
                 diagnostics.write_text(json.dumps({'ticket': ticket, 'event': event,
@@ -219,7 +219,7 @@ def exchange_call(action, ticket, payload=None):
 
 
 def mac_main():
-    context = json.loads(Path(os.environ['AGENT_AUTOLOOP_CONTEXT']).read_text())
+    context = json.loads(Path(os.environ['AGENT_AUTOLOOP_CONTEXT']).read_text(encoding='utf-8'))
     event, = context['events']
     ticket = event['subject']
     if (event['source'] != 'local' or event['type'] != EVENT or event['id'] != ticket

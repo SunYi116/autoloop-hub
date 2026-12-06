@@ -28,9 +28,9 @@ TASK_MODEL = 'gpt-6.2-sol'
 MODEL_TIMEOUT = 900
 MODEL_RETRY_TIMEOUT = 600
 REPO = tasks.DEFAULT_REPO
-GIT = [GIT_BIN, '-c', f'core.hooksPath={os.devnull}', '-c', 'core.fsmonitor=false',
+GIT = [GIT_BIN, '-c', 'core.quotePath=false', '-c', f'core.hooksPath={os.devnull}', '-c', 'core.fsmonitor=false',
        '-c', f'core.attributesFile={os.devnull}',
-       '-c', f'credential.helper=!{GH} auth git-credential']
+       '-c', f'credential.helper=!"{GH}" auth git-credential']
 
 
 def _repo_rules(repo):
@@ -189,7 +189,7 @@ def record_failure(task, error, attempt):
 def candidate_head(task):
     checkpoint = tasks.ROOT/'work'/task['id']/'candidate.json'
     try:
-        saved = json.loads(checkpoint.read_text())
+        saved = json.loads(checkpoint.read_text(encoding='utf-8'))
         head = saved['sha']
         if saved.get('repo', REPO) == task['repo'] and re.fullmatch(r'[a-f0-9]{40}', head):
             return head
@@ -287,8 +287,8 @@ def run_model(task, root, folder, before, prompt):
         finally:
             telemetry.finish(call,codex_usage(stdout) if stdout.is_file() else None)
         if run.returncode==0 and output.exists():
-            return output.read_text().strip(),retry_note
-        diagnostic=stem.with_suffix('.stderr').read_text()
+            return output.read_text(encoding='utf-8').strip(),retry_note
+        diagnostic=stem.with_suffix('.stderr').read_text(encoding='utf-8')
         if re.search(r'\b(?:401 Unauthorized|403 Forbidden)\b|token_revoked|refresh_token_reused',diagnostic,re.I):
             raise RuntimeError('Codex 登录或授权失效，请恢复登录后重试。诊断日志：'+str(stem.with_suffix('.stderr')))
         temporary=re.search(r'\b(?:500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b|connection reset by peer',
@@ -332,7 +332,7 @@ def run_mac_claude(task, folder, before, prompt, relay_id=None):
 def review_candidate(task, root, folder, sha):
     receipt_path = root / 'codex-review.json'
     if receipt_path.exists():
-        verdict = json.loads(receipt_path.read_text())
+        verdict = json.loads(receipt_path.read_text(encoding='utf-8'))
         if verdict.get('sha') != sha:
             raise RuntimeError('独立审查记录的提交已偏离当前候选。')
     else:
@@ -378,12 +378,12 @@ def review_candidate(task, root, folder, sha):
                               '-o',str(report),'-'],input=prompt,text=True,cwd=folder,
                              stdout=out,stderr=err,timeout=300)
             if run.returncode:
-                diagnostic = stderr.read_text() + stdout.read_text()
+                diagnostic = stderr.read_text(encoding='utf-8') + stdout.read_text(encoding='utf-8')
                 if re.search(r'rate limit|usage limit|limit reached|hit your limit|\b429\b', diagnostic, re.I):
                     status = 429
                     raise claude_bridge.BridgeFailure('codex_review_limit', 'Codex 审查达到用量限制。')
                 raise ValueError('Codex exited without a valid review')
-            parsed = json.loads(report.read_text())
+            parsed = json.loads(report.read_text(encoding='utf-8'))
             findings = parsed['findings']
             suggestions = parsed.get('suggestions', [])
             if (not isinstance(findings,list) or any(not isinstance(item,str) or not item.strip() for item in findings)
@@ -391,7 +391,7 @@ def review_candidate(task, root, folder, sha):
                 raise ValueError('Invalid review findings')
             verdict = {'sha':sha,'findings':findings,'suggestions':suggestions}
             pending = receipt_path.with_suffix('.next')
-            pending.write_text(json.dumps(verdict,ensure_ascii=False))
+            pending.write_text(json.dumps(verdict,ensure_ascii=False), encoding='utf-8')
             pending.replace(receipt_path)
             status = 200
         except (OSError, ValueError, KeyError, sp.SubprocessError) as error:
@@ -488,7 +488,7 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
         retry_note = ''
     summary,proposal=split_proposal(report)
     if not summary:raise RuntimeError('Model returned an empty report')
-    resultfile.write_text(summary+'\n')
+    resultfile.write_text(summary+'\n', encoding='utf-8')
     extra={'proposal':proposal} if proposal and repo==tasks.FOLLOWUP_SCOPE and not identity.startswith('followup-') else {}
     if retry_note:
         extra['recovery']=retry_note
@@ -591,13 +591,13 @@ def execute(db, task):
         raise RuntimeError('Existing worktree has changes. Inspect and preserve it before retrying.')
     checkpoint=root/'candidate.json'
     if before and checkpoint.exists():
-        saved=json.loads(checkpoint.read_text())
+        saved=json.loads(checkpoint.read_text(encoding='utf-8'))
         if saved['sha']!=before or saved.get('repo', REPO)!=repo:
             raise RuntimeError('工作区提交已偏离已检查范围的候选提交，已保留现场。')
         sha,summary,extra=before,saved['summary'],saved['extra']
         review_path = root/'codex-review.json'
         if review_path.exists():
-            verdict = json.loads(review_path.read_text())
+            verdict = json.loads(review_path.read_text(encoding='utf-8'))
             if verdict.get('sha') == before and verdict.get('findings') and repair_authorized(db, task, before):
                 sha,summary,extra = repair_candidate(db, task, root, folder, before, saved, verdict)
         extra['recovery']='保留原候选提交，接着执行隔离检查和交付。'
@@ -605,7 +605,7 @@ def execute(db, task):
         sha,summary,extra=prepare(db,task,root,folder,before,resultfile)
         if sha:
             temporary=checkpoint.with_suffix('.next')
-            temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False))
+            temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
             temporary.replace(checkpoint)
             if task.get('codex_develop'):
                 with db:
@@ -665,8 +665,10 @@ def execute(db, task):
         if sha_fixed:
             sha, summary, extra = sha_fixed, summary_fixed, extra_fixed
             temporary=checkpoint.with_suffix('.next')
-            temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False))
+            temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
             temporary.replace(checkpoint)
+            if repo != REPO:
+                review_candidate(task, root, folder, sha)
             vm, record = _run_vm_once(sha)
     if vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']:
         raise RuntimeError('Candidate VM checks failed. See vm-result.json and guest logs before retrying.')
@@ -686,8 +688,8 @@ def execute(db, task):
     else:
         body=root/'pr-body.md'
         clean_summary = summary.replace(str(folder) + '/', '').replace(str(folder), '.')
-        review_note='隔离 CPU VM 检查通过，已自动挂载 deliver + autofix 进入交付闭环。' if repo==REPO else ('Codex 独立审查通过。CPU VM 检查通过。' if repo==tasks.ROBOCOOP_REPO else 'CPU VM 检查通过。')
-        body.write_text(task['goal']+'\n\n验收标准\n'+task['acceptance']+'\n\n执行报告\n'+clean_summary+'\n\n'+review_note)
+        review_note='隔离 CPU VM 检查通过，已自动挂载 deliver + autofix 进入交付闭环。' if repo==REPO else 'Codex 独立审查通过。CPU VM 检查通过。'
+        body.write_text(task['goal']+'\n\n验收标准\n'+task['acceptance']+'\n\n执行报告\n'+clean_summary+'\n\n'+review_note, encoding='utf-8')
         pr=create_draft(repo,branch,task['title'],body,query)
     if pr['head']['sha']!=sha or (pr['head']['repo'] or {}).get('full_name')!=repo or pr['base']['ref']!='main' or (pr['state']!='open' and not pr.get('merged_at')):
         raise RuntimeError('现有 PR 的提交或状态已变化，请核对交付记录。')
@@ -732,11 +734,10 @@ def arbitrate_review_with_gemini(task, head, finding_text):
     if not isinstance(data, dict) or data.get('failure') or not data.get('report'):
         return {'verdict': 'UNAVAILABLE', 'reason': f'Mac Gemini 当前不可用（{data.get("failure") if isinstance(data, dict) else "no_data"}）'}
     report = str(data.get('report') or '').strip()
-    first = report.splitlines()[0].upper() if report else ''
-    if 'OVERRIDE_OK' in first or ('OVERRIDE_OK' in report.upper() and 'MUST_FIX' not in first):
+    non_empty = [l.strip() for l in report.splitlines() if l.strip()]
+    first = non_empty[0].upper() if non_empty else ''
+    if 'OVERRIDE_OK' in first and 'MUST_FIX' not in first:
         verdict = 'OVERRIDE_OK'
-    elif 'MUST_FIX' in first or 'MUST_FIX' in report.upper():
-        verdict = 'MUST_FIX'
     else:
         verdict = 'MUST_FIX'
     body_lines = [l.strip() for l in report.splitlines()[1:] if l.strip()]
@@ -756,7 +757,7 @@ def run_queue(db, *, develop_only=False):
         hand_off_failure(db,task,'interrupted',diagnosis)
     context_path=os.environ.get('AGENT_AUTOLOOP_CONTEXT')
     if context_path:
-        context=json.loads(Path(context_path).read_text())
+        context=json.loads(Path(context_path).read_text(encoding='utf-8'))
         for answer in context.get('answers',[]):
             about=json.loads(answer.get('about') or '{}')
             if about.get('followup'):

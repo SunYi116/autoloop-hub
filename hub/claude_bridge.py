@@ -40,7 +40,7 @@ class BridgeFailure(RuntimeError):
 
 
 def hub(path, body=None):
-    source = json.loads((HOME / 'config.json').read_text())['source']
+    source = json.loads((HOME / 'config.json').read_text(encoding='utf-8'))['source']
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
     req = Request('http://127.0.0.1:3350/v1/events' + path, data=data,
                   headers={'Authorization': 'Bearer ' + source['key'],
@@ -67,7 +67,7 @@ def run_remote(root, task, base, prompt, wait=1380):
     result = exchange / 'result.json'
     while time.monotonic() < deadline:
         if result.is_file():
-            data = json.loads(result.read_text())
+            data = json.loads(result.read_text(encoding='utf-8'))
             if data.get('base') != base:
                 raise BridgeFailure('workspace', 'Claude 回传基线与任务不一致。')
             if data.get('failure'):
@@ -102,7 +102,8 @@ def exchange_call(action, ticket, payload=None):
 def serve(action, ticket, *, directory='claude-exchange'):
     if not re.fullmatch(r'[a-f0-9]{32}', ticket):
         raise ValueError('Invalid exchange ticket')
-    exchange = HOME / 'tasks' / directory / ticket
+    task_home = Path(os.environ.get('AUTOLOOP_TASK_HOME', str(HOME / 'tasks')))
+    exchange = task_home / directory / ticket
     request = exchange / 'request.json'
     if not request.is_file() or exchange.is_symlink():
         raise ValueError('Unknown exchange ticket')
@@ -211,8 +212,8 @@ def mac_develop(request):
                 'workspace_preserved': True}
     metadata.write_text(json.dumps({'started': started, 'ended': time.time(),
                                     'returncode': proc.returncode, 'workspace_preserved': True}))
-    output = stdout.read_text()
-    errors = stderr.read_text()
+    output = stdout.read_text(encoding='utf-8')
+    errors = stderr.read_text(encoding='utf-8')
     try:
         result = json.loads(output)
     except ValueError:
@@ -250,7 +251,7 @@ def mac_develop(request):
 
 
 def mac_main():
-    context = json.loads(Path(os.environ['AGENT_AUTOLOOP_CONTEXT']).read_text())
+    context = json.loads(Path(os.environ['AGENT_AUTOLOOP_CONTEXT']).read_text(encoding='utf-8'))
     event, = context['events']
     ticket = event['subject']
     if event['source'] != 'local' or event['type'] != EVENT or event['id'] != ticket:
@@ -272,7 +273,7 @@ def mac_main():
                 value = getattr(error, key, None)
                 if value:
                     (logs / key).write_bytes(value if isinstance(value, bytes) else value.encode())
-        (logs / 'error.json').write_text(json.dumps(details))
+        (logs / 'error.json').write_text(json.dumps(details), encoding='utf-8')
         result = {'failure': 'claude_worker', 'stage': details.get('stage', 'bootstrap_error'),
                   'exception': details['exception']}
 
