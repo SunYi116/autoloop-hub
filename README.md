@@ -242,7 +242,10 @@ autoloop-hub/
 ├── collab/                      # 本机多模型协作 CLI（跨平台）
 │   ├── collab-dispatch          # 动态路由 / 并行规划 / 一键切换大管家
 │   ├── agy-ask                  # Gemini / Opus 独立规划、文案、PPT、项目书
-│   └── codex-worker             # Codex 后端开发、排障、分级审查（high/xhigh）
+│   ├── codex-worker             # Codex 后端开发、排障、分级审查（high/xhigh）
+│   ├── ask-gemini               # 同步调用 Gemini（单机本地默认，加 --ssh / AUTOLOOP_REMOTE_SSH 切跨机）
+│   ├── ask-codex                # 同步调用 Codex（单机本地默认，加 --ssh / AUTOLOOP_REMOTE_SSH 切跨机）
+│   └── remote_ask.py            # ask-gemini / ask-codex 统一执行引擎（单机直跑或跨机 SSH 远端调用）
 ├── memory/                      # 共享记忆与多端规则同步（单机/多机自适应）
 │   ├── remember                 # 统一入口（有 AUTOLOOP_HUB_SSH 走中台，无则走本地）
 │   ├── remember.py              # 记忆 CRUD 与修订管理
@@ -270,6 +273,7 @@ autoloop-hub/
 │       ├── README.md
 │       └── init_syncbox.py
 ├── docs/                        # 进阶与跨平台实战指南
+│   ├── small-project-co-dev.md  # 小项目多模型共同开发与互相审查（单机直接 ask + 可选跨机 SSH / SyncBox）
 │   ├── agent-handoff-template.md # 知识分层（单机即用/多机可选）+ 新机/新 AI 交接 Prompt 模板
 │   └── windows-bootstrap.md     # Windows 11 接入指南（含多机可选 OpenSSH/Node 24/Tailscale 避坑）
 ├── skills/                      # 可直接导入 Agent 的技能说明（SOP）
