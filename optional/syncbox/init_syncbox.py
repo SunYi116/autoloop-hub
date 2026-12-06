@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
-"""Optional helper: initialize a cross-machine SyncBox directory and global Git ignore rules.
+"""Optional multi-machine helper: initialize a SyncBox directory and global Git ignore rules.
 
+Single-machine users do NOT need SyncBox; use this only when syncing non-code artifacts
+(screenshots, slides, docs, PDFs) across multiple machines (e.g. via Syncthing).
 Safe and idempotent on macOS, Linux, and Windows (Python 3.9+, stdlib only).
-Never modifies existing files unless --force is passed.
 """
 
 from __future__ import annotations
 
 import argparse
 import subprocess
-import sys
 from pathlib import Path
 
-SUBDIRS = (
-    "inbox",
-    "downloads",
-    "papers/refs",
-    "papers/figures",
-    "coursework",
-    "slides",
-)
+PRESET_SUBDIRS: dict[str, tuple[str, ...]] = {
+    "general": (
+        "inbox",
+        "downloads",
+        "docs",
+        "assets",
+    ),
+    "research": (
+        "inbox",
+        "downloads",
+        "papers/refs",
+        "papers/figures",
+        "coursework",
+        "slides",
+    ),
+}
 
 STIGNORE_CONTENT = """// Ignore incomplete browser downloads, Office temp locks, OS metadata, and huge disk images
 *.crdownload
@@ -36,7 +44,7 @@ Thumbs.db
 
 SCRATCH_HEADER = """# 跨机临时草稿与报错中转板（SyncBox/inbox/scratch.md）
 
-随手贴长报错、Prompt、实验表格或评审意见，其他机器上的 AI 可直接读取。
+可选多机工作区：随手贴长报错、Prompt、表格或评审意见，其他设备上的 AI 可直接读取。
 
 ---
 """
@@ -76,10 +84,22 @@ node_modules/
 """
 
 
-def init_syncbox(root: Path, force: bool = False) -> list[str]:
+def init_syncbox(
+    root: Path,
+    preset: str = "general",
+    subdirs: tuple[str, ...] | None = None,
+    force: bool = False,
+) -> list[str]:
+    if subdirs is None:
+        if preset not in PRESET_SUBDIRS:
+            raise ValueError(f"Unknown preset {preset!r}; choose from {sorted(PRESET_SUBDIRS)}")
+        target_subdirs = PRESET_SUBDIRS[preset]
+    else:
+        target_subdirs = tuple(s.strip().strip("/\\") for s in subdirs if s.strip())
+
     created: list[str] = []
     root.mkdir(parents=True, exist_ok=True)
-    for rel in SUBDIRS:
+    for rel in target_subdirs:
         d = root / rel
         if not d.exists():
             d.mkdir(parents=True, exist_ok=True)
@@ -90,10 +110,12 @@ def init_syncbox(root: Path, force: bool = False) -> list[str]:
         stignore.write_text(STIGNORE_CONTENT, encoding="utf-8")
         created.append("file:.stignore")
 
-    scratch = root / "inbox" / "scratch.md"
-    if force or not scratch.exists():
-        scratch.write_text(SCRATCH_HEADER, encoding="utf-8")
-        created.append("file:inbox/scratch.md")
+    inbox_dir = root / "inbox"
+    if inbox_dir.is_dir():
+        scratch = inbox_dir / "scratch.md"
+        if force or not scratch.exists():
+            scratch.write_text(SCRATCH_HEADER, encoding="utf-8")
+            created.append("file:inbox/scratch.md")
 
     return created
 
@@ -109,13 +131,24 @@ def install_global_gitignore(target: Path, configure_git: bool = True, force: bo
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Initialize SyncBox directory tree (.stignore + scratch.md) and optional global .gitignore_global."
+        description="Optional multi-machine helper: initialize SyncBox (.stignore + scratch.md) and optional global .gitignore_global."
     )
     parser.add_argument(
         "--root",
         type=Path,
         default=Path.home() / "SyncBox",
         help="Target SyncBox root path (default: ~/SyncBox; on Windows e.g. D:\\SyncBox)",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=sorted(PRESET_SUBDIRS.keys()),
+        default="general",
+        help="Directory preset: general (inbox/downloads/docs/assets) or research (papers/coursework/slides)",
+    )
+    parser.add_argument(
+        "--subdirs",
+        default="",
+        help="Optional comma-separated custom subdirectories overriding --preset (e.g. inbox,docs,slides)",
     )
     parser.add_argument(
         "--install-gitignore",
@@ -125,7 +158,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true", help="Overwrite existing .stignore / scratch.md / .gitignore_global")
     args = parser.parse_args(argv)
 
-    created = init_syncbox(args.root, force=args.force)
+    custom = tuple(args.subdirs.split(",")) if args.subdirs.strip() else None
+    created = init_syncbox(args.root, preset=args.preset, subdirs=custom, force=args.force)
     print(f"SyncBox ready at: {args.root}")
     if created:
         print("Created/updated:", ", ".join(created))

@@ -275,15 +275,18 @@ class TaskTests(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         with tempfile.TemporaryDirectory() as td:
-            sb_root = Path(td) / 'SyncBox'
-            created1 = mod.init_syncbox(sb_root)
-            self.assertTrue((sb_root / '.stignore').is_file())
-            self.assertTrue((sb_root / 'inbox' / 'scratch.md').is_file())
-            self.assertTrue((sb_root / 'papers' / 'refs').is_dir())
-            self.assertTrue((sb_root / 'papers' / 'figures').is_dir())
+            sb_gen = Path(td) / 'SyncBoxGeneral'
+            created1 = mod.init_syncbox(sb_gen, preset='general')
+            self.assertTrue((sb_gen / '.stignore').is_file())
+            self.assertTrue((sb_gen / 'inbox' / 'scratch.md').is_file())
+            self.assertTrue((sb_gen / 'docs').is_dir())
             self.assertGreater(len(created1), 0)
             # Second call without force must be a no-op
-            self.assertEqual(mod.init_syncbox(sb_root), [])
+            self.assertEqual(mod.init_syncbox(sb_gen, preset='general'), [])
+            sb_res = Path(td) / 'SyncBoxResearch'
+            mod.init_syncbox(sb_res, preset='research')
+            self.assertTrue((sb_res / 'papers' / 'refs').is_dir())
+            self.assertTrue((sb_res / 'papers' / 'figures').is_dir())
             gi_path = mod.install_global_gitignore(Path(td) / '.gitignore_global', configure_git=False)
             self.assertIn('*.safetensors', gi_path.read_text(encoding='utf-8'))
 
