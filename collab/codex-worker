@@ -57,15 +57,17 @@ def main() -> int:
     ap.add_argument("--xhigh", action="store_true", help="Shortcut for --effort xhigh")
     ap.add_argument("--cwd", default=".", help="Working directory (local path by default, or remote path when using --ssh)")
     ap.add_argument("--file", default=None, help="Optional input file to include as context")
-    ap.add_argument("--output", default=None, help="Optional output file path")
-    ap.add_argument("--ssh", default=None, help="Optional SSH host alias for multi-machine mode (or AUTOLOOP_REMOTE_SSH)")
+    ap.add_argument("--output", default=None, help="Optional output file path (relative to --cwd in local mode, or caller cwd in --ssh mode)")
+    transport = ap.add_mutually_exclusive_group()
+    transport.add_argument("--ssh", default=None, help="Optional SSH host alias for multi-machine mode (or AUTOLOOP_REMOTE_SSH)")
+    transport.add_argument("--local", action="store_true", help="Force local execution even when AUTOLOOP_REMOTE_SSH is set")
     ap.add_argument("--remote-runner", default="~/.agent-autoloop/bin/remote_ask.py", help="Remote runner path when using --ssh")
     ap.add_argument("--timeout", type=int, default=None, help="Timeout in seconds (max 900)")
     ap.add_argument("--dry-run", action="store_true", help="Print resolved execution plan as JSON without calling codex")
     ap.add_argument("prompt", nargs="*", help="Prompt text (or pipe via stdin)")
     args = ap.parse_args()
 
-    ssh_host = args.ssh or os.environ.get("AUTOLOOP_REMOTE_SSH") or None
+    ssh_host = None if args.local else (args.ssh or os.environ.get("AUTOLOOP_REMOTE_SSH") or None)
     prov = {} if ssh_host else load_codex_provider()
     model = args.model or prov.get("model") or os.environ.get("AUTOLOOP_CODEX_MODEL") or "gpt-6.2-sol"
     effort = "xhigh" if args.xhigh else (args.effort or prov.get("effort") or "high")
@@ -94,8 +96,15 @@ def main() -> int:
         "bin": None if ssh_host else prov.get("bin"),
         "dry_run": args.dry_run,
     }
+    out_path = None
+    if args.output:
+        raw_out = Path(args.output)
+        out_path = (Path(args.cwd) / raw_out) if (not ssh_host and not raw_out.is_absolute()) else raw_out
+
     out = remote_ask.dispatch(req, ssh_host=ssh_host, remote_runner=args.remote_runner)
     if args.dry_run:
+        if out_path is not None:
+            out["output_path"] = str(out_path)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if out.get("ok") else 1
     if not out.get("ok"):
@@ -103,8 +112,7 @@ def main() -> int:
         return 1
 
     reply = (out.get("response") or "").strip()
-    if args.output:
-        out_path = Path(args.output)
+    if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(reply + "\n", encoding="utf-8")
     else:

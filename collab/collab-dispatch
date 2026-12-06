@@ -42,7 +42,7 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
     kind = prov["kind"]
     if kind == "agy":
         flag = {"plan": "--plan", "copy": "--copy", "ppt": "--ppt", "proposal": "--proposal"}.get(mode)
-        cmd = [sys.executable, AGY_ASK, "--provider", provider_key]
+        cmd = [sys.executable, AGY_ASK, "--local", "--provider", provider_key]
         if flag:
             cmd.append(flag)
         proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=int(prov.get("timeout", 240)) + 20)
@@ -51,7 +51,7 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
         return proc.stdout.strip()
     if kind == "codex":
         cmode = mode if mode in ("review", "debug", "dev") else "debug"
-        cmd = [sys.executable, CODEX_WORKER, "--mode", cmode, "--cwd", cwd]
+        cmd = [sys.executable, CODEX_WORKER, "--local", "--mode", cmode, "--cwd", cwd]
         proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=int(prov.get("timeout", 360)) + 20)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"codex-worker failed ({proc.returncode})")
@@ -211,17 +211,17 @@ def main() -> int:
     if args.cmd == "plan":
         return cmd_plan(cfg, user_text, args.file, args.cwd, not args.no_synthesize, args.save_dir)
     if args.cmd in ("copy", "ppt", "proposal"):
-        cmd = [sys.executable, AGY_ASK, f"--{args.cmd}", "--provider", cfg["roles"]["strategist_copy"]]
+        cmd = [sys.executable, AGY_ASK, "--local", f"--{args.cmd}", "--provider", cfg["roles"]["strategist_copy"]]
         if args.file:
             cmd.extend(["--file", args.file])
         return subprocess.run(cmd, input=user_text, text=True, encoding="utf-8").returncode
     if args.cmd == "work":
-        cmd = [sys.executable, CODEX_WORKER, "--mode", "dev", "--cwd", args.cwd]
+        cmd = [sys.executable, CODEX_WORKER, "--local", "--mode", "dev", "--cwd", args.cwd]
         if args.file:
             cmd.extend(["--file", args.file])
         return subprocess.run(cmd, input=user_text, text=True, encoding="utf-8").returncode
     if args.cmd == "review":
-        cmd = [sys.executable, CODEX_WORKER, "--mode", "review", "--cwd", args.cwd]
+        cmd = [sys.executable, CODEX_WORKER, "--local", "--mode", "review", "--cwd", args.cwd]
         if args.xhigh:
             cmd.append("--xhigh")
         if args.file:

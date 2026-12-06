@@ -175,15 +175,18 @@ def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.ag
             "request": req,
         }
     timeout = max(30, min(900, int(req.get("timeout", 600))))
-    res = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", ssh_host, f"python3 {remote_runner}"],
-        input=json.dumps(req, ensure_ascii=False),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout + 30,
-    )
+    try:
+        res = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", ssh_host, f"python3 {remote_runner}"],
+            input=json.dumps(req, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout + 30,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"ssh transport timeout after {timeout + 30}s"}
     lines = [line for line in res.stdout.strip().splitlines() if line.strip()]
     if lines:
         try:

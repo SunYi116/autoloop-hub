@@ -67,19 +67,26 @@ def main() -> int:
     mode_grp.add_argument("--ppt", action="store_const", const="ppt", dest="mode")
     mode_grp.add_argument("--proposal", action="store_const", const="proposal", dest="mode")
     ap.set_defaults(mode="ask")
-    ap.add_argument("--provider", default="agy_gemini", help="Provider key in collab-config.json (optional)")
+    ap.add_argument("--provider", default=None, help="Provider key in local collab-config.json (local mode only; use --model with --ssh)")
     ap.add_argument("--model", default=None, help="Optional model override")
     ap.add_argument("--file", default=None, help="Optional input file path to attach as context")
     ap.add_argument("--output", default=None, help="Optional output file path")
-    ap.add_argument("--ssh", default=None, help="Optional SSH host alias for multi-machine mode (or AUTOLOOP_REMOTE_SSH)")
+    transport = ap.add_mutually_exclusive_group()
+    transport.add_argument("--ssh", default=None, help="Optional SSH host alias for multi-machine mode (or AUTOLOOP_REMOTE_SSH)")
+    transport.add_argument("--local", action="store_true", help="Force local execution even when AUTOLOOP_REMOTE_SSH is set")
     ap.add_argument("--remote-runner", default="~/.agent-autoloop/bin/remote_ask.py", help="Remote runner path when using --ssh")
     ap.add_argument("--timeout", type=int, default=None, help="Timeout in seconds (max 900)")
     ap.add_argument("--dry-run", action="store_true", help="Print resolved execution plan as JSON without calling agy")
     ap.add_argument("prompt", nargs="*", help="Prompt text (or pipe via stdin)")
     args = ap.parse_args()
 
-    ssh_host = args.ssh or os.environ.get("AUTOLOOP_REMOTE_SSH") or None
-    prov = {} if ssh_host else load_provider(args.provider)
+    ssh_host = None if args.local else (args.ssh or os.environ.get("AUTOLOOP_REMOTE_SSH") or None)
+    if ssh_host and args.provider and not args.model:
+        raise SystemExit(
+            "Error: --provider resolves local collab-config.json and cannot be used with --ssh; "
+            "pass --model <model-name> explicitly instead."
+        )
+    prov = {} if ssh_host else load_provider(args.provider or "agy_gemini")
     model = args.model or prov.get("model")
     timeout = max(30, min(900, int(args.timeout or prov.get("timeout") or 600)))
 
