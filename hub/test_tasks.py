@@ -250,4 +250,41 @@ class TaskTests(unittest.TestCase):
         with mock.patch('subprocess.run', return_value=fake_ok):
             self.assertEqual(gemini_arbiter.arbitrate('test')['verdict'], 'OVERRIDE_OK')
 
+    def test_remember_ssh_utf8_transport_and_optional_syncbox(self):
+        import base64
+        import importlib.util
+        import json
+        from pathlib import Path
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. Verify memory/remember uses base64 JSON + LC_ALL=C.UTF-8 over SSH
+        rem_text = (repo_root / 'memory' / 'remember').read_text(encoding='utf-8')
+        self.assertIn('LC_ALL=C.UTF-8', rem_text)
+        self.assertIn('b64encode', rem_text)
+        self.assertIn('b64decode', rem_text)
+        self.assertNotIn("printf '%q ' \"$@\"", rem_text)
+
+        sample_argv = ['project', '中文记忆测试：SyncBox/ 与 "引号" $var 正常透传']
+        encoded = base64.b64encode(json.dumps(sample_argv, ensure_ascii=False).encode('utf-8')).decode('ascii')
+        decoded = json.loads(base64.b64decode(encoded).decode('utf-8'))
+        self.assertEqual(decoded, sample_argv)
+
+        # 2. Verify optional/syncbox/init_syncbox.py creates expected layout idempotently
+        import tempfile
+        spec = importlib.util.spec_from_file_location('init_syncbox', repo_root / 'optional' / 'syncbox' / 'init_syncbox.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            sb_root = Path(td) / 'SyncBox'
+            created1 = mod.init_syncbox(sb_root)
+            self.assertTrue((sb_root / '.stignore').is_file())
+            self.assertTrue((sb_root / 'inbox' / 'scratch.md').is_file())
+            self.assertTrue((sb_root / 'papers' / 'refs').is_dir())
+            self.assertTrue((sb_root / 'papers' / 'figures').is_dir())
+            self.assertGreater(len(created1), 0)
+            # Second call without force must be a no-op
+            self.assertEqual(mod.init_syncbox(sb_root), [])
+            gi_path = mod.install_global_gitignore(Path(td) / '.gitignore_global', configure_git=False)
+            self.assertIn('*.safetensors', gi_path.read_text(encoding='utf-8'))
+
 if __name__=='__main__':unittest.main()

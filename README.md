@@ -262,7 +262,16 @@ autoloop-hub/
 │   ├── hub-config.example.json  # 个人仓库、白名单、高危审查路径、合入核实命令
 │   ├── shared-rules.example.md  # 多端共享规则与先问清单模板
 │   ├── nodes.example.json       # 可选：多机同步节点清单
+│   ├── gitignore.global.example # 可选：全局 Git 忽略模板（LaTeX/Office/缓存/权重）
+│   ├── channels-dual-feishu-lark.example.json # 可选：国内飞书 + 国际版 Lark 双通道模板
 │   └── hub-env.example.env
+├── optional/                    # 可选扩展模块（按需启用，不增加核心依赖）
+│   └── syncbox/                 # 三机非代码文件同步（Syncthing + 30天历史版本 + 双轨版本规范）
+│       ├── README.md
+│       └── init_syncbox.py
+├── docs/                        # 进阶与跨平台实战指南
+│   ├── agent-handoff-template.md # 四层知识分工 + 新机/新 AI 一键交接 Prompt 模板
+│   └── windows-bootstrap.md     # Windows 11 新机/重装接入避坑手册（OpenSSH/Node 24/Tailscale）
 ├── skills/                      # 可直接导入 Agent 的技能说明（SOP）
 │   ├── multi-model-collab/SKILL.md
 │   └── autoloop-ops/SKILL.md

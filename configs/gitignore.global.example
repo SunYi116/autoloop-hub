@@ -1,0 +1,35 @@
+# 全局 Git 忽略模板（配合 `git config --global core.excludesfile ~/.gitignore_global`）
+# 防止 LaTeX 编译垃圾、OS/Office 临时锁、依赖缓存与大模型权重污染仓库
+
+# OS & Office temp locks
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+
+# LaTeX build artifacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+*.nav
+*.snm
+*.vrb
+
+# Python / Node / Env caches
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+
+# Large ML weights (keep on GPU servers, never commit to Git)
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.gguf
