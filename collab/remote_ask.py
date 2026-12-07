@@ -163,6 +163,19 @@ def execute_request(req: dict) -> dict:
     return {"ok": False, "error": f"unknown target: {target}"}
 
 
+def resolve_ssh_bin(name: str = "ssh") -> str:
+    env_key = "AUTOLOOP_SSH_BIN" if name == "ssh" else "AUTOLOOP_SCP_BIN"
+    if os.environ.get(env_key):
+        return os.environ[env_key]
+    if os.name == "nt":
+        git_bin = shutil.which("git")
+        if git_bin:
+            cand = Path(git_bin).resolve().parent.parent / "usr" / "bin" / f"{name}.exe"
+            if cand.is_file():
+                return str(cand)
+    return name
+
+
 def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.agent-autoloop/bin/remote_ask.py") -> dict:
     """Run locally when ssh_host is unset, or forward over SSH to remote_ask.py."""
     if not ssh_host:
@@ -191,7 +204,7 @@ def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.ag
                 tmp_local = Path(tf.name)
                 tf.write(raw_json)
             scp_res = subprocess.run(
-                ["scp", "-O", "-q", "-o", "BatchMode=yes", str(tmp_local), f"{ssh_host}:{remote_tmp}"],
+                [resolve_ssh_bin("scp"), "-O", "-q", "-o", "BatchMode=yes", str(tmp_local), f"{ssh_host}:{remote_tmp}"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -203,7 +216,7 @@ def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.ag
                 return {"ok": False, "error": f"scp upload failed: {(scp_res.stderr or scp_res.stdout).strip()}"}
             remote_cmd = f"python3 {remote_runner} --file {remote_tmp}"
         res = subprocess.run(
-            ["ssh", "-n", "-o", "BatchMode=yes", ssh_host, remote_cmd],
+            [resolve_ssh_bin("ssh"), "-n", "-o", "BatchMode=yes", ssh_host, remote_cmd],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
