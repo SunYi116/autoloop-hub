@@ -60,7 +60,7 @@ def build_gemini_cmd(req: dict, agy_bin: str) -> list[str]:
         "--print-timeout", f"{wait}s",
     ]
     if req.get("model"):
-        cmd.extend(["-m", str(req["model"])])
+        cmd.extend(["--model", str(req["model"])])
     return cmd
 
 
