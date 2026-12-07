@@ -209,7 +209,8 @@ remember list
   1. **挂起零消耗**：发完请示就“游戏存档”下班，不空轮询、不烧 Token，等你拍板后再读档接续原对话；
   2. **任务与事件账本**：本地 SQLite 任务台账（`tasks.db`），断电或网络抖动重启后不重跑、不漏单；
   3. **指令与数据分离**：外部 Issue/PR 评论作为证据输入，配合电子围栏（`allowed_paths` / `blocked_paths`）防越权修改；
-  4. **有界重试与自动续跑**：审查退回最多有限轮自动修复（`autofix.py`），僵局触发 Gemini 跨模型仲裁（`gemini_arbiter.py`）；额度耗尽自动挂起并在刷新后恢复（`cron_quota_resume.py`），绝不无限烧钱死循环。
+  4. **有界重试与自动续跑**：审查退回最多有限轮自动修复（`autofix.py`），僵局触发 Gemini 跨模型仲裁（`gemini_arbiter.py`）；额度耗尽自动挂起并在刷新后恢复（`cron_quota_resume.py`），绝不无限烧钱死循环；
+  5. **执行反哺规划闭环 & 人话推荐决策卡**：执行报告支持 `PLAN_IMPACT: none|minor|major` 三级闸门（命中 `major` 自动暂停下游依赖任务并用 `tasks.py replan-brief <id>` 生成 Delta Brief 触发并行增量重规划）；所有需要人工拍板的飞书/Lark 卡片统一 4 段排版（含具体越界路径/数量线索与 `（推荐）` 选项），后台轮询默认静音不刷屏。
 - **零 Token 定时巡检**（Windows 任务计划程序 / macOS `launchd` / Linux `cron` 均可）：
   - `post_merge_verify.py`：主干有新合入才拉取并跑验收命令，无新提交零开销直接退出；
   - `cron_neat_freak_check.py`：每周检查记忆长度、规则一致性与文档漂移，自动清理“历史包袱”。
@@ -225,8 +226,9 @@ remember list
 | `collab-dispatch status` | 查看当前大管家、可用 Provider 与真实可执行路径状态 |
 | `collab-dispatch switch-coordinator <name>` | 一键切换大管家（如 `agy_opus`、`agy_gemini`、`claude_cli`） |
 | `collab-dispatch plan "需求"` | 并行触发 Gemini 规划 + Codex 审视 |
-| `agy-ask [--plan\|--copy\|--ppt\|--proposal]` | 独立调用 Gemini / Opus 做规划、润色、PPT 或项目书 |
-| `codex-worker --mode [review\|debug\|dev]` | 调用 Codex 做分级代码审查（支持 `--xhigh`）、排障或独立开发 |
+| `agy-ask [--plan\|--review\|--copy\|--ppt\|--proposal] [--ssh <host>]` | 调用 Gemini / Opus 做规划、评审、润色、PPT 或项目书（单机默认，加 `--ssh` 跨机，`--local` 强制本地） |
+| `codex-worker --mode [review\|debug\|plan\|dev] [--ssh <host>] [--cwd '<dir>']` | 调用 Codex 做分级代码审查（支持 `--xhigh`）、排障、方案审视或独立开发（支持跨机 `--ssh`） |
+| `python3 hub/tasks.py replan-brief <task-id>` | 基于上游 `major` 执行结果生成中性 Delta Brief，供双模型并行增量重规划 |
 | `remember [list\|profile\|project\|update\|delete]` | 维护共享记忆（自动适配单机本机模式 / 多机中台模式） |
 | `python3 ~/.agent-autoloop/bin/sync_agent_rules.py` | 将 `shared-rules.md` 同步到本机已安装的 Claude/Codex/Gemini 规则文件 |
 | `python3 scripts/sanitize_check.py` | 提交前全量校验 Python 语法 + 拦截私网 IP/路径/密钥泄露 |
