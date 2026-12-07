@@ -38,3 +38,21 @@ codex-worker --ssh hub --mode review --cwd '~/projects/my-tool' "Review the late
 | **Lightweight non-Git prototype / scratchpad / docs** | Optional [SyncBox](../optional/syncbox/README.md) (Syncthing real-time sync) | `--cwd '~/SyncBox/prototypes/my-demo'` |
 
 > **Important**: Never place a `.git/` repository inside `SyncBox/` (`optional/syncbox/init_syncbox.py` excludes `.git` in `.stignore` by default). For lightweight non-Git prototypes in `SyncBox/prototypes/<name>`, Machine A and Machine B see edits within seconds, allowing agents on both machines to co-edit and review the same folder synchronously.
+
+## 3. Execution Feedback & Re-plan Gate (Closed-Loop L0 / L1 / L2)
+
+To avoid open-loop drift when execution/experiment results invalidate earlier plan assumptions, execution reports can emit a 1-line trailer:
+
+```text
+PLAN_IMPACT: none | minor | major | <1-sentence verifiable reason>
+```
+
+- **L0 (`none`)**: Results match expectations -> proceed directly with downstream tasks.
+- **L1 (`minor`)**: Minor interface/boundary tweak -> coordinator adjusts the next queued task directly without a full dual-model re-plan.
+- **L2 (`major`)**: Experiment gate failed/exceeded expectations, core assumption invalidated, or protected contracts impacted -> `hub/tasks.py` automatically pauses dependent `ready` downstream tasks (`blocked`) so they do not run on stale assumptions. Generate a neutral **Delta Brief** and trigger parallel re-planning:
+
+```bash
+python3 hub/tasks.py replan-brief <task-id> > delta-brief.md
+agy-ask --plan --file delta-brief.md   # parallel with Claude coordinator
+```
+

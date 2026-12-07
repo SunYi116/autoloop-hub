@@ -693,8 +693,19 @@ def execute(db, task):
         pr=create_draft(repo,branch,task['title'],body,query)
     if pr['head']['sha']!=sha or (pr['head']['repo'] or {}).get('full_name')!=repo or pr['base']['ref']!='main' or (pr['state']!='open' and not pr.get('merged_at')):
         raise RuntimeError('现有 PR 的提交或状态已变化，请核对交付记录。')
+    plan_impact = tasks.parse_plan_impact(summary)
+    extra['plan_impact'] = plan_impact
+    paused_downstream = tasks.apply_plan_impact(db, identity, plan_impact) if plan_impact['level'] == 'major' else []
+    if paused_downstream:
+        extra['paused_downstream'] = paused_downstream
     next_step=('本人审查 PR 后 accept，或发送绑定提交的 revise 评论。' if repo==REPO
                else '在 GitHub 审查草稿 PR，确认后在任务台账点击验收完成。')
+    if plan_impact['level'] == 'major':
+        next_step = (
+            f"执行报告标记 major plan_impact（已暂停下游：{', '.join(paused_downstream) or '无'}），"
+            f"请运行 `python3 tasks.py replan-brief {identity}` 触发双模型 Delta Re-plan。 "
+            + next_step
+        )
     return 'review',{'pr':pr['html_url'],'head':sha,'vm':record['id'],'report':str(resultfile),
                      'completed':'代码与隔离 CPU 检查完成，PR 已提交',
                      'next':next_step,**extra}

@@ -167,6 +167,110 @@ def enqueue_followup(db, parent, card=None, use_policy=False):
         return add(db,{**proposal,'id':identity,'kind':'plan','repo':row['repo'],
                        'dependencies':[parent],'priority':row['priority']},source)
 
+PLAN_IMPACT_LEVELS = ('none', 'minor', 'major')
+PLAN_IMPACT_RE = re.compile(r'^\s*PLAN_IMPACT\s*:\s*(none|minor|major)(?:\s*[|:\-]\s*(.*))?$', re.I)
+
+
+def normalize_plan_impact(raw):
+    if isinstance(raw, dict):
+        level = str(raw.get('level') or 'none').strip().lower()
+        reason = str(raw.get('reason') or '').strip()[:300]
+    elif isinstance(raw, str):
+        return parse_plan_impact(raw)
+    else:
+        level, reason = 'none', ''
+    if level not in PLAN_IMPACT_LEVELS:
+        level = 'none'
+    return {'level': level, 'reason': reason}
+
+
+def parse_plan_impact(text):
+    if not isinstance(text, str):
+        return {'level': 'none', 'reason': ''}
+    for line in reversed(text.splitlines()):
+        m = PLAN_IMPACT_RE.match(line.strip())
+        if m:
+            return {'level': m.group(1).lower(), 'reason': (m.group(2) or '').strip()[:300]}
+    return {'level': 'none', 'reason': ''}
+
+
+def apply_plan_impact(db, task_id, plan_impact):
+    """Pause dependent ready downstream tasks when an upstream task reports major plan_impact."""
+    impact = normalize_plan_impact(plan_impact)
+    if impact['level'] != 'major':
+        return []
+    reason = impact['reason'] or 'Upstream execution invalidated original plan assumptions.'
+    paused = []
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        rows = [dict(r) for r in db.execute('SELECT id, state, dependencies FROM tasks WHERE state=?', ('ready',))]
+        affected = {task_id}
+        changed = True
+        while changed:
+            changed = False
+            for r in rows:
+                if r['id'] in affected:
+                    continue
+                deps = set(json.loads(r['dependencies'] or '[]'))
+                if deps & affected:
+                    affected.add(r['id'])
+                    paused.append(r['id'])
+                    changed = True
+        ts = now()
+        msg = f'Re-plan Gate: upstream {task_id} reported major plan_impact ({reason}); paused pending Delta Re-plan.'
+        for tid in paused:
+            db.execute('UPDATE tasks SET state=?, error=?, updated=? WHERE id=? AND state=?',
+                       ('blocked', msg, ts, tid, 'ready'))
+            db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                       (tid, ts, 'blocked', msg))
+    for tid in paused:
+        write_handoff(db, tid)
+    return sorted(paused)
+
+
+def build_replan_brief(db, task_id):
+    """Build a compact neutral Delta Brief for parallel Claude + Gemini re-planning."""
+    row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+    if not row:
+        raise ValueError('Unknown task: ' + str(task_id))
+    res = json.loads(row['result'] or '{}')
+    impact = normalize_plan_impact(res.get('plan_impact'))
+    downstream = []
+    for r in db.execute('SELECT id, title, state, dependencies FROM tasks ORDER BY priority, created'):
+        deps = json.loads(r['dependencies'] or '[]')
+        if task_id in deps:
+            downstream.append(f"- `{r['id']}` ({r['state']}): {r['title']}")
+    lines = [
+        f"# Delta Re-plan Brief: `{row['id']}`",
+        f"- **Repository**: `{row['repo']}`",
+        f"- **Task**: {row['title']} (`state={row['state']}`)",
+        f"- **Plan Impact**: `{impact['level']}` — {impact['reason'] or 'N/A'}",
+    ]
+    if res.get('pr'):
+        lines.append(f"- **PR**: {res['pr']}")
+    if res.get('head'):
+        lines.append(f"- **Head SHA**: `{res['head']}`")
+    lines.extend([
+        "",
+        "## Original Goal & Acceptance",
+        row['goal'],
+        "",
+        f"Acceptance: {row['acceptance']}",
+        "",
+        "## Execution Outcome",
+        res.get('completed') or row['error'] or '(see task handoff)',
+        "",
+        "## Dependent Downstream Tasks",
+        *(downstream or ['- (none)']),
+        "",
+        "## Required Delta Re-plan Output (Keep / Change / Drop-or-Add)",
+        "1. What assumptions from the original plan still hold?",
+        "2. Which downstream tasks or acceptance criteria must change?",
+        "3. What should be dropped, added, or escalated for owner approval?",
+    ])
+    return '\n'.join(lines) + '\n'
+
+
 def main():
     p=argparse.ArgumentParser()
     sub=p.add_subparsers(dest='action',required=True)
@@ -178,9 +282,12 @@ def main():
     a=sub.add_parser('decision');a.add_argument('file',help='Owner decision JSON with id, scope, quote, source, optional expires')
     a=sub.add_parser('revoke');a.add_argument('id')
     a=sub.add_parser('recover');a.add_argument('id',help='Mark an interrupted running task blocked after inspecting its workspace')
+    a=sub.add_parser('replan-brief');a.add_argument('id',help='Print a neutral Delta Brief for parallel re-planning')
     args=p.parse_args();db=connect()
     if args.action=='list':
         print(json.dumps([dict(x) for x in db.execute('SELECT * FROM tasks ORDER BY priority,created')],ensure_ascii=False,indent=2))
+    elif args.action=='replan-brief':
+        print(build_replan_brief(db, args.id), end='')
     elif args.action=='add':
         v=json.loads(sys.stdin.read() if args.file=='-' else Path(args.file).read_text(encoding='utf-8'));print(add(db,v))
     elif args.action=='decision':
