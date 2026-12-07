@@ -201,16 +201,16 @@ def candidate_head(task):
 def hand_off_failure(db, task, kind, diagnosis):
     identity=task['id']
     actions={
-        'github_access': ('请检查 GitHub 账号登录或请仓库维护者确认访问权限。', '权限已恢复，继续任务'),
-        'codex_login': ('请恢复工位机的 Codex 登录。', '登录已恢复，继续任务'),
-        'scope': ('继续需要调整任务范围，请保留暂停或停止后另建任务。', '保留暂停'),
-        'claude_login': ('请在 Mac 上恢复 Claude Code 登录。', '登录已恢复，继续任务'),
+        'github_access': ('请检查 GitHub 账号登录或仓库权限，恢复后点上方推荐按钮续跑。', '（推荐）权限已恢复，继续任务'),
+        'codex_login': ('请在执行节点恢复 Codex 登录，恢复后点上方推荐按钮续跑。', '（推荐）登录已恢复，继续任务'),
+        'scope': ('请核对下方越界文件/数量：推荐先保留现场再由大管家拆分任务，或直接停止作废。', '（推荐）保留现场待拆任务'),
+        'claude_login': ('请在对应节点恢复 Claude 登录，恢复后点上方推荐按钮续跑。', '（推荐）登录已恢复，继续任务'),
         'claude_limit': ('额度恢复后，从任务台账手动重试。', None),
-        'claude_worker': ('核对 Mac 接单状态和任务日志，再从台账重试。', None),
+        'claude_worker': ('核对节点接单状态和任务日志，再从台账重试。', None),
         'review_failed': ('核对候选提交和独立审查记录，再决定如何继续。', None),
         'review_unavailable': ('Codex 恢复后，在台账对同一候选提交重新发起审查。', None),
         'codex_review_limit': ('额度恢复后，从台账手动重试同一候选提交。', None),
-        'model_timeout': ('保留现有工作区进度；可点击下方按钮直接续跑剩余收尾工作。', '保留进度，继续续跑'),
+        'model_timeout': ('工作区进度已保留，推荐直接续跑剩余收尾工作。', '（推荐）保留进度，继续续跑'),
     }
     if kind in ('workspace', 'vm', 'interrupted', 'other', 'checkout', 'github_read', 'github_publish'):
         actions[kind] = ('请保留现有工作区。核对任务日志和候选改动后再恢复。', None)
@@ -225,7 +225,14 @@ def hand_off_failure(db, task, kind, diagnosis):
         result['head'] = head
     tasks.finish(db, identity, 'blocked', result, diagnosis['summary'])
     if resume:
-        receipt('待你处理 · '+task['title'], diagnosis['summary']+'\n'+next_step,
+        detail_line = f"\n【具体线索】{diagnosis['detail']}" if diagnosis.get('detail') else ""
+        head_line = f"（head {head[:12]}）" if head else ""
+        card_body = (
+            f"【仓库】{task['repo']} · 任务 `{identity}`{head_line}\n"
+            f"【发生什么】{diagnosis['summary']}{detail_line}\n"
+            f"【推荐方案】{next_step}"
+        )
+        receipt('待你处理 · '+task['title'], card_body,
                 identity, [resume, '停止此任务'], keep_paused=kind == 'scope', attempt=task['attempts'] + (kind != 'interrupted'))
     else:
         print(diagnosis['summary'])
@@ -252,8 +259,11 @@ def candidate_paths(repo, folder, before, task=None):
     if command(GIT+['rev-parse','HEAD'],folder)!=before:
         raise RuntimeError('Model changed commit history. Inspect the worktree.')
     paths=command(GIT+['diff','--name-only',before],folder).splitlines()+command(GIT+['ls-files','--others','--exclude-standard'],folder).splitlines()
-    if len(paths)>25 or any(not path_allowed(repo, p, task) or (folder/p).is_symlink() for p in paths):
-        raise RuntimeError('Candidate changes exceed the fixed development scope')
+    bad = [p for p in paths if not path_allowed(repo, p, task) or (folder/p).is_symlink()]
+    if bad:
+        raise RuntimeError(f'Candidate changes exceed the fixed development scope: disallowed paths ({len(bad)}): {", ".join(bad[:8])}')
+    if len(paths)>25:
+        raise RuntimeError(f'Candidate changes exceed the fixed development scope: modified {len(paths)} files (cap 25); sample: {", ".join(paths[:8])}')
     command(GIT+['diff','--check',before],folder)
     return paths
 
@@ -889,6 +899,8 @@ def run_queue(db, *, develop_only=False):
                 diagnosis=receipt_triage.diagnose(kind,can_retry=can_retry,task_id=task['id'])
             if kind=='review_failed':
                 diagnosis['finding']=str(error)[:340]
+            elif kind in ('scope', 'model_timeout'):
+                diagnosis['detail']=str(error)[:260]
             if can_retry and diagnosis['decision']=='retry':
                 telemetry.step(task,'retry')
                 recovered = kind

@@ -135,9 +135,15 @@ def wait_owner(number,why,allow_extra=False):
                        (tasks.now(),pending['ownerComment']['id']))
         db.close()
     summary=summarize_findings(pending.get('findings') or [])
-    card_text=why + (f'\n\nhead: {pending["head"][:12]}\n{summary}' if summary else f'\n\nhead: {pending["head"][:12]}')
+    rec_label='授权增加 1 次修复额度' if allow_extra else '我已处理，重新核实'
+    card_text=(
+        f'【PR】{REPO} #{number}（head {pending["head"][:12]}）\n'
+        f'【发生什么】{why}\n'
+        +(f'【待处理项】\n{summary}\n' if summary else '')
+        +f'【推荐方案】优先选「{rec_label}」；若确认为审查误报可选人工放行。'
+    )
     allow_override=(pending.get('kind')=='review')
-    options=['停止此提交的自动修复','授权增加 1 次修复额度' if allow_extra else '我已处理，重新核实']
+    options=['停止此提交的自动修复',f'（推荐）{rec_label}']
     if allow_override:
         options.append('人工放行（写入 delivery-owner 状态并重交）')
     receipt('待你处理：'+why,{'ask':[{'key':f'autofix-{number}-blocked','title':f'PR #{number} 自动修复需要处理',

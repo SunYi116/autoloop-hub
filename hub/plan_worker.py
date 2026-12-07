@@ -13,7 +13,8 @@ import telemetry
 ISSUES = {
     'quota': 'Gemini 暂时没有可用额度。额度恢复后可以重试。',
     'login': 'Antigravity 需要重新登录。登录后可以重试。',
-    'worker': '规划节点没有按时回传规划。检查节点是否在线，再重试。',
+    'worker': '规划节点进程异常或离线。请确认节点在线后重试。',
+    'timeout': 'Gemini 规划超过限时未返回（通常是简报过长或单次任务过大），建议拆分成 2 份短简报后重试。',
     'format': 'Gemini 的规划没有按格式返回。可以重试一次。',
     'interrupted': '上轮规划中断，任务已留在台账。确认后可以重试。',
     'input': '任务资料超过一次规划可处理的长度。请缩小范围。',
@@ -75,12 +76,30 @@ def apply_answers(db):
             tasks.write_handoff(db, row['id'])
 
 
+RECOMMEND_HINT = {
+    'timeout': '推荐先拆分或精简简报后再重试，避免再次超限。',
+    'quota': '推荐等额度恢复后点重试。',
+    'login': '推荐完成节点登录后点重试。',
+    'worker': '推荐确认规划节点在线后点重试。',
+    'format': '推荐直接重试一次（偶发格式漂移）。',
+    'interrupted': '推荐直接重试续跑。',
+}
+
+
 def hold(db, task, reason, result):
     text = ISSUES[reason]
+    rec = RECOMMEND_HINT.get(reason, '请核对后选择下一步。')
+    card_body = (
+        f"【仓库】{task['repo']}\n"
+        f"【任务】{task['id']}（第 {task['attempts']} 次尝试）\n"
+        f"【发生什么】{text}\n"
+        f"【推荐方案】{rec}"
+    )
     result.update(hold=reason, completed='规划尚未完成', next=text)
     tasks.finish(db, task['id'], 'blocked', result, text)
     if reason != 'input':
-        ask(task, text, ['已准备好，重试', '停止此任务'], reason)
+        first_opt = '（推荐）已调整，重试' if reason == 'timeout' else '（推荐）已准备好，重试'
+        ask(task, card_body, [first_opt, '停止此任务'], reason)
     else:
         print(text)
 
