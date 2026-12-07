@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""collab-dispatch: Plug-and-play 3-model dynamic router (Gemini / Antigravity Opus / Codex / future Claude Code)."""
+"""collab-dispatch: Plug-and-play 3-model dynamic router (Claude Code / Gemini / Antigravity Opus / Codex)."""
 from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
