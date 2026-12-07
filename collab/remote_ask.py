@@ -176,11 +176,35 @@ def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.ag
             "remote_cmd": f"python3 {remote_runner}",
             "request": req,
         }
+    import base64, uuid
     timeout = max(30, min(900, int(req.get("timeout", 600))))
+    raw_json = json.dumps(req, ensure_ascii=False).encode("utf-8")
+    b64 = base64.b64encode(raw_json).decode("ascii")
+    tmp_local = None
+    remote_tmp = None
     try:
+        if len(b64) <= 5000:
+            remote_cmd = f"python3 {remote_runner} --b64 {b64}"
+        else:
+            remote_tmp = f"/tmp/autoloop-req-{uuid.uuid4().hex}.json"
+            with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as tf:
+                tmp_local = Path(tf.name)
+                tf.write(raw_json)
+            scp_res = subprocess.run(
+                ["scp", "-O", "-q", "-o", "BatchMode=yes", str(tmp_local), f"{ssh_host}:{remote_tmp}"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            if scp_res.returncode != 0:
+                return {"ok": False, "error": f"scp upload failed: {(scp_res.stderr or scp_res.stdout).strip()}"}
+            remote_cmd = f"python3 {remote_runner} --file {remote_tmp}"
         res = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", ssh_host, f"python3 {remote_runner}"],
-            input=json.dumps(req, ensure_ascii=False),
+            ["ssh", "-n", "-o", "BatchMode=yes", ssh_host, remote_cmd],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -189,6 +213,9 @@ def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.ag
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"ssh transport timeout after {timeout + 30}s"}
+    finally:
+        if tmp_local is not None:
+            tmp_local.unlink(missing_ok=True)
     raw_out = res.stdout.strip()
     if raw_out:
         try:
@@ -204,8 +231,18 @@ def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.ag
 
 
 def main() -> int:
+    import base64
     configure_stdio()
-    req = json.loads(sys.stdin.read())
+    if len(sys.argv) == 3 and sys.argv[1] == "--b64":
+        req = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--file":
+        fp = Path(sys.argv[2])
+        try:
+            req = json.loads(fp.read_text(encoding="utf-8"))
+        finally:
+            fp.unlink(missing_ok=True)
+    else:
+        req = json.loads(sys.stdin.read())
     out = execute_request(req)
     print(json.dumps(out, ensure_ascii=False))
     return 0 if out.get("ok") else 1
