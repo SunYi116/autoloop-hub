@@ -4,7 +4,7 @@ description: >-
   Orchestrate the user's local 3-model CLI toolkit (`collab-dispatch`, `agy-ask`,
   `codex-worker`, `~/.agent-autoloop/collab-config.json`) for parallel dual-model
   planning, proposal/PPT/report copywriting, rigorous Codex code review/debugging,
-  and coordinator switching (Gemini / Antigravity Opus / future Claude Code).
+  and coordinator switching (Claude Code default / Gemini / Antigravity Opus).
   Use when the user asks for multi-model planning, copy/PPT/proposal polishing,
   or invoking local Codex/Gemini collaboration tools.
 ---
@@ -14,7 +14,7 @@ description: >-
 ## 1. 配置文件与角色路由
 - **配置源**：`$HOME/.agent-autoloop/collab-config.json`（查看状态：`collab-dispatch status`）。
 - **角色与一键切换大管家**：
-  - `coordinator`：默认 `agy_gemini`（`gemini-4-neon-high`）；随时可切 `collab-dispatch switch-coordinator agy_opus`（Antigravity 内置 Claude Opus 5.5）；订阅 Claude 后运行 `collab-dispatch switch-coordinator claude_cli` 一键接入。
+  - `coordinator`：默认 `claude_cli`（Claude Code Opus）；本机未装 Claude 时 `setup.py` 自动回落到 `agy_gemini` / `codex_local`，随时可切 `collab-dispatch switch-coordinator agy_gemini` 或 `agy_opus`。
   - `strategist_copy`：`agy_gemini`（独立规划、项目书、PPT、汇报润色）。
   - `rigorous_executor`：`codex_local`（`gpt-6.2-sol`，后端/算法开发、排错与分级 Code Review）。
 

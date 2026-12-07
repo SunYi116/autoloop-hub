@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "roles": {
-    "coordinator": "agy_gemini",
+    "coordinator": "claude_cli",
     "strategist_copy": "agy_gemini",
     "rigorous_executor": "codex_local"
   },
@@ -12,7 +12,7 @@
       "model": "gemini-4-neon-high",
       "timeout": 240,
       "enabled": true,
-      "notes": "默认军师/文案/规划，以及无独立 Claude 订阅时的默认总调度"
+      "notes": "默认军师/文案/规划，以及本机未安装 Claude Code 时的回落总调度"
     },
     "agy_opus": {
       "kind": "agy",
@@ -37,8 +37,8 @@
       "bin": "claude",
       "model": "opus",
       "timeout": 300,
-      "enabled": false,
-      "notes": "安装并登录 Claude Code 后，运行 `collab-dispatch switch-coordinator claude_cli` 即可接管总调度"
+      "enabled": true,
+      "notes": "默认总调度（大管家）；若本机未安装 Claude Code，scripts/setup.py 会自动回落到 agy_gemini / codex_local"
     }
   }
 }

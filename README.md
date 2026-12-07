@@ -45,7 +45,7 @@ flowchart LR
 
 | 岗位 | 推荐模型 / 工具 | 性格公式（强项 + 短板） | 在本套系统里的职责 |
 | :--- | :--- | :--- | :--- |
-| **总调度（大管家）** | Claude Opus（或 Antigravity 内置 Opus / Gemini 平替） | 理解半截话能力强、架构与前端审美在线；偶尔偷懒漏边界 | 听懂人的真实意图、拆解任务、派活给下属、验收 diff 并用“人话”汇报 |
+| **总调度（大管家）** | **Claude Code（默认首选）**；未安装时可自动回落 Antigravity Opus / Gemini | 理解半截话能力强、架构与前端审美在线；偶尔偷懒漏边界 | 听懂人的真实意图、拆解任务、派活给下属、验收 diff 并用“人话”汇报 |
 | **独立军师 / 文案** | Gemini（`agy-ask`） | 沟通舒服、有灵性、全局规划与文档/PPT 结构极佳；细节执行偏粗心 | **背靠背独立出方案**（不喂主控草稿防回声室）、润色汇报与项目书、审查僵局仲裁 |
 | **硬核后端 / 铁面审查** | GPT / Codex（`codex-worker`） | 后端、算法、查修 Bug、找边界漏洞极强；沟通较生硬 | 接口定死的独立模块开发、只读排障、**分级代码审查**（只拦真错，不挑风格） |
 
@@ -104,14 +104,14 @@ collab-dispatch status            # 核对本机已点亮的模型、路径与�
 ```json
 {
   "roles": {
-    "coordinator": "agy_gemini",
+    "coordinator": "claude_cli",
     "strategist_copy": "agy_gemini",
     "rigorous_executor": "codex_local"
   },
   "providers": {
+    "claude_cli": { "kind": "claude", "bin": "claude", "model": "opus", "enabled": true },
     "agy_gemini": { "kind": "agy", "bin": "agy", "model": "gemini-4-neon-high", "enabled": true },
-    "codex_local": { "kind": "codex", "bin": "codex", "model": "gpt-6.2-sol", "effort": "high", "enabled": true },
-    "claude_cli": { "kind": "claude", "bin": "claude", "model": "opus", "enabled": false }
+    "codex_local": { "kind": "codex", "bin": "codex", "model": "gpt-6.2-sol", "effort": "high", "enabled": true }
   }
 }
 ```
@@ -119,7 +119,7 @@ collab-dispatch status            # 核对本机已点亮的模型、路径与�
 **翻译成人话就是：**
 - `roles` 管**岗位分工**：平时谁当总指挥（`coordinator`）、谁当军师改文案（`strategist_copy`）、谁干硬核开发和代码审查（`rigorous_executor`）。
 - `providers` 管**具体工具在哪、开没开**：路径可以是命令名（如 `"codex"`），也可以是自动探测出的完整路径；还没订阅的模型设为 `"enabled": false` 即可。
-- 以后订阅了 Claude Code，不用改代码，运行 `collab-dispatch switch-coordinator claude_cli` 一行切大管家。
+- 默认由 **Claude Code（`claude_cli`）** 担任大管家；若本机未安装 Claude，运行 `setup.py` 会自动回落到 `agy_gemini` / `codex_local`，也可随时通过 `collab-dispatch switch-coordinator <provider>` 一行换帅。
 
 ### 2. 项目与中台策略配置：`~/.agent-autoloop/hub-config.json`
 
