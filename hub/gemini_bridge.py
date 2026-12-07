@@ -185,8 +185,8 @@ def run_gemini(prompt, wait):
                f'\n{REPORT_MARKER}\nWrite the Markdown report here in the same language as the prompt/brief (English brief -> English report), keeping quotes and code blocks verbatim.'
                '选项的理由和后果也写在报告中。'
                f'\n{DECISION_MARKER}\n'
-               '只写一个很短的 JSON 对象 {"question":"","options":[]}。确需本人决定时，question 写一个问题，'
-               'options 写 2 至 3 个互异的按钮文案，每项不超过 25 字。')
+               '只写一个很短的 JSON 对象 {"question":"","options":[]}。确需本人决定时，question 写一个简洁问题（含 1 句推荐理由），'
+               'options 写 2 至 3 个互异的按钮文案（推荐项放第 1 个并加前缀「（推荐）」），每项不超过 25 字。')
     with tempfile.TemporaryDirectory(prefix='autoloop-gemini-') as directory:
         try:
             result = subprocess.run(
@@ -195,7 +195,9 @@ def run_gemini(prompt, wait):
                  '--print-timeout', f'{wait}s'],
                 cwd=directory, capture_output=True, text=True, timeout=wait + 8,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
+            return {'failure': 'timeout', 'elapsed': wait}
+        except OSError:
             return {'failure': 'worker'}
     try:
         data = json.loads(result.stdout)

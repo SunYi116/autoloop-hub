@@ -511,4 +511,22 @@ class TaskTests(unittest.TestCase):
         self.assertIn('API contract changed', brief)
         self.assertIn('`down1` (blocked)', brief)
 
+    def test_feishu_decision_cards_structured_and_recommended(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        gb = (repo_root / 'hub' / 'gemini_bridge.py').read_text(encoding='utf-8')
+        pw = (repo_root / 'hub' / 'plan_worker.py').read_text(encoding='utf-8')
+        af = (repo_root / 'hub' / 'autofix.py').read_text(encoding='utf-8')
+        wk = (repo_root / 'hub' / 'worker.py').read_text(encoding='utf-8')
+
+        self.assertIn("'failure': 'timeout'", gb)
+        self.assertIn('（推荐）', gb)
+        self.assertIn("'timeout':", pw)
+        self.assertIn('【推荐方案】', pw)
+        self.assertIn('（推荐）', pw)
+        self.assertIn('【推荐方案】', af)
+        self.assertIn('（推荐）', af)
+        self.assertIn('disallowed paths', wk)
+        self.assertIn('【具体线索】', wk)
+        self.assertIn('（推荐）', wk)
+
 if __name__=='__main__':unittest.main()
