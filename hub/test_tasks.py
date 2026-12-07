@@ -477,4 +477,38 @@ class TaskTests(unittest.TestCase):
         cb_text = (repo_root / 'hub' / 'claude_bridge.py').read_text(encoding='utf-8')
         self.assertIn('AUTOLOOP_TASK_HOME', cb_text)
 
+    def test_plan_impact_replan_gate_pauses_downstream_and_builds_delta_brief(self):
+        # 1. Parsing PLAN_IMPACT trailer
+        self.assertEqual(tasks.parse_plan_impact('All good.\nPLAN_IMPACT: none | matches spec'), {'level': 'none', 'reason': 'matches spec'})
+        self.assertEqual(tasks.parse_plan_impact('Done.\nPLAN_IMPACT: major | Step 5 jumped +13pp, reprioritize Step 6'), {'level': 'major', 'reason': 'Step 5 jumped +13pp, reprioritize Step 6'})
+        self.assertEqual(tasks.parse_plan_impact('No trailer here'), {'level': 'none', 'reason': ''})
+
+        # 2. Graph: root -> child1 -> grandchild; unrelated stays untouched
+        tasks.add(self.db, {'id': 'up', 'title': 'Upstream', 'goal': 'Run training', 'acceptance': 'Metrics pass', 'kind': 'develop', 'priority': 1})
+        tasks.add(self.db, {'id': 'down1', 'title': 'Downstream 1', 'goal': 'Follow up', 'acceptance': 'OK', 'kind': 'develop', 'priority': 2, 'dependencies': ['up']})
+        tasks.add(self.db, {'id': 'down2', 'title': 'Downstream 2', 'goal': 'Transitive', 'acceptance': 'OK', 'kind': 'develop', 'priority': 3, 'dependencies': ['down1']})
+        tasks.add(self.db, {'id': 'other', 'title': 'Unrelated', 'goal': 'Independent', 'acceptance': 'OK', 'kind': 'develop', 'priority': 2})
+
+        # none / minor must NOT pause downstream tasks
+        self.assertEqual(tasks.apply_plan_impact(self.db, 'up', {'level': 'none', 'reason': ''}), [])
+        self.assertEqual(tasks.apply_plan_impact(self.db, 'up', {'level': 'minor', 'reason': 'small tweak'}), [])
+        self.assertEqual(self.db.execute('SELECT state FROM tasks WHERE id=?', ('down1',)).fetchone()['state'], 'ready')
+
+        # major MUST pause direct + transitive ready downstream tasks, leaving unrelated ready
+        impact = {'level': 'major', 'reason': 'API contract changed'}
+        paused = tasks.apply_plan_impact(self.db, 'up', impact)
+        self.assertEqual(paused, ['down1', 'down2'])
+        self.assertEqual(self.db.execute('SELECT state FROM tasks WHERE id=?', ('down1',)).fetchone()['state'], 'blocked')
+        self.assertEqual(self.db.execute('SELECT state FROM tasks WHERE id=?', ('down2',)).fetchone()['state'], 'blocked')
+        self.assertEqual(self.db.execute('SELECT state FROM tasks WHERE id=?', ('other',)).fetchone()['state'], 'ready')
+
+        # 3. Delta Brief includes upstream context, plan_impact, and dependent downstream tasks
+        with self.db:
+            self.db.execute('UPDATE tasks SET state=?, result=? WHERE id=?',
+                            ('review', json.dumps({'head': 'a'*40, 'plan_impact': impact, 'completed': 'PR ready'}), 'up'))
+        brief = tasks.build_replan_brief(self.db, 'up')
+        self.assertIn('# Delta Re-plan Brief: `up`', brief)
+        self.assertIn('API contract changed', brief)
+        self.assertIn('`down1` (blocked)', brief)
+
 if __name__=='__main__':unittest.main()
