@@ -1,0 +1,68 @@
+name: Agent Handoff Sync
+
+on:
+  pull_request:
+    types: [opened, closed]
+
+permissions:
+  issues: write
+  pull-requests: read
+
+jobs:
+  sync-handoff-issue:
+    runs-on: ubuntu-latest
+    if: github.event.action == 'opened' || github.event.pull_request.merged == true
+    steps:
+      - name: Post PR update to agent-handoff issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const action = pr.merged ? 'MERGED' : 'OPENED';
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: 'agent-handoff',
+              state: 'open',
+              per_page: 20,
+            });
+            const target = issues.find((item) => !item.pull_request);
+            if (!target) {
+              core.info('No open issue with label agent-handoff found; skipping.');
+              return;
+            }
+            const { data: files } = await github.rest.pulls.listFiles({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              per_page: 20,
+            });
+            const shown = files.slice(0, 12).map((f) => `\`${f.filename}\``);
+            if (pr.changed_files > shown.length) {
+              shown.push(`+${pr.changed_files - shown.length} more`);
+            }
+            const rawSummary = (pr.body || '')
+              .replace(/<!--[\s\S]*?-->/g, '')
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line && !line.startsWith('#'))
+              .slice(0, 3)
+              .join(' ')
+              .slice(0, 300);
+            const sha = (pr.merge_commit_sha || pr.head.sha || '').slice(0, 8);
+            const lines = [
+              `### [PR #${pr.number} ${action}] ${pr.title}`,
+              `- **URL**: ${pr.html_url}`,
+              `- **Branch**: \`${pr.head.ref}\` → \`${pr.base.ref}\` (\`${sha}\`)`,
+              `- **Changes**: ${pr.changed_files} files (+${pr.additions} / -${pr.deletions}) — ${shown.join(', ') || 'n/a'}`,
+              `- **Author**: @${pr.user.login}`,
+            ];
+            if (rawSummary) {
+              lines.push(`- **Summary**: ${rawSummary}`);
+            }
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: target.number,
+              body: lines.join('\n'),
+            });
