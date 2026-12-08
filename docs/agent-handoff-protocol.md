@@ -13,7 +13,7 @@
    ```
 
 ## 2. 自动与手动协作规则
-- **PR 自动记录（0 额度）**：每当任意 PR 创建或合入时，`handoff-sync.yml` 自动向仓库中带 `agent-handoff` 标签的开放 Issue 追加标准化记录（PR 编号、标题、分支、SHA、改动文件数与链接）。
+- **PR 自动记录（0 额度）**：每当任意 PR 创建或合入时，`handoff-sync.yml` 自动向仓库中带 `agent-handoff` 标签的开放 Issue 追加标准化记录（PR 编号、标题、分支、SHA、核心改动文件列表、PR 摘要与链接），自动过滤同名标签 PR，不写死仓库名与 Issue 编号。
 - **各端读写规范**：
   - 接手任务前先读取：`gh issue list --repo <OWNER>/<REPO> --label agent-handoff --state open` + `gh issue view <NUM> --comments`；
   - 完成离线/GPU 里程碑、审查结论或需要另一端拍板时，直接 `gh issue comment <NUM> --body "..."` 写回同一张 Issue。

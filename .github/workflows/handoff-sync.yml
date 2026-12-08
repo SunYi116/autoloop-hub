@@ -24,24 +24,45 @@ jobs:
               repo: context.repo.repo,
               labels: 'agent-handoff',
               state: 'open',
-              per_page: 5,
+              per_page: 20,
             });
-            if (!issues.length) {
+            const target = issues.find((item) => !item.pull_request);
+            if (!target) {
               core.info('No open issue with label agent-handoff found; skipping.');
               return;
             }
-            const target = issues[0];
+            const { data: files } = await github.rest.pulls.listFiles({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              per_page: 20,
+            });
+            const shown = files.slice(0, 12).map((f) => `\`${f.filename}\``);
+            if (pr.changed_files > shown.length) {
+              shown.push(`+${pr.changed_files - shown.length} more`);
+            }
+            const rawSummary = (pr.body || '')
+              .replace(/<!--[\s\S]*?-->/g, '')
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line && !line.startsWith('#'))
+              .slice(0, 3)
+              .join(' ')
+              .slice(0, 300);
             const sha = (pr.merge_commit_sha || pr.head.sha || '').slice(0, 8);
-            const body = [
+            const lines = [
               `### [PR #${pr.number} ${action}] ${pr.title}`,
               `- **URL**: ${pr.html_url}`,
               `- **Branch**: \`${pr.head.ref}\` → \`${pr.base.ref}\` (\`${sha}\`)`,
-              `- **Changed files**: ${pr.changed_files} (+${pr.additions} / -${pr.deletions})`,
+              `- **Changes**: ${pr.changed_files} files (+${pr.additions} / -${pr.deletions}) — ${shown.join(', ') || 'n/a'}`,
               `- **Author**: @${pr.user.login}`,
-            ].join('\n');
+            ];
+            if (rawSummary) {
+              lines.push(`- **Summary**: ${rawSummary}`);
+            }
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: target.number,
-              body,
+              body: lines.join('\n'),
             });

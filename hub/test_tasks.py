@@ -529,4 +529,16 @@ class TaskTests(unittest.TestCase):
         self.assertIn('【具体线索】', wk)
         self.assertIn('（推荐）', wk)
 
+    def test_handoff_sync_workflow_contract(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        wf = (repo_root / '.github' / 'workflows' / 'handoff-sync.yml').read_text(encoding='utf-8')
+        doc = (repo_root / 'docs' / 'agent-handoff-protocol.md').read_text(encoding='utf-8')
+        self.assertIn('types: [opened, closed]', wf)
+        self.assertIn('issues: write', wf)
+        self.assertIn("labels: 'agent-handoff'", wf)
+        self.assertIn('!item.pull_request', wf)
+        self.assertIn('pulls.listFiles', wf)
+        self.assertIn('pr.merged', wf)
+        self.assertIn('agent-handoff', doc)
+
 if __name__=='__main__':unittest.main()

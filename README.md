@@ -201,6 +201,7 @@ remember project "后端测试统一用 pytest -q，禁止跳过集成测试"
 remember list
 ```
 - **单机用户**：直接读写本机记忆，零额外依赖。
+- **跨端异步交接板（0 额度、不依赖中台）**：将 [`.github/workflows/handoff-sync.yml`](.github/workflows/handoff-sync.yml) 复制到任意仓库并建 1 张带 `agent-handoff` 标签的开放 Issue，即可在每次 PR 创建/合入时由 GitHub Actions 自动追加标准化日志（标题、SHA、核心改动文件与摘要）；多端 Agent 接手前读该 Issue、跑完里程碑后用 `gh issue comment` 回复即可（详见 [`docs/agent-handoff-protocol.md`](docs/agent-handoff-protocol.md)）。
 - **多机用户**：设置 `AUTOLOOP_HUB_SSH=user@your-hub`（Windows OpenSSH / macOS / Linux 均可）并在中台配置 `~/.agent-autoloop/nodes.json`，一条命令自动广播同步到所有登记设备。
 
 ### 场景 6：进阶 24 小时常驻自动化中台（Windows / macOS / Linux 全适配）
@@ -245,6 +246,9 @@ remember list
 
 ```text
 autoloop-hub/
+├── .github/workflows/
+│   ├── ci.yml                   # Ubuntu / macOS / Windows 跨平台 CI + 隐私防泄漏守卫
+│   └── handoff-sync.yml         # 跨端异步交接 GitHub Action（PR 创建/合入自动写 agent-handoff Issue）
 ├── README.md                    # 本文档（理念、架构、解耦设计、实战场景与速查）
 ├── INSTALL.md                   # 写给 Agent 的自动环境探测与安装引导说明书
 ├── collab/                      # 本机多模型协作 CLI（跨平台）
@@ -279,6 +283,7 @@ autoloop-hub/
 │       ├── README.md
 │       └── init_syncbox.py
 ├── docs/                        # 进阶与跨平台实战指南
+│   ├── agent-handoff-protocol.md # 跨端异步交接协议（GitHub Actions + agent-handoff Issue 接入指南）
 │   ├── small-project-co-dev.md  # 小项目多模型共同开发与互相审查（单机直接 ask + 可选跨机 SSH / SyncBox）
 │   ├── agent-handoff-template.md # 知识分层（单机即用/多机可选）+ 新机/新 AI 交接 Prompt 模板
 │   └── windows-bootstrap.md     # Windows 11 接入指南（含多机可选 OpenSSH/Node 24/Tailscale 避坑）
