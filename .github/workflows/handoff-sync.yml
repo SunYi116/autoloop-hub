@@ -2,7 +2,7 @@ name: Agent Handoff Sync
 
 on:
   pull_request:
-    types: [opened, ready_for_review, closed]
+    types: [opened, closed]
 
 permissions:
   issues: write
@@ -46,42 +46,37 @@ jobs:
               body,
             });
 
-  auto-deliver-label:
-    runs-on: ubuntu-latest
-    if: >-
-      (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
-      github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    steps:
-      - name: Auto-attach deliver and autofix labels for ready PRs
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const pr = context.payload.pull_request;
-            if ((pr.body || '').includes('[no-deliver]')) {
-              core.info('PR opted out via [no-deliver] body marker; skipping.');
-              return;
-            }
-            const { data: liveLabels } = await github.rest.issues.listLabelsOnIssue({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: pr.number,
-              per_page: 100,
-            });
-            const existing = liveLabels.map((l) => l.name);
-            if (existing.includes('no-deliver')) {
-              core.info('PR opted out via no-deliver label; skipping.');
-              return;
-            }
-            const toAdd = ['deliver', 'autofix'].filter((l) => !existing.includes(l));
-            if (!toAdd.length) {
-              core.info('deliver and autofix labels already present.');
-              return;
-            }
-            await github.rest.issues.addLabels({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: pr.number,
-              labels: toAdd,
-            });
-            core.info(`Added labels: ${toAdd.join(', ')}`);
+  # Optional (commented out by default to preserve explicit opt-in delivery authorization):
+  # Only uncomment in single-owner private repos where every non-draft PR should auto-enter Autoloop.
+  # Remember to also add `ready_for_review` to `on.pull_request.types` above if enabling this job.
+  #
+  # auto-deliver-label:
+  #   runs-on: ubuntu-latest
+  #   if: >-
+  #     (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
+  #     github.event.pull_request.draft == false &&
+  #     github.event.pull_request.head.repo.full_name == github.repository
+  #   steps:
+  #     - name: Auto-attach deliver and autofix labels for ready PRs
+  #       uses: actions/github-script@v7
+  #       with:
+  #         script: |
+  #           const pr = context.payload.pull_request;
+  #           if ((pr.body || '').includes('[no-deliver]')) return;
+  #           const { data: liveLabels } = await github.rest.issues.listLabelsOnIssue({
+  #             owner: context.repo.owner,
+  #             repo: context.repo.repo,
+  #             issue_number: pr.number,
+  #             per_page: 100,
+  #           });
+  #           const existing = liveLabels.map((l) => l.name);
+  #           if (existing.includes('no-deliver')) return;
+  #           const toAdd = ['deliver', 'autofix'].filter((l) => !existing.includes(l));
+  #           if (toAdd.length) {
+  #             await github.rest.issues.addLabels({
+  #               owner: context.repo.owner,
+  #               repo: context.repo.repo,
+  #               issue_number: pr.number,
+  #               labels: toAdd,
+  #             });
+  #           }
