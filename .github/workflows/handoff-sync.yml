@@ -6,7 +6,7 @@ on:
 
 permissions:
   issues: write
-  pull-requests: write
+  pull-requests: read
 
 jobs:
   sync-handoff-issue:
@@ -24,47 +24,26 @@ jobs:
               repo: context.repo.repo,
               labels: 'agent-handoff',
               state: 'open',
-              per_page: 20,
+              per_page: 5,
             });
-            const target = issues.find((item) => !item.pull_request);
-            if (!target) {
+            if (!issues.length) {
               core.info('No open issue with label agent-handoff found; skipping.');
               return;
             }
-            const { data: files } = await github.rest.pulls.listFiles({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: pr.number,
-              per_page: 20,
-            });
-            const shown = files.slice(0, 12).map((f) => `\`${f.filename}\``);
-            if (pr.changed_files > shown.length) {
-              shown.push(`+${pr.changed_files - shown.length} more`);
-            }
-            const rawSummary = (pr.body || '')
-              .replace(/<!--[\s\S]*?-->/g, '')
-              .split(/\r?\n/)
-              .map((line) => line.trim())
-              .filter((line) => line && !line.startsWith('#'))
-              .slice(0, 3)
-              .join(' ')
-              .slice(0, 300);
+            const target = issues[0];
             const sha = (pr.merge_commit_sha || pr.head.sha || '').slice(0, 8);
-            const lines = [
+            const body = [
               `### [PR #${pr.number} ${action}] ${pr.title}`,
               `- **URL**: ${pr.html_url}`,
               `- **Branch**: \`${pr.head.ref}\` → \`${pr.base.ref}\` (\`${sha}\`)`,
-              `- **Changes**: ${pr.changed_files} files (+${pr.additions} / -${pr.deletions}) — ${shown.join(', ') || 'n/a'}`,
+              `- **Changed files**: ${pr.changed_files} (+${pr.additions} / -${pr.deletions})`,
               `- **Author**: @${pr.user.login}`,
-            ];
-            if (rawSummary) {
-              lines.push(`- **Summary**: ${rawSummary}`);
-            }
+            ].join('\n');
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: target.number,
-              body: lines.join('\n'),
+              body,
             });
 
   auto-deliver-label:
@@ -79,7 +58,17 @@ jobs:
         with:
           script: |
             const pr = context.payload.pull_request;
-            const existing = (pr.labels || []).map((l) => l.name);
+            if ((pr.body || '').includes('[no-deliver]')) {
+              core.info('PR opted out via [no-deliver] body marker; skipping.');
+              return;
+            }
+            const { data: liveLabels } = await github.rest.issues.listLabelsOnIssue({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            const existing = liveLabels.map((l) => l.name);
             if (existing.includes('no-deliver')) {
               core.info('PR opted out via no-deliver label; skipping.');
               return;
