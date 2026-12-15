@@ -67,12 +67,14 @@
           <h2>任务进度明细</h2>
           <label class="filter-label">筛选
             <select id="task-filter">
-              <option value="all">全部</option>
+              <option value="relevant">精简视图（隐藏 AI 待处理）</option>
+              <option value="owner_decision">🔴 仅需你拍板</option>
               <option value="running">执行中</option>
-              <option value="blocked">待决策/阻断</option>
               <option value="review">待验收</option>
               <option value="ready">排队中</option>
+              <option value="ai_blocked">🤖 AI 待处理/仲裁</option>
               <option value="done">已完成</option>
+              <option value="all">全部任务</option>
             </select>
           </label>
         </div>

@@ -170,3 +170,7 @@ body.monitor {
 
 footer { display: flex; justify-content: space-between; font-size: 12px; color: #64748b; padding-top: 8px; }
 .error { background: #fee2e2; color: #991b1b; padding: 10px 14px; border-radius: 10px; font-size: 13px; }
+
+.profile-row { display: grid; grid-template-columns: 1.4fr 1fr; gap: 6px; margin-top: 4px; }
+.state-pill.ai_blocked { background: #e2e8f0; color: #475569; }
+.state-pill.owner_decision { background: #fee2e2; color: #b91c1c; }

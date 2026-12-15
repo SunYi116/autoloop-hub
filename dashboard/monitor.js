@@ -14,7 +14,7 @@
   let CSRF = "";
   let PERIOD = "today";
   let SELECTED_PROJECT = "fleet-vla";
-  let TASK_FILTER = "all";
+  let TASK_FILTER = "relevant";
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -294,16 +294,43 @@
   function renderRouteControls() {
     const allSlots = (DATA.machines || []).flatMap((m) => m.slots || []);
     const forced = DATA.forced_routes || {};
+    const profiles = DATA.role_profiles || {};
+    const models = DATA.model_options || ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-2.5-pro", "claude-opus-5-5"];
+    const efforts = DATA.effort_options || ["low", "medium", "high", "xhigh"];
     $("route-controls").innerHTML = Object.entries(ROLE_LABELS).map(([role, label]) => {
       const cur = forced[role] || "";
+      const prof = profiles[role] || {};
       const opts = [`<option value="">自动策略 (${esc((DATA.routes[role] || {}).selected || "-")})</option>`]
         .concat(allSlots.map((s) => `<option value="${esc(s.id)}" ${cur === s.id ? "selected" : ""}>锁定 → ${esc(s.id)}</option>`))
         .join("");
-      return `<div class="route-ctrl"><label>${label}路由</label><select data-role="${esc(role)}">${opts}</select></div>`;
+      const mOpts = models.map((m) => `<option value="${esc(m)}" ${prof.model === m ? "selected" : ""}>${esc(m)}</option>`).join("");
+      const eOpts = efforts.map((e) => `<option value="${esc(e)}" ${prof.effort === e ? "selected" : ""}>强度: ${esc(e)}</option>`).join("");
+      return `<div class="route-ctrl">
+        <label>${label}路由</label>
+        <select data-role="${esc(role)}">${opts}</select>
+        <div class="profile-row">
+          <select data-prof-model="${esc(role)}" title="调用模型">${mOpts}</select>
+          <select data-prof-effort="${esc(role)}" title="思考强度">${eOpts}</select>
+        </div>
+      </div>`;
     }).join("");
     $("route-controls").querySelectorAll("select[data-role]").forEach((sel) => {
       sel.addEventListener("change", async () => {
         await mutate({ action: "force_route", role: sel.dataset.role, slot_id: sel.value || null });
+      });
+    });
+    $("route-controls").querySelectorAll("select[data-prof-model]").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        const role = sel.dataset.profModel;
+        const eff = $("route-controls").querySelector(`select[data-prof-effort="${role}"]`)?.value || "high";
+        await mutate({ action: "set_profile", role, model: sel.value, effort: eff });
+      });
+    });
+    $("route-controls").querySelectorAll("select[data-prof-effort]").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        const role = sel.dataset.profEffort;
+        const mod = $("route-controls").querySelector(`select[data-prof-model="${role}"]`)?.value || "";
+        await mutate({ action: "set_profile", role, model: mod, effort: sel.value });
       });
     });
   }
@@ -321,19 +348,29 @@
   }
 
   function renderTasks() {
-    const rows = (DATA.tasks || []).filter((t) => TASK_FILTER === "all" || t.state === TASK_FILTER).slice(0, 30);
+    const rows = (DATA.tasks || []).filter((t) => {
+      if (TASK_FILTER === "all") return true;
+      if (TASK_FILTER === "relevant") return !(t.state === "blocked" && t.block_kind === "ai_blocked");
+      if (TASK_FILTER === "owner_decision") return t.state === "blocked" && t.block_kind === "owner_decision";
+      if (TASK_FILTER === "ai_blocked") return t.state === "blocked" && t.block_kind === "ai_blocked";
+      return t.state === TASK_FILTER;
+    }).slice(0, 30);
     if (!rows.length) {
-      $("tasks").innerHTML = `<div class="hint">当前筛选下无任务。</div>`;
+      $("tasks").innerHTML = `<div class="hint">当前筛选下无任务（AI 内部待处理项已自动归类隐藏）。</div>`;
       return;
     }
     $("tasks").innerHTML = rows.map((t) => {
       const models = (t.logged_models && t.logged_models.length ? t.logged_models : (t.models || []).map((m) => m.model)).filter(Boolean).join(", ");
       const pr = t.pr ? ` · <a href="${esc(t.pr)}" target="_blank" rel="noopener">PR ↗</a>` : "";
+      const pillCls = t.state === "blocked" ? (t.block_kind || "ai_blocked") : t.state;
+      const pillTxt = t.state === "blocked"
+        ? (t.block_kind === "owner_decision" ? "🔴 需你拍板" : "🤖 AI 待处理")
+        : (STATE_LABELS[t.state] || t.state);
       return `
         <div class="task-row">
           <div class="task-row-top">
             <b>${esc(t.id)}</b>
-            <span class="state-pill ${esc(t.state)}">${esc(STATE_LABELS[t.state] || t.state)}</span>
+            <span class="state-pill ${esc(pillCls)}">${esc(pillTxt)}</span>
           </div>
           <div>${esc(t.title)}${pr}</div>
           <div class="hint">${esc(t.repo || "")}${models ? " · 模型: " + esc(models) : ""}${t.diagnosis ? " · " + esc(t.diagnosis) : ""}</div>

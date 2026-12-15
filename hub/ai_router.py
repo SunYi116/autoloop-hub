@@ -25,24 +25,69 @@ import monitor_data
 import quotas
 
 
+
+OWNER_DECISION_KEYWORDS = (
+    "owner", "ask-owner", "拍板", "先问", "审批", "批准", "人工", "合入",
+    "merge", "3090", "gpu", "停服", "删数据", "花钱", "budget", "agents.md",
+    "规则冲突", "配额", "额度", "quota", "权限", "密钥",
+)
+
+
+def _classify_task_block(task: dict) -> str:
+    """Split blocked tasks into owner_decision vs ai_blocked so AI-actionable noise does not alert the owner."""
+    if task.get("state") != "blocked":
+        return ""
+    blob = " ".join(str(task.get(k) or "") for k in ("diagnosis", "finding", "next_step", "title")).lower()
+    if any(kw in blob for kw in OWNER_DECISION_KEYWORDS):
+        return "owner_decision"
+    return "ai_blocked"
+
+
+def _sync_codex_model_effort(model: str, effort: str) -> None:
+    """Sync live Linux Codex config.toml and rules.json when develop model/effort is updated from dashboard."""
+    codex_cfg = Path.home() / ".codex" / "config.toml"
+    if codex_cfg.exists() and model.startswith("gpt-"):
+        try:
+            txt = codex_cfg.read_text(encoding="utf-8")
+            import re as _re
+            txt = _re.sub(r'^model\s*=\s*"[^"]+"', f'model = "{model}"', txt, count=1, flags=_re.MULTILINE)
+            txt = _re.sub(r'^model_reasoning_effort\s*=\s*"[^"]+"', f'model_reasoning_effort = "{effort}"', txt, count=1, flags=_re.MULTILINE)
+            codex_cfg.write_text(txt, encoding="utf-8")
+        except OSError:
+            pass
+    rules_path = HOME / "rules.json"
+    if rules_path.exists() and model.startswith("gpt-"):
+        try:
+            rules = json.loads(rules_path.read_text(encoding="utf-8"))
+            for ag in rules.get("agents", {}).values():
+                if ag.get("use") == "codex" and ag.get("worker") == "sy-system-product-name":
+                    ag["model"] = model
+                    ag["effort"] = effort
+            tmp = rules_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(rules, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, rules_path)
+        except (OSError, ValueError):
+            pass
+
 def _load_policy() -> dict:
     return json.loads(POLICY_PATH.read_text(encoding="utf-8"))
 
 
 def _load_state() -> dict:
     if not STATE_PATH.exists():
-        return {"slots": {}, "pools": {}, "forced_routes": {}, "events": []}
+        return {"slots": {}, "pools": {}, "forced_routes": {}, "role_profiles": {}, "events": []}
     try:
         data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("slots", {})
             data.setdefault("pools", {})
             data.setdefault("forced_routes", {})
+            data.setdefault("role_profiles", {})
             data.setdefault("events", [])
             return data
     except (OSError, ValueError):
         pass
-    return {"slots": {}, "pools": {}, "forced_routes": {}, "events": []}
+    return {"slots": {}, "pools": {}, "forced_routes": {}, "role_profiles": {}, "events": []}
 
 
 def _save_state(state: dict) -> None:
@@ -339,6 +384,26 @@ def mutate_topology(body: dict) -> dict:
                 state["forced_routes"][role] = sid
                 _append_event(state, "route", f"{role} 路由已手动锁定为 {sid}", role=role, slot=sid)
             _save_state(state)
+        elif action == "set_profile":
+            role = body.get("role")
+            if role not in policy.get("routes", {}):
+                raise ValueError("invalid role")
+            model = str(body.get("model") or "").strip()
+            effort = str(body.get("effort") or "").strip()
+            valid_efforts = set(policy.get("effort_options") or ["low", "medium", "high", "xhigh"])
+            if effort and effort not in valid_efforts:
+                raise ValueError("invalid effort")
+            cur = dict(policy.get("role_profiles", {}).get(role, {}))
+            cur.update(state.get("role_profiles", {}).get(role, {}))
+            if model:
+                cur["model"] = model
+            if effort:
+                cur["effort"] = effort
+            state.setdefault("role_profiles", {})[role] = cur
+            if role == "develop" and cur.get("model", "").startswith("gpt-"):
+                _sync_codex_model_effort(cur["model"], cur.get("effort", "high"))
+            _append_event(state, "route", f"{role} 已切换模型为 {cur.get('model')}（思考强度: {cur.get('effort')}）", role=role)
+            _save_state(state)
         else:
             raise ValueError("unknown action")
     return topology_snapshot()
@@ -444,6 +509,8 @@ def topology_snapshot() -> dict:
     resolved_routes = {role: select_slot(role) for role in policy.get("routes", {})}
 
     all_tasks = obs.get("tasks", [])
+    for _t in all_tasks:
+        _t["block_kind"] = _classify_task_block(_t)
     projects = []
     for proj in policy.get("projects", []):
         repo_name = proj["repo"]
@@ -502,6 +569,12 @@ def topology_snapshot() -> dict:
         "machines": list(machines_map.values()),
         "routes": resolved_routes,
         "forced_routes": state.get("forced_routes", {}),
+        "role_profiles": {
+            r: {**policy.get("role_profiles", {}).get(r, {}), **state.get("role_profiles", {}).get(r, {})}
+            for r in policy.get("routes", {})
+        },
+        "model_options": policy.get("model_options", ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-2.5-pro", "claude-opus-5-5"]),
+        "effort_options": policy.get("effort_options", ["low", "medium", "high", "xhigh"]),
         "projects": projects,
         "events": state.get("events", [])[:20],
         "tasks": all_tasks,
