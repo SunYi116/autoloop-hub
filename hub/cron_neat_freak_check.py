@@ -2,7 +2,6 @@
 """周日自动 neat-freak 零 Token 巡检：检查三端规则同步、共享记忆时效、临时备份残留；仅异常发告警。"""
 import json
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -10,14 +9,31 @@ ROOT = Path.home() / ".agent-autoloop"
 LOG_FILE = ROOT / "logs" / "neat-freak-check.jsonl"
 
 
+def _should_run_post_merge() -> bool:
+    counter_p = ROOT / "logs" / "neat-freak-merge-counter.json"
+    counter_p.parent.mkdir(parents=True, exist_ok=True)
+    cnt = 0
+    if counter_p.exists():
+        try:
+            cnt = int(json.loads(counter_p.read_text(encoding="utf-8")).get("merged", 0))
+        except Exception:
+            cnt = 0
+    cnt += 1
+    counter_p.write_text(json.dumps({"merged": cnt, "updated_at": time.time()}) + "\n", encoding="utf-8")
+    return (cnt % 3) == 0
+
+
 def main():
+    import sys as _sys
+    if "--post-merge" in _sys.argv and not _should_run_post_merge():
+        return
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     issues = []
 
     # 1. Check 3-model rules sync status
     sync_script = ROOT / "bin" / "sync_agent_rules.py"
     if sync_script.exists():
-        r = subprocess.run([sys.executable, str(sync_script), "--check"], text=True, encoding="utf-8", capture_output=True)
+        r = subprocess.run(["python3", str(sync_script), "--check"], text=True, capture_output=True)
         if r.returncode != 0:
             issues.append("三端规则失同步：" + (r.stdout + r.stderr).strip()[:200])
 
@@ -53,17 +69,12 @@ def main():
         if len(non_empty) > 40:
             issues.append(f"profile.md 已达 {len(non_empty)} 行（超过 40 行建议上限），建议蒸馏合并")
 
-    # 6. Auto-enqueue weekly README.md / docs alignment task if >= 3 new commits since last sync
+    # 6. Auto-enqueue weekly README.md / PROJECT_CONTEXT.md docs-sync task if >= 3 new commits since last sync
     enqueued_docs_task = None
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import hub_config
-    default_repo = hub_config.get_default_repo()
-    repo_slug = default_repo.replace("/", "__")
-    mirror = ROOT / "verify-repo" / repo_slug
-    sync_state = ROOT / "state" / f"last_docs_sync_sha_{repo_slug}.txt"
+    mirror = ROOT / "verify-repo" / "vla-adapter"
+    sync_state = ROOT / "state" / "last_docs_sync_sha.txt"
     if (mirror / ".git").exists() and db_path.exists():
-        head_r = subprocess.run([hub_config.resolve_cmd("git"), "rev-parse", "HEAD"], cwd=mirror, text=True, capture_output=True)
+        head_r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=mirror, text=True, capture_output=True)
         head_sha = head_r.stdout.strip()
         if head_sha:
             if not sync_state.exists():
@@ -71,28 +82,29 @@ def main():
                 sync_state.write_text(head_sha + "\n", encoding="utf-8")
             else:
                 last_sync = sync_state.read_text(encoding="utf-8").strip()
-                cnt_r = subprocess.run([hub_config.resolve_cmd("git"), "rev-list", "--count", f"{last_sync}..{head_sha}"], cwd=mirror, text=True, capture_output=True)
+                cnt_r = subprocess.run(["git", "rev-list", "--count", f"{last_sync}..{head_sha}"], cwd=mirror, text=True, capture_output=True)
                 new_commits = int(cnt_r.stdout.strip()) if cnt_r.returncode == 0 and cnt_r.stdout.strip().isdigit() else 0
                 if new_commits >= 3:
-                    import sqlite3
+                    import sqlite3, sys
+                    sys.path.insert(0, str(ROOT / "bin"))
                     import tasks
                     conn = sqlite3.connect(str(db_path))
-                    active = conn.execute("SELECT id FROM tasks WHERE id LIKE 'weekly-docs-sync-%' AND state IN ('ready','running','review','blocked')").fetchone()
+                    active = conn.execute("SELECT id FROM tasks WHERE id LIKE 'vla-weekly-docs-sync-%' AND state IN ('ready','running','review','blocked')").fetchone()
                     if not active:
-                        tid = "weekly-docs-sync-" + time.strftime("%Y%m%d")
+                        tid = "vla-weekly-docs-sync-" + time.strftime("%Y%m%d")
                         task_obj = {
                             "id": tid,
-                            "title": f"{default_repo}｜周度文档对齐（{new_commits} 项新合入）",
-                            "repo": default_repo,
+                            "title": f"vla-adapter｜周度文档对齐（README / PROJECT_CONTEXT / EXPERIMENT_PLAN，{new_commits} 项新合入）",
+                            "repo": "SunYi116/vla-adapter",
                             "kind": "develop",
                             "priority": 3,
                             "dependencies": [],
                             "goal": (
                                 f"自上次文档同步（{last_sync[:10]}）以来 main 新增了 {new_commits} 个提交（至 {head_sha[:10]}）。"
-                                "请以当前 main 代码与已合入功能为准，就地更新 README.md 与 docs/ 中的过期状态与命令入口，删去已完成中间态，避免冗长追加。"
-                                "严格禁止修改代码逻辑或红线配置，严禁暴露内网 IP、私有主机名、凭据或本机绝对路径。"
+                                "请按 neat-freak 原则，以当前 main 代码与已合入功能为准，就地更新 README.md、PROJECT_CONTEXT.md 与 EXPERIMENT_PLAN.md 中的过期状态与命令入口，删去已完成中间态，避免冗长追加。"
+                                "严格禁止修改代码逻辑、模型结构、Phase C 冻结结果或新增 configs/scale_up_v2.json，严禁暴露内网 IP、私有主机名或本机绝对路径。"
                             ),
-                            "acceptance": "1. 仅改动文档文件（*.md），且所有提及脚本/路径在仓库真实存在；2. 仓库既定校验全部通过；3. 无敏感信息或红线违例。",
+                            "acceptance": "1. python3 scripts/check.py 与 python3 scripts/summarize.py --check 全绿；2. 仅改动文档文件（*.md），且所有提及脚本/路径在仓库真实存在；3. 无敏感信息或红线违例。",
                         }
                         tasks.add(conn, task_obj, source="weekly-neat-freak")
                         sync_state.write_text(head_sha + "\n", encoding="utf-8")
@@ -108,8 +120,27 @@ def main():
     with LOG_FILE.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
+
+    # 5. Check 0-byte or corrupted UTF-8 shared-memory source files
+    sm_dir = ROOT / "shared-memory" / "source"
+    if sm_dir.exists():
+        for md in sorted(sm_dir.glob("*.md")):
+            try:
+                raw = md.read_bytes()
+                if len(raw.strip()) == 0:
+                    issues.append(f"共享记忆文件为空（0 字节）：{md.name}，请立即从备份恢复")
+                else:
+                    raw.decode("utf-8")
+            except UnicodeDecodeError:
+                issues.append(f"共享记忆文件编码损坏：{md.name}")
+
+    # 6. Check stale placeholder model refs in routing_policy.json
+    pol_p = ROOT / "routing_policy.json"
+    if pol_p.exists() and "gemini-2.5-pro" in pol_p.read_text(encoding="utf-8", errors="ignore"):
+        issues.append("routing_policy.json 仍含旧占位模型名 gemini-2.5-pro，请改为 agy-neon")
+
     if issues:
-        cli = Path.home() / ".local/bin/agent-autoloop"
+        cli = Path("~/.local/bin/agent-autoloop")
         summary = "；".join(issues)
         if cli.exists():
             payload = json.dumps({
