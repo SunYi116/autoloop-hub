@@ -310,6 +310,12 @@ autoloop-hub/
 
 ---
 
+### 三机 AI 路由、看板流动图与双端 App（2026-12-15 新增）
+- `hub/ai_router.py` + `hub/test_ai_router.py` + `configs/routing-policy.example.json`：三机 AI 账号池防乒乓熔断、异构审查互斥、角色级模型/思考强度切换（默认 `gpt-6.3-astra` / `agy-neon`）与 `owner_decision` / `ai_blocked` 分流。
+- `dashboard/`：升级版 `/monitor` 三机 AI 账号用量拓扑与三模型协作动态 SVG 流动图。
+- `apps/macos/`：原生 macOS `Autoloop.app`（Swift `WKWebView` + 菜单栏常驻 + 自动保活隧道）。
+- `apps/mcp-app/`：Antigravity 侧边栏 & 全局边栏 `Autoloop` 完整三标签 MCP App 插件。
+
 ## 九、常见问题排查（FAQ）
 
 - **Q1：Windows 上没有 `python3` 命令怎么办？**

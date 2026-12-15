@@ -573,7 +573,7 @@ def topology_snapshot() -> dict:
             r: {**policy.get("role_profiles", {}).get(r, {}), **state.get("role_profiles", {}).get(r, {})}
             for r in policy.get("routes", {})
         },
-        "model_options": policy.get("model_options", ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-2.5-pro", "claude-opus-5-5"]),
+        "model_options": policy.get("model_options", ["gpt-6.3-astra", "gpt-6.2-sol", "agy-neon", "claude-opus-5-5"]),
         "effort_options": policy.get("effort_options", ["low", "medium", "high", "xhigh"]),
         "projects": projects,
         "events": state.get("events", [])[:20],

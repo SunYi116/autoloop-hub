@@ -159,7 +159,7 @@ function renderTopology() {
   const allSlots = (TOPO.machines || []).flatMap((m) => m.slots || []);
   const forced = TOPO.forced_routes || {};
   const profiles = TOPO.role_profiles || {};
-  const models = TOPO.model_options || ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-2.5-pro", "claude-opus-5-5"];
+  const models = TOPO.model_options || ["gpt-6.3-astra", "gpt-6.2-sol", "agy-neon", "claude-opus-5-5"];
   const efforts = TOPO.effort_options || ["low", "medium", "high", "xhigh"];
   $("rctrls").innerHTML = Object.entries(ROLE_LABELS).map(([role, label]) => {
     const cur = forced[role] || "";

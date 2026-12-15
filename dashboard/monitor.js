@@ -295,7 +295,7 @@
     const allSlots = (DATA.machines || []).flatMap((m) => m.slots || []);
     const forced = DATA.forced_routes || {};
     const profiles = DATA.role_profiles || {};
-    const models = DATA.model_options || ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-2.5-pro", "claude-opus-5-5"];
+    const models = DATA.model_options || ["gpt-6.3-astra", "gpt-6.2-sol", "agy-neon", "claude-opus-5-5"];
     const efforts = DATA.effort_options || ["low", "medium", "high", "xhigh"];
     $("route-controls").innerHTML = Object.entries(ROLE_LABELS).map(([role, label]) => {
       const cur = forced[role] || "";

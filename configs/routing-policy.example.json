@@ -73,7 +73,7 @@
       "id": "linux:gemini",
       "machine": "linux-hub",
       "provider": "gemini",
-      "label": "Gemini CLI",
+      "label": "AGY Neon",
       "account_pool": "gemini-linux",
       "account_label": "Linux Gemini Planner",
       "agents": [
@@ -107,7 +107,7 @@
       "id": "mac:gemini",
       "machine": "mac-main",
       "provider": "gemini",
-      "label": "Gemini / AGY",
+      "label": "AGY Neon (Mac)",
       "account_pool": "gemini-mac",
       "account_label": "Mac Interactive Account",
       "agents": [
@@ -177,8 +177,8 @@
       "linux:dsh"
     ],
     "arbiter": [
-      "mac:gemini",
       "linux:gemini",
+      "mac:gemini",
       "win:claude"
     ]
   },
@@ -203,7 +203,7 @@
     "gpt-6.2-sol",
     "gpt-6.1-sol",
     "gpt-6-astra",
-    "gemini-2.5-pro",
+    "agy-neon",
     "claude-opus-5-5",
     "deepseek-v4.1"
   ],
@@ -220,14 +220,14 @@
     },
     "develop": {
       "model": "gpt-6.3-astra",
-      "effort": "high"
+      "effort": "medium"
     },
     "review": {
       "model": "gpt-6.3-astra",
-      "effort": "xhigh"
+      "effort": "high"
     },
     "arbiter": {
-      "model": "gemini-2.5-pro",
+      "model": "agy-neon",
       "effort": "high"
     }
   }
