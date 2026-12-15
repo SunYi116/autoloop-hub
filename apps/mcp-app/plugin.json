@@ -1,5 +1,5 @@
 {
   "name": "autoloop-monitor",
-  "version": "2.0.0",
-  "description": "Autoloop 完整控制台（运行总览 & 路线图、三机 AI 拓扑与协作流、任务台账），支持侧边栏与全局视图。"
+  "version": "3.2.0",
+  "description": "Autoloop Antigravity Sidebar MCP App (Overview & Roadmap, 3-Machine Topology, Task Ledger, Feishu/Lark Cards & Auto-Analysis, GitHub PR Live & Agent Handoff Board, Experiment Metrics)."
 }

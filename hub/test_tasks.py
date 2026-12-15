@@ -541,4 +541,15 @@ class TaskTests(unittest.TestCase):
         self.assertIn('pr.merged', wf)
         self.assertIn('agent-handoff', doc)
 
+    def test_optional_autoloop_monitor_sanitized_and_complete(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        mon = repo_root / 'apps' / 'mcp-app'
+        for rel in ('plugin.json', 'mcp_config.json', 'package.json', 'build.mjs', 'README.md', 'src/server.mjs', 'src/app.js'):
+            p = mon / rel
+            self.assertTrue(p.is_file(), f'missing {rel}')
+            text = p.read_text(encoding='utf-8')
+            for forbidden in ('SunYi116', 'vla-adapter', 'fleet-vla'):
+                self.assertNotIn(forbidden, text, f'personal literal {forbidden} leaked in {rel}')
+            self.assertNotRegex(text, r'\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b', f'CGNAT IP leaked in {rel}')
+
 if __name__=='__main__':unittest.main()
