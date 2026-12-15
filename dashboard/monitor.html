@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>三机 AI 拓扑与三模型协作流 · Autoloop</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/monitor.css">
+  <script src="/monitor.js" defer></script>
+</head>
+<body class="monitor">
+  <header class="monitor-header">
+    <nav aria-label="中台导航">
+      <a href="/">Autoloop 总览</a>
+      <a href="/tasks">任务台账</a>
+      <a href="/monitor" aria-current="page">三机 AI 拓扑与协作流</a>
+    </nav>
+    <div class="header-right">
+      <div class="segmented" id="period-switch" aria-label="用量周期">
+        <button type="button" data-period="today" class="active">今日用量</button>
+        <button type="button" data-period="week">近 7 天</button>
+      </div>
+      <span class="connection" id="connection">读取中</span>
+      <button id="reload" class="button secondary small">↻ 刷新</button>
+    </div>
+  </header>
+
+  <main class="monitor-main">
+    <section class="topo-hero">
+      <div>
+        <p class="eyebrow">AUTOLOOP · 3-MACHINE AI FABRIC</p>
+        <h1>三机 AI 调度拓扑 &amp; 三模型协作流水线</h1>
+        <p class="subtitle">实时查看 Linux 5060 / Mac / Windows 各 AI 账号用量与可用态、跨机自动切流状态，以及当前项目的动态执行步骤。</p>
+      </div>
+      <div class="route-pills" id="route-summary"></div>
+    </section>
+
+    <p id="monitor-error" class="error" role="alert" hidden></p>
+
+    <section class="panel topo-panel" aria-label="三机 AI 节点与账号用量">
+      <div class="section-head">
+        <h2>三台机器 · 可用 AI 账号与实时用量</h2>
+        <span class="hint">点击胶囊右侧「维护置灰/恢复」可手动触发绕开切流；限额触发时自动按账号池冷却并切备路</span>
+      </div>
+      <div id="machines-grid" class="machines-grid"></div>
+    </section>
+
+    <section class="panel flow-panel" aria-label="三模型协作动态流水线">
+      <div class="section-head">
+        <div>
+          <h2>三模型协作动态流水线</h2>
+          <p class="hint" id="flow-subtitle">蓝线流动 = 正常主路运行 · 橙色虚线流 = 自动/手动跨机切流 · 呼吸脉冲 = 当前执行节点</p>
+        </div>
+        <div class="project-tabs" id="project-tabs"></div>
+      </div>
+
+      <div class="flow-stage-wrap">
+        <svg id="flow-svg" class="flow-svg" viewBox="0 0 1120 310" preserveAspectRatio="xMidYMid meet" aria-label="三模型协作流程图"></svg>
+      </div>
+
+      <div id="active-task-card" class="active-task-card"></div>
+    </section>
+
+    <section class="bottom-grid">
+      <div class="panel">
+        <div class="section-head">
+          <h2>任务进度明细</h2>
+          <label class="filter-label">筛选
+            <select id="task-filter">
+              <option value="all">全部</option>
+              <option value="running">执行中</option>
+              <option value="blocked">待决策/阻断</option>
+              <option value="review">待验收</option>
+              <option value="ready">排队中</option>
+              <option value="done">已完成</option>
+            </select>
+          </label>
+        </div>
+        <div id="tasks" class="task-list"></div>
+      </div>
+
+      <div class="panel">
+        <div class="section-head">
+          <h2>路由策略 &amp; 切流日志</h2>
+          <span class="hint" id="coverage"></span>
+        </div>
+        <div id="route-controls" class="route-controls"></div>
+        <h3 class="subhead">最近切流 / 维护事件</h3>
+        <div id="failover-events" class="event-list"></div>
+      </div>
+    </section>
+
+    <footer>
+      <span>Asia/Shanghai · 三机本地私有中台（凭据不出本机）</span>
+      <span id="updated">等待数据</span>
+    </footer>
+  </main>
+</body>
+</html>

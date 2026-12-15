@@ -1,0 +1,201 @@
+{
+  "schema": 1,
+  "hysteresis_cooldown_sec": 300,
+  "fail_threshold": 2,
+  "proactive_shed_pct": 85,
+  "machines": [
+    {
+      "id": "linux-hub",
+      "worker": "linux-hub-worker",
+      "label": "Linux Hub",
+      "role_badge": "Automated Dev & CI Hub",
+      "accent": "blue",
+      "capabilities": [
+        "linux-gpu",
+        "g++20",
+        "git-ci",
+        "develop",
+        "review",
+        "plan"
+      ]
+    },
+    {
+      "id": "mac-main",
+      "worker": "mac-main",
+      "label": "Mac",
+      "role_badge": "Gemini Main Chat & Failover",
+      "accent": "purple",
+      "capabilities": [
+        "interactive-chat",
+        "agy",
+        "fast-proxy",
+        "develop",
+        "review",
+        "plan",
+        "arbiter"
+      ]
+    },
+    {
+      "id": "windows-main",
+      "worker": "windows-main",
+      "label": "Windows",
+      "role_badge": "Claude Coordinator & Final Review",
+      "accent": "emerald",
+      "capabilities": [
+        "coordinator",
+        "final-review",
+        "plan"
+      ]
+    }
+  ],
+  "slots": [
+    {
+      "id": "linux:codex",
+      "machine": "linux-hub",
+      "provider": "codex",
+      "label": "Codex",
+      "account_pool": "codex-linux",
+      "account_label": "Linux Codex Primary",
+      "agents": [
+        "task-worker",
+        "codex",
+        "autofix",
+        "github-delivery"
+      ],
+      "quota_source": "codex",
+      "roles": [
+        "develop",
+        "review"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "linux:gemini",
+      "machine": "linux-hub",
+      "provider": "gemini",
+      "label": "Gemini CLI",
+      "account_pool": "gemini-linux",
+      "account_label": "Linux Gemini Planner",
+      "agents": [
+        "gemini-plan-queue"
+      ],
+      "quota_source": null,
+      "roles": [
+        "plan",
+        "arbiter"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "linux:dsh",
+      "machine": "linux-hub",
+      "provider": "deepseek",
+      "label": "DeepSeek",
+      "account_pool": "shared-deepseek",
+      "account_label": "Shared Fallback Key",
+      "agents": [
+        "linux-dsh"
+      ],
+      "quota_source": "school",
+      "roles": [
+        "develop",
+        "review"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "mac:gemini",
+      "machine": "mac-main",
+      "provider": "gemini",
+      "label": "Gemini / AGY",
+      "account_pool": "gemini-mac",
+      "account_label": "Mac Interactive Account",
+      "agents": [
+        "mac-connectivity"
+      ],
+      "quota_source": null,
+      "roles": [
+        "plan",
+        "arbiter",
+        "interactive"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "mac:codex",
+      "machine": "mac-main",
+      "provider": "codex",
+      "label": "Codex (Backup)",
+      "account_pool": "codex-mac",
+      "account_label": "Mac Codex Backup",
+      "agents": [
+        "mac-codex"
+      ],
+      "quota_source": null,
+      "roles": [
+        "develop",
+        "review"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "win:claude",
+      "machine": "windows-main",
+      "provider": "claude",
+      "label": "Claude Coordinator",
+      "account_pool": "claude-win",
+      "account_label": "Windows Claude Primary",
+      "agents": [
+        "windows-connectivity",
+        "shared-memory-windows"
+      ],
+      "quota_source": null,
+      "roles": [
+        "coordinator",
+        "plan",
+        "review"
+      ],
+      "enabled": true
+    }
+  ],
+  "routes": {
+    "plan": [
+      "win:claude",
+      "mac:gemini",
+      "linux:gemini"
+    ],
+    "develop": [
+      "linux:codex",
+      "mac:codex",
+      "linux:dsh"
+    ],
+    "review": [
+      "linux:codex",
+      "win:claude",
+      "mac:codex",
+      "linux:gemini",
+      "linux:dsh"
+    ],
+    "arbiter": [
+      "mac:gemini",
+      "linux:gemini",
+      "win:claude"
+    ]
+  },
+  "projects": [
+    {
+      "id": "project-a",
+      "repo": "owner/project-a",
+      "label": "Project A",
+      "primary_dev": "linux:codex",
+      "coordinator": "win:claude"
+    },
+    {
+      "id": "project-b",
+      "repo": "owner/project-b",
+      "label": "Project B",
+      "primary_dev": "linux:codex",
+      "coordinator": "win:claude"
+    }
+  ]
+}
