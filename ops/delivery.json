@@ -4,7 +4,8 @@
   "admin_merge": [],
   "check": {
     "workflow": "ci.yml",
-    "job": "check"
+    "job": "check",
+    "follow_main": false
   },
   "review": {
     "points": "AGENTS.md",

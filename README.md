@@ -233,7 +233,7 @@ remember list
 - **零 Token 定时巡检**（Windows 任务计划程序 / macOS `launchd` / Linux `cron` 均可）：
   - `post_merge_verify.py`：主干有新合入才拉取并跑验收命令，无新提交零开销直接退出；
   - `cron_neat_freak_check.py`：每周检查记忆长度、规则一致性与文档漂移，自动清理“历史包袱”。
-- **Antigravity 侧边栏一体控制台（`apps/mcp-app/` v3.2）**：MCP App 插件，一屏整合「总览 & 路线图 / 三机拓扑 / 任务台账 / 飞书卡片实况与 0 Token 自动分析 / GitHub PR 进程与 `agent-handoff` 交接板 / 实验指标对比」；兼容 `agent-autoloop v1.13.1` 并发轮询与限额修复，同时保留本仓库独有的 Gemini 跨模型仲裁与三级重规划闸门。
+- **Antigravity 侧边栏一体控制台（`apps/mcp-app/` v3.2）**：MCP App 插件，一屏整合「总览 & 路线图 / 三机拓扑 / 任务台账 / 飞书卡片实况与 0 Token 自动分析 / GitHub PR 进程与 `agent-handoff` 交接板 / 实验指标对比」；兼容 `agent-autoloop v1.13.1`（支持 `ops/delivery.json` 中 `check.follow_main: false` 防多 PR 互相作废、高/中/低三级风险清单、多仓并发轮询与限额修复），同时保留本仓库独有的 Gemini 跨模型仲裁与三级重规划闸门。
 
 ---
 

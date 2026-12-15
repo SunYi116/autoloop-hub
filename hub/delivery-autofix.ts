@@ -206,7 +206,7 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
           const repaired = repair(
             number,
             currentPr,
-            items.length ? items : [{ title: "按 PR 正文「Codex 审查」未处理挡上线条目修复", text: "修复 PR 正文「Codex 审查」中未闭环的挡上线问题。" }],
+            items.length ? items : [{ title: "按 PR 正文「Codex 审查」未处理高/中风险条目修复", text: "修复 PR 正文「Codex 审查」中未闭环的高/中风险（或旧版挡上线）问题。" }],
             "review",
             currentPr.head.sha,
           );
@@ -303,7 +303,7 @@ async function main() {
   const folder = mkdtempSync(join(tmpdir(), "autoloop-review-"));
   const io = createIO(repo, folder);
   // Use upstream v1.10.0 reviewDelivery (io.review + io.verifyReview):
-  // tiered findings (挡上线 vs 建议), incremental follow-up, 2-round cap, and delivery-owner/<PR> override.
+  // tiered findings (高/中/低 risk checklist, backward-compatible with 挡上线/建议), incremental follow-up, 2-round cap + Gemini arbiter.
   try {
     console.log(await runDelivery(context, io));
   } finally {
