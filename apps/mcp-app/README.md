@@ -12,7 +12,7 @@
 
 ## 安装步骤（3 条命令）
 ```bash
-cp -r optional/autoloop-monitor ~/.gemini/config/plugins/autoloop-monitor
+cp -r apps/mcp-app ~/.gemini/config/plugins/autoloop-monitor
 cd ~/.gemini/config/plugins/autoloop-monitor
 npm install && npm run build
 ```
