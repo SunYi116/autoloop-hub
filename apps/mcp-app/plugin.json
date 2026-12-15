@@ -1,0 +1,5 @@
+{
+  "name": "autoloop-monitor",
+  "version": "1.0.0",
+  "description": "三机 AI 拓扑、各机账号用量与三模型协作动态流动图（支持侧边栏一键切流与维护置灰）"
+}

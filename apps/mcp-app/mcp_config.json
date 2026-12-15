@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "autoloop-monitor": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/server.mjs"
+      ],
+      "env": {
+        "AUTOLOOP_DASHBOARD_URL": "http://127.0.0.1:13351"
+      }
+    }
+  }
+}
