@@ -2,7 +2,7 @@
   const STAGES = [
     { idx: 0, title: "1. 规划与定稿", role: "Win Claude / Mac Gemini", roleKey: "plan", x: 95 },
     { idx: 1, title: "2. 代码开发", role: "Linux Codex / 备路", roleKey: "develop", x: 280 },
-    { idx: 2, title: "3. check & VM CI", role: "Linux 5060 执行", roleKey: "develop", x: 465 },
+    { idx: 2, title: "3. check & VM CI", role: "Linux Hub 执行", roleKey: "develop", x: 465 },
     { idx: 3, title: "4. 独立异构审查", role: "异构 Codex / Claude", roleKey: "review", x: 650 },
     { idx: 4, title: "5. 跨模型仲裁", role: "Gemini 仲裁官", roleKey: "arbiter", x: 835 },
     { idx: 5, title: "6. 合入 & 同步", role: "main + README", roleKey: "plan", x: 1020 },
@@ -13,7 +13,7 @@
   let DATA = null;
   let CSRF = "";
   let PERIOD = "today";
-  let SELECTED_PROJECT = "fleet-vla";
+  let SELECTED_PROJECT = "";
   let TASK_FILTER = "relevant";
 
   const $ = (id) => document.getElementById(id);

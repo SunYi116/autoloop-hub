@@ -552,4 +552,20 @@ class TaskTests(unittest.TestCase):
                 self.assertNotIn(forbidden, text, f'personal literal {forbidden} leaked in {rel}')
             self.assertNotRegex(text, r'\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b', f'CGNAT IP leaked in {rel}')
 
+    def test_no_personal_project_literals_in_public_code(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        personal_tokens = ('vla-adapter', 'vla_adapter', 'fleet-vla', 'robocoop', 'scale_up_v2')
+        for folder in ('hub', 'dashboard', 'apps', 'collab', 'memory', 'scripts'):
+            base = repo_root / folder
+            if not base.exists():
+                continue
+            for p in base.rglob('*'):
+                if not p.is_file() or p.name == 'test_tasks.py' or 'node_modules' in p.parts:
+                    continue
+                if p.suffix not in ('.py', '.js', '.mjs', '.ts', '.json', '.md', '.sh', '.html'):
+                    continue
+                text = p.read_text(encoding='utf-8', errors='ignore')
+                for tok in personal_tokens:
+                    self.assertNotIn(tok, text, f'personal project token {tok!r} found in {p.relative_to(repo_root)}')
+
 if __name__=='__main__':unittest.main()
