@@ -24,7 +24,13 @@ HOME = Path.home()
 GH = Path(hub_config.resolve_cmd('gh', fallback='~/.local/bin/gh'))
 CODEX = Path(hub_config.resolve_cmd('codex', fallback='~/.local/bin/codex'))
 GIT_BIN = hub_config.resolve_cmd('git')
-TASK_MODEL = 'gpt-6.2-sol'
+TASK_MODEL = os.environ.get('AUTOLOOP_CODEX_MODEL', 'gpt-6.3-astra')
+DEVELOP_REASONING_EFFORT = os.environ.get('AUTOLOOP_DEVELOP_EFFORT', 'medium')
+TRANSIENT_MODEL_ERROR_RE = re.compile(
+    r'\b(?:500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b'
+    r'|connection reset by peer|request timed out|Transport channel closed|ETIMEDOUT',
+    re.I,
+)
 MODEL_TIMEOUT = 900
 MODEL_RETRY_TIMEOUT = 600
 REPO = tasks.DEFAULT_REPO
@@ -280,7 +286,7 @@ def run_model(task, root, folder, before, prompt):
             with stdout.open('w') as out, stem.with_suffix('.stderr').open('w') as err:
                 run=sp.run([str(CODEX),'exec','--ignore-user-config','--disable','memories','--skip-git-repo-check',
                             '--sandbox','workspace-write' if before else 'read-only','-m',TASK_MODEL,'--json',
-                            '-c','model_reasoning_effort="high"','-c','approval_policy="never"','-o',str(output),'-'],
+                            '-c',f'model_reasoning_effort="{DEVELOP_REASONING_EFFORT}"','-c','approval_policy="never"','-o',str(output),'-'],
                            input=prompt,text=True,cwd=folder,stdout=out,stderr=err,
                            timeout=MODEL_TIMEOUT if attempt==1 else MODEL_RETRY_TIMEOUT)
         except sp.TimeoutExpired as error:
@@ -301,11 +307,13 @@ def run_model(task, root, folder, before, prompt):
         diagnostic=stem.with_suffix('.stderr').read_text(encoding='utf-8')
         if re.search(r'\b(?:401 Unauthorized|403 Forbidden)\b|token_revoked|refresh_token_reused',diagnostic,re.I):
             raise RuntimeError('Codex 登录或授权失效，请恢复登录后重试。诊断日志：'+str(stem.with_suffix('.stderr')))
-        temporary=re.search(r'\b(?:500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b|connection reset by peer',
-                            diagnostic,re.I)
-        if attempt==2 or not temporary or (before and (command(GIT+['rev-parse','HEAD'],folder)!=before
-                                                       or command(GIT+['status','--porcelain'],folder))):
+        temporary=TRANSIENT_MODEL_ERROR_RE.search(diagnostic)
+        if attempt==2 or not temporary or (before and command(GIT+['rev-parse','HEAD'],folder)!=before):
             raise RuntimeError('Codex 执行未完成。诊断日志：'+str(stem.with_suffix('.stderr')))
+        if before and command(GIT+['status','--porcelain'],folder):
+            candidate_paths(task['repo'],folder,before,task)
+            prompt += ('\nPrevious attempt hit a transient network error. Inspect the existing in-scope changes, '
+                       'preserve them, finish any remaining acceptance requirements, and return the final report.')
         retry_note='模型连接短暂故障，检查工作区后重试一次。'
         time.sleep(5)
 
@@ -597,9 +605,14 @@ def execute(db, task):
                 raise RuntimeError('Existing worktree is on the wrong branch')
     folder.mkdir(exist_ok=True)
     before=command(GIT+['rev-parse','HEAD'],folder) if develop else None
-    if before and command(GIT+['status','--porcelain'],folder):
-        raise RuntimeError('Existing worktree has changes. Inspect and preserve it before retrying.')
     checkpoint=root/'candidate.json'
+    dirty_resume=False
+    if before and command(GIT+['status','--porcelain'],folder):
+        if checkpoint.exists():
+            raise RuntimeError('Existing worktree has changes. Inspect and preserve it before retrying.')
+        # Validate every existing uncommitted change is strictly within allowed paths before resuming.
+        candidate_paths(repo,folder,before,task)
+        dirty_resume=True
     if before and checkpoint.exists():
         saved=json.loads(checkpoint.read_text(encoding='utf-8'))
         if saved['sha']!=before or saved.get('repo', REPO)!=repo:
@@ -612,7 +625,19 @@ def execute(db, task):
                 sha,summary,extra = repair_candidate(db, task, root, folder, before, saved, verdict)
         extra['recovery']='保留原候选提交，接着执行隔离检查和交付。'
     else:
+        if dirty_resume:
+            task = {
+                **task,
+                'goal': (
+                    task['goal']
+                    + '\n\n[Resume Note] The worktree already contains in-scope uncommitted edits from an '
+                    + 'interrupted previous run. Inspect and preserve valid changes, finish remaining items, '
+                    + 'and verify all acceptance criteria.'
+                ),
+            }
         sha,summary,extra=prepare(db,task,root,folder,before,resultfile)
+        if dirty_resume:
+            extra['recovery'] = '保留上次中断的工作区合法改动并续接完成。'
         if sha:
             temporary=checkpoint.with_suffix('.next')
             temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
