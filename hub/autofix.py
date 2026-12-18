@@ -23,6 +23,8 @@ OWNER = hub_config.get_owner()
 GH = hub_config.resolve_cmd('gh', fallback='~/.local/bin/gh')
 GIT_BIN = hub_config.resolve_cmd('git')
 CODEX = Path(hub_config.resolve_cmd('codex', fallback='~/.local/bin/codex'))
+AUTOFIX_MODEL = os.environ.get('AUTOLOOP_CODEX_MODEL', 'gpt-6.3-astra')
+AUTOFIX_EFFORT = os.environ.get('AUTOLOOP_DEVELOP_EFFORT', 'medium')
 env = dict(os.environ)
 env['GIT_CONFIG_GLOBAL'] = os.devnull
 env['GIT_CONFIG_NOSYSTEM'] = '1'
@@ -52,8 +54,8 @@ def run_codex(checkout, before, folder, turn, prompt):
         with log.open('w') as out, errors.open('w') as stderr:
             try:
                 result=sp.run([str(CODEX),'exec','--ephemeral','--ignore-user-config','--disable','memories',
-                               '--json','--sandbox','workspace-write','-m','gpt-6.2-sol',
-                               '-c','model_reasoning_effort="high"','-c','approval_policy="never"',
+                               '--json','--sandbox','workspace-write','-m',AUTOFIX_MODEL,
+                               '-c',f'model_reasoning_effort="{AUTOFIX_EFFORT}"','-c','approval_policy="never"',
                                '-o',str(report),'-'],
                               cwd=work,env=env,input=prompt,text=True,stdout=out,stderr=stderr,timeout=600)
             except (OSError,sp.TimeoutExpired):
