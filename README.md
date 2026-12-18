@@ -233,8 +233,8 @@ remember list
 - **零 Token 定时巡检**（Windows 任务计划程序 / macOS `launchd` / Linux `cron` 均可）：
   - `post_merge_verify.py`：主干有新合入才拉取并跑验收命令，无新提交零开销直接退出；
   - `cron_neat_freak_check.py`：每周检查记忆长度、规则一致性与文档漂移，自动清理“历史包袱”；
-  - `cron_pr_batch_claude_digest.py`：每合入 N 个 PR（默认 3 个）自动向配置仓库的 `agent-handoff` Issue 发布英文批量审计摘要（内置隐私与非 ASCII 防泄漏守卫）；
-  - `cron_experiment_archive_guard.py`：每 15 分钟扫描已完赛实验目录（`*DONE*`），自动生成只读快照备份并在超期未归档时发一次性提醒。
+  - `cron_pr_batch_claude_digest.py`：每合入 N 个 PR（默认 3 个）自动向当前开放的 `agent-handoff` Issue 发布脱敏英文批量审计摘要（配置路径 `~/.agent-autoloop/pr_batch_digest.json`，模板见 `configs/pr-batch-digest.example.json`，亦支持环境变量 `AUTOLOOP_DIGEST_REPOS` / `AUTOLOOP_DIGEST_BATCH_SIZE`）；
+  - `cron_experiment_archive_guard.py`：每 15 分钟扫描已完赛实验目录（`*DONE*`，支持 JSONL 及纯 JSON），原子校验生成只读快照备份并在超期未归档时发一次性提醒（支持 `AUTOLOOP_WORK_DIR` / `AUTOLOOP_ARCHIVE_GRACE_SECONDS` / `AUTOLOOP_BIN`）。
 - **Antigravity 侧边栏一体控制台（`apps/mcp-app/` v3.2）**：MCP App 插件，一屏整合「总览 & 路线图 / 三机拓扑 / 任务台账 / 飞书卡片实况与 0 Token 自动分析 / GitHub PR 进程与 `agent-handoff` 交接板 / 实验指标对比」；兼容 `agent-autoloop v1.13.1`（支持 `ops/delivery.json` 中 `check.follow_main: false` 防多 PR 互相作废、高/中/低三级风险清单、多仓并发轮询与限额修复），同时保留本仓库独有的 Gemini 跨模型仲裁与三级重规划闸门。
 
 ---
