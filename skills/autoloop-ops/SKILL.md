@@ -20,7 +20,9 @@ description: >-
 3. **零 Token 定时守卫**（Windows 任务计划程序 / macOS `launchd` / Linux `cron` 均可调度）：
    - `post_merge_verify.py`：合入 `main` 后自动同步验证镜像并运行 `hub-config.json` 中的红线/测试检查，仅失败告警；
    - `cron_quota_resume.py`：限额恢复后自动续跑挂起任务；
-   - `cron_neat_freak_check.py`：定期巡检规则、记忆与任务台账漂移。
+   - `cron_neat_freak_check.py`：定期巡检规则、记忆与任务台账漂移；
+   - `cron_pr_batch_claude_digest.py`：每合入 N 个 PR 自动向 `agent-handoff` Issue 发送脱敏英文批量审计摘要（配置模板见 `configs/pr-batch-digest.example.json`）；
+   - `cron_experiment_archive_guard.py`：定期扫描已完赛实验（`*DONE*`）并创建本地备份快照，超期未归档时发一次性提醒。
 4. **多端规则同步**：编辑 `~/.agent-autoloop/shared-rules.md` 后运行 `python3 ~/.agent-autoloop/bin/sync_agent_rules.py`，自动同步到本机已安装的 Agent 配置文件。
 
 ## 常见排障

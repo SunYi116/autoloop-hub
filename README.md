@@ -232,7 +232,9 @@ remember list
 | **L2 `major`（触发增量重规划）** | ① 关键验收/实验门禁未通过或大幅超预期；② 实作发现原设计假设不成立；③ 需改合同、预算或受保护文件 | **自动暂停下游依赖任务**，通过 `python3 hub/tasks.py replan-brief <id>` 打包极短的 **Delta Brief**（原假设 vs 最新 SHA/实测结果 vs 受影响下游任务），触发 **大管家 + Gemini 并行增量重规划**（只答：留什么、改什么、砍/加什么）→ 你拍板后更新 `tasks.db` 再放行。 |
 - **零 Token 定时巡检**（Windows 任务计划程序 / macOS `launchd` / Linux `cron` 均可）：
   - `post_merge_verify.py`：主干有新合入才拉取并跑验收命令，无新提交零开销直接退出；
-  - `cron_neat_freak_check.py`：每周检查记忆长度、规则一致性与文档漂移，自动清理“历史包袱”。
+  - `cron_neat_freak_check.py`：每周检查记忆长度、规则一致性与文档漂移，自动清理“历史包袱”；
+  - `cron_pr_batch_claude_digest.py`：每合入 N 个 PR（默认 3 个）自动向配置仓库的 `agent-handoff` Issue 发布英文批量审计摘要（内置隐私与非 ASCII 防泄漏守卫）；
+  - `cron_experiment_archive_guard.py`：每 15 分钟扫描已完赛实验目录（`*DONE*`），自动生成只读快照备份并在超期未归档时发一次性提醒。
 - **Antigravity 侧边栏一体控制台（`apps/mcp-app/` v3.2）**：MCP App 插件，一屏整合「总览 & 路线图 / 三机拓扑 / 任务台账 / 飞书卡片实况与 0 Token 自动分析 / GitHub PR 进程与 `agent-handoff` 交接板 / 实验指标对比」；兼容 `agent-autoloop v1.13.1`（支持 `ops/delivery.json` 中 `check.follow_main: false` 防多 PR 互相作废、高/中/低三级风险清单、多仓并发轮询与限额修复），同时保留本仓库独有的 Gemini 跨模型仲裁与三级重规划闸门。
 
 ---
@@ -282,7 +284,8 @@ autoloop-hub/
 │   ├── autofix.py / delivery-autofix.ts / delivery-entry.py / reviews.py
 │   ├── gemini_bridge.py / gemini_arbiter.py / claude_bridge.py
 │   ├── post_merge_verify.py / cron_quota_resume.py / cron_neat_freak_check.py
-│   └── quotas.py / telemetry.py / monitor_data.py / receipt_triage.py / test_tasks.py
+│   ├── cron_pr_batch_claude_digest.py / cron_experiment_archive_guard.py
+│   └── quotas.py / telemetry.py / monitor_data.py / receipt_triage.py / test_tasks.py / test_cron_guards.py
 ├── configs/                     # 脱敏配置模板（复制后按本机环境与项目填写）
 │   ├── collab-config.example.json
 │   ├── hub-config.example.json  # 个人仓库、白名单、高危审查路径、合入核实命令
