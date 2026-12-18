@@ -308,12 +308,9 @@ def run_model(task, root, folder, before, prompt):
         if re.search(r'\b(?:401 Unauthorized|403 Forbidden)\b|token_revoked|refresh_token_reused',diagnostic,re.I):
             raise RuntimeError('Codex 登录或授权失效，请恢复登录后重试。诊断日志：'+str(stem.with_suffix('.stderr')))
         temporary=TRANSIENT_MODEL_ERROR_RE.search(diagnostic)
-        if attempt==2 or not temporary or (before and command(GIT+['rev-parse','HEAD'],folder)!=before):
+        if attempt==2 or not temporary or (before and (command(GIT+['rev-parse','HEAD'],folder)!=before
+                                                       or command(GIT+['status','--porcelain'],folder))):
             raise RuntimeError('Codex 执行未完成。诊断日志：'+str(stem.with_suffix('.stderr')))
-        if before and command(GIT+['status','--porcelain'],folder):
-            candidate_paths(task['repo'],folder,before,task)
-            prompt += ('\nPrevious attempt hit a transient network error. Inspect the existing in-scope changes, '
-                       'preserve them, finish any remaining acceptance requirements, and return the final report.')
         retry_note='模型连接短暂故障，检查工作区后重试一次。'
         time.sleep(5)
 
