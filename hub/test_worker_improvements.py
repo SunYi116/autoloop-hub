@@ -35,6 +35,16 @@ class TestWorkerImprovements(unittest.TestCase):
         self.assertIsNone(worker.TRANSIENT_MODEL_ERROR_RE.search("401 Unauthorized"))
         self.assertIsNone(worker.TRANSIENT_MODEL_ERROR_RE.search("SyntaxError: invalid syntax"))
 
+    def test_autofix_repair_folder_isolates_same_pr_number_across_repos(self) -> None:
+        base = Path("/tmp/autoloop-test-root")
+        a = autofix.repair_folder(base, "org/repo-alpha", 16)
+        b = autofix.repair_folder(base, "org/repo-beta", 16)
+        self.assertNotEqual(a, b)
+        self.assertEqual(a.name, "16")
+        self.assertEqual(b.name, "16")
+        self.assertEqual(a.parent.name, "org__repo-alpha")
+        self.assertEqual(b.parent.name, "org__repo-beta")
+
 
 if __name__ == "__main__":
     unittest.main()
