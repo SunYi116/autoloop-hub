@@ -128,9 +128,30 @@ def summarize_findings(findings, limit=5):
     return '\n'.join(lines)
 
 def repair_folder(root: Path, repo: str, number: int) -> Path:
-    """Return a repo-namespaced repair directory so multi-repo PR numbers never collide."""
+    """Return a repo-namespaced repair directory so multi-repo PR numbers never collide.
+
+    For seamless upgrades on the default repository, if a legacy ``repairs/<number>/``
+    directory already contains state for this exact ``repo`` (verified via ``request.json``
+    when present) and the new namespaced directory does not exist yet, keep reading the
+    legacy directory so pending decision cards and stopped-head records are preserved.
+    """
     safe_repo = re.sub(r'[^A-Za-z0-9._-]+', '__', repo.strip('/')) or 'default'
-    return root / 'repairs' / safe_repo / str(number)
+    namespaced = root / 'repairs' / safe_repo / str(number)
+    if namespaced.exists():
+        return namespaced
+    legacy = root / 'repairs' / str(number)
+    if legacy.exists():
+        req_file = legacy / 'request.json'
+        if req_file.exists():
+            try:
+                req = json.loads(req_file.read_text(encoding='utf-8'))
+                if req.get('repo') == repo:
+                    return legacy
+            except (OSError, json.JSONDecodeError):
+                pass
+        elif repo == hub_config.get_default_repo():
+            return legacy
+    return namespaced
 
 
 def wait_owner(number,why,allow_extra=False):
