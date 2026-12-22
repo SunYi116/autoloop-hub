@@ -127,8 +127,35 @@ def summarize_findings(findings, limit=5):
         lines.append(f'…其余 {len(findings) - limit} 条见运行记录。')
     return '\n'.join(lines)
 
+def repair_folder(root: Path, repo: str, number: int) -> Path:
+    """Return a repo-namespaced repair directory so multi-repo PR numbers never collide.
+
+    For seamless upgrades on the default repository, if a legacy ``repairs/<number>/``
+    directory already contains state for this exact ``repo`` (verified via ``request.json``
+    when present) and the new namespaced directory does not exist yet, keep reading the
+    legacy directory so pending decision cards and stopped-head records are preserved.
+    """
+    safe_repo = re.sub(r'[^A-Za-z0-9._-]+', '__', repo.strip('/')) or 'default'
+    namespaced = root / 'repairs' / safe_repo / str(number)
+    if namespaced.exists():
+        return namespaced
+    legacy = root / 'repairs' / str(number)
+    if legacy.exists():
+        req_file = legacy / 'request.json'
+        if req_file.exists():
+            try:
+                req = json.loads(req_file.read_text(encoding='utf-8'))
+                if req.get('repo') == repo:
+                    return legacy
+            except (OSError, json.JSONDecodeError):
+                pass
+        elif repo == hub_config.get_default_repo():
+            return legacy
+    return namespaced
+
+
 def wait_owner(number,why,allow_extra=False):
-    pending=json.loads((ROOT/'repairs'/str(number)/'request.json').read_text(encoding='utf-8'))
+    pending=json.loads((repair_folder(ROOT, REPO, number)/'request.json').read_text(encoding='utf-8'))
     if pending.get('ownerComment'):
         import tasks
         db=tasks.connect()
@@ -162,7 +189,7 @@ def main():
             receipt('本轮没有修复事件或本人决定，未修改。');return
         number=about.get('number')
         if about.get('repo')!=REPO or type(number) is not int or number<1:raise ValueError('Invalid resumed target')
-        request=json.loads((ROOT/'repairs'/str(number)/'request.json').read_text(encoding='utf-8'))
+        request=json.loads((repair_folder(ROOT, REPO, number)/'request.json').read_text(encoding='utf-8'))
         if about.get('head')!=request.get('head'):
             receipt('本人决定对应的提交已过期，未将旧决定用于新的修复任务。');return
     else:
@@ -172,7 +199,7 @@ def main():
     if answer and (about.get('repo')!=REPO or about.get('number')!=number or about.get('head')!=expected):
         # An event for another target never inherits this card's decision or additional budget.
         answer=None;about=None
-    folder=ROOT/'repairs'/str(number);folder.mkdir(parents=True,exist_ok=True);folder.chmod(0o700)
+    folder=repair_folder(ROOT, REPO, number);folder.mkdir(parents=True,exist_ok=True);folder.chmod(0o700)
     with (folder/'lock').open('a+b') as lock:
         hub_config.acquire_lock(lock, blocking=False)
         ledger=folder/'history.json';history=json.loads(ledger.read_text(encoding='utf-8')) if ledger.exists() else {'turns':0,'pushes':[]}
