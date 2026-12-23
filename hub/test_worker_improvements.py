@@ -64,5 +64,47 @@ class TestWorkerImprovements(unittest.TestCase):
             self.assertEqual(autofix.repair_folder(base, "org/repo-beta", 42), base / "repairs" / "org__repo-beta" / "42")
 
 
+    def test_transient_github_matcher_covers_gnutls_transport_drops(self) -> None:
+        import subprocess as sp
+        transient = [
+            "fatal: unable to access 'https://github.com/o/r.git/': GnuTLS recv error (-110): The TLS connection was non-properly terminated.",
+            "fatal: unable to access 'https://github.com/o/r.git/': gnutls_handshake() failed: The TLS connection was non-properly terminated.",
+            "error: RPC failed; curl 56 GnuTLS recv error (-9)\nfatal: early EOF",
+            b"fatal: unable to access: Could not resolve host: github.com",
+        ]
+        for stderr in transient:
+            err = sp.CalledProcessError(128, ["git", "push"], stderr=stderr)
+            self.assertTrue(worker.transient_github_connection(err), stderr)
+        for stderr in ("remote: Permission to o/r.git denied.\nfatal: ... 403", "! [rejected] (non-fast-forward)"):
+            self.assertFalse(worker.transient_github_connection(sp.CalledProcessError(1, ["git"], stderr=stderr)), stderr)
+
+    def test_push_branch_retries_once_then_reports_github_publish(self) -> None:
+        import subprocess as sp
+        from unittest.mock import patch
+        drop = sp.CalledProcessError(128, ["git", "push"], stderr="GnuTLS recv error (-110): The TLS connection was non-properly terminated.")
+        with patch.object(worker, "command", side_effect=[drop, "ok"]) as cmd, patch.object(worker.time, "sleep"):
+            self.assertEqual(worker.push_branch(Path("."), "autoloop/task-x"), "ok")
+            self.assertEqual(cmd.call_count, 2)
+        with patch.object(worker, "command", side_effect=[drop, drop]), patch.object(worker.time, "sleep"):
+            with self.assertRaises(worker.CheckoutFailure) as caught:
+                worker.push_branch(Path("."), "autoloop/task-x")
+            self.assertEqual(worker.failure_kind(caught.exception), "github_publish")
+        denied = sp.CalledProcessError(128, ["git", "push"], stderr="remote: Permission denied ... 403")
+        with patch.object(worker, "command", side_effect=[denied]) as cmd:
+            with self.assertRaises(sp.CalledProcessError):
+                worker.push_branch(Path("."), "autoloop/task-x")
+            self.assertEqual(cmd.call_count, 1)
+
+    def test_checkout_retries_an_interrupted_download_once(self) -> None:
+        from unittest.mock import patch
+        with patch.object(worker, "_checkout_once", side_effect=[worker.CheckoutFailure("checkout"), None]) as once, \
+                patch.object(worker.time, "sleep"):
+            worker.checkout("o/r", "https://github.com/o/r.git", Path("repo"))
+            self.assertEqual(once.call_count, 2)
+        with patch.object(worker, "_checkout_once", side_effect=[worker.CheckoutFailure("github_access")]) as once:
+            with self.assertRaises(worker.CheckoutFailure):
+                worker.checkout("o/r", "https://github.com/o/r.git", Path("repo"))
+            self.assertEqual(once.call_count, 1)
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ MODELS = (MODEL,)
 FAILURES = {
     'checkout': '下载 GitHub 仓库时连接中断或超时，尚未开始分析或改代码。',
     'github_read': 'GitHub 查询出现暂时性连接故障，一次自动重试后仍失败。候选提交已保留，请核对远端分支和草稿 PR。',
-    'github_publish': '创建草稿 PR 遇到暂时性连接故障，已复查远端并重试一次。候选提交已保留，草稿交付尚待核对。',
+    'github_publish': '推送任务分支或创建草稿 PR 遇到暂时性连接故障，已重试一次。候选提交已保留，草稿交付尚待核对。',
     'github_access': 'GitHub 拒绝了仓库访问，需要核对账号登录或仓库权限。',
     'codex_login': '开发模型的登录或授权失效，任务暂停。',
     'claude_login': 'Mac 上的 Claude Code 需要重新登录，任务已暂停。',

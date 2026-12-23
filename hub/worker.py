@@ -66,10 +66,31 @@ def readme_link_only(folder, before):
 def command(argv, cwd=None, timeout=120, **kwargs):
     return sp.run([str(x) for x in argv],cwd=cwd,text=True,capture_output=True,check=True,timeout=timeout,**kwargs).stdout.strip()
 
+TRANSIENT_GITHUB_RE = re.compile(
+    r'TLS handshake timeout|i/o timeout|connection reset|temporary failure|HTTP (?:502|503|504)'
+    r'|GnuTLS recv error|gnutls_handshake\(\) failed|TLS connection was non-properly terminated'
+    r'|early EOF|RPC failed|Could not resolve host|Failed to connect to|Connection timed out',
+    re.I)
+
+
 def transient_github_connection(error):
-    return isinstance(error, sp.TimeoutExpired) or bool(re.search(
-        r'TLS handshake timeout|i/o timeout|connection reset|temporary failure|HTTP (?:502|503|504)',
-        error.stderr or '', re.I))
+    stderr = error.stderr or ''
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode('utf-8', 'replace')
+    return isinstance(error, sp.TimeoutExpired) or bool(TRANSIENT_GITHUB_RE.search(stderr))
+
+
+def push_branch(folder, branch):
+    """Push the task branch, retrying once on a transient GitHub transport error."""
+    for attempt in (1, 2):
+        try:
+            return command(GIT+['push','origin','HEAD:refs/heads/'+branch],folder)
+        except (sp.CalledProcessError, sp.TimeoutExpired) as error:
+            if not transient_github_connection(error):
+                raise
+            if attempt == 2:
+                raise CheckoutFailure('github_publish') from error
+            time.sleep(5)
 
 
 def api(path, repo=REPO):
@@ -114,6 +135,17 @@ class CheckoutFailure(RuntimeError):
 
 
 def checkout(repo, origin, folder):
+    """Clone the task worktree, retrying once when the download is interrupted."""
+    for attempt in (1, 2):
+        try:
+            return _checkout_once(repo, origin, folder)
+        except CheckoutFailure as failure:
+            if failure.kind != 'checkout' or attempt == 2:
+                raise
+            time.sleep(5)
+
+
+def _checkout_once(repo, origin, folder):
     git_env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GH_PROMPT_DISABLED='1')
     cache = tasks.ROOT/'repo-cache'/(repo+'.git')
     try:
@@ -218,8 +250,11 @@ def hand_off_failure(db, task, kind, diagnosis):
         'codex_review_limit': ('额度恢复后，从台账手动重试同一候选提交。', None),
         'model_timeout': ('工作区进度已保留，推荐直接续跑剩余收尾工作。', '（推荐）保留进度，继续续跑'),
     }
-    if kind in ('workspace', 'vm', 'interrupted', 'other', 'checkout', 'github_read', 'github_publish'):
+    if kind in ('workspace', 'vm', 'interrupted', 'other'):
         actions[kind] = ('请保留现有工作区。核对任务日志和候选改动后再恢复。', None)
+    # Transient GitHub transport failures: a resume reuses the saved candidate (no model rerun).
+    for transient_kind in ('checkout', 'github_read', 'github_publish'):
+        actions[transient_kind] = ('网络恢复后可直接续跑：已保存的候选提交会被复用，不会重跑模型。', '（推荐）网络已恢复，继续任务')
     next_step, resume=actions.get(kind,('任务已留在台账，接下来需要核对诊断记录。',None))
     head = candidate_head(task)
     completed = '候选提交已记录，待核对工作区和后续检查。' if head else '尚无已记录的候选提交，保留现有工作现场。'
@@ -712,7 +747,7 @@ def execute(db, task):
     remote=command(GIT+['ls-remote','origin','refs/heads/'+branch],folder)
     if remote and remote.split()[0]!=sha:
         raise RuntimeError('Remote task branch already differs. Inspect before retrying.')
-    if not remote:command(GIT+['push','origin','HEAD:refs/heads/'+branch],folder)
+    if not remote:push_branch(folder,branch)
     query='pulls?state=all&head='+repo.split('/')[0]+':'+branch+'&base=main'
     prs=api(query, repo)
     if prs:

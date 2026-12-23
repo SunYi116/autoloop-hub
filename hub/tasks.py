@@ -50,8 +50,31 @@ def connect():
             db.execute('BEGIN IMMEDIATE')
             if not any(row['name'] == 'repo' for row in db.execute('PRAGMA table_info(tasks)')):
                 db.execute(f"ALTER TABLE tasks ADD COLUMN repo TEXT NOT NULL DEFAULT '{DEFAULT_REPO}'")
+    if not any(row['name'] == 'not_before' for row in db.execute('PRAGMA table_info(tasks)')):
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if not any(row['name'] == 'not_before' for row in db.execute('PRAGMA table_info(tasks)')):
+                db.execute('ALTER TABLE tasks ADD COLUMN not_before TEXT')
     os.chmod(ROOT/'tasks.db', 0o600)
     return db
+
+def normalize_not_before(value):
+    """Return a UTC ISO-8601 time, or None. Naive times are rejected: the queue spans time zones."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('not_before must be an ISO-8601 time with a UTC offset')
+    try:
+        moment = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        raise ValueError('not_before must be an ISO-8601 time with a UTC offset') from None
+    if moment.tzinfo is None:
+        raise ValueError('not_before needs a UTC offset, e.g. 2027-01-03T00:00:00+08:00')
+    return moment.astimezone(datetime.timezone.utc).isoformat()
+
+def not_yet(row):
+    gate = row['not_before'] if 'not_before' in row.keys() else None
+    return bool(gate) and datetime.datetime.fromisoformat(gate) > datetime.datetime.now(datetime.timezone.utc)
 
 def add(db, value, source='Owner submitted task'):
     for key in ('title', 'goal', 'acceptance'):
@@ -69,6 +92,7 @@ def add(db, value, source='Owner submitted task'):
     repo = value.get('repo', DEFAULT_REPO)
     if repo not in REPOSITORIES:
         raise ValueError('Repository is not enabled for tasks')
+    not_before = normalize_not_before(value.get('not_before'))
     dependencies = value.get('dependencies', [])
     if not isinstance(dependencies, list) or any(not isinstance(x,str) or x==identity for x in dependencies):
         raise ValueError('Invalid dependencies')
@@ -77,12 +101,12 @@ def add(db, value, source='Owner submitted task'):
             raise ValueError('Dependencies must already exist')
         old = db.execute('SELECT * FROM tasks WHERE id=?',(identity,)).fetchone()
         if old:
-            same = (old['title'],old['goal'],old['acceptance'],old['priority'],old['kind'],old['repo'],json.loads(old['dependencies']))
-            if same != (value['title'],value['goal'],value['acceptance'],priority,kind,repo,dependencies):
+            same = (old['title'],old['goal'],old['acceptance'],old['priority'],old['kind'],old['repo'],json.loads(old['dependencies']),old['not_before'])
+            if same != (value['title'],value['goal'],value['acceptance'],priority,kind,repo,dependencies,not_before):
                 raise ValueError('Existing task differs; use a new ID')
             return identity
-        db.execute('INSERT INTO tasks(id,title,goal,acceptance,priority,dependencies,kind,repo,state,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                   (identity,value['title'],value['goal'],value['acceptance'],priority,json.dumps(dependencies),kind,repo,'ready',now(),now()))
+        db.execute('INSERT INTO tasks(id,title,goal,acceptance,priority,dependencies,kind,repo,state,created,updated,not_before) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (identity,value['title'],value['goal'],value['acceptance'],priority,json.dumps(dependencies),kind,repo,'ready',now(),now(),not_before))
         db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(identity,now(),'ready',source))
     return identity
 
@@ -99,6 +123,8 @@ def claim(db, *, kind=None):
             (kind, kind),
         ).fetchall()
         for row in candidates:
+            if not_yet(row):
+                continue
             deps = [db.execute('SELECT state FROM tasks WHERE id=?',(x,)).fetchone()[0] for x in json.loads(row['dependencies'])]
             if any(x!='done' for x in deps):
                 continue
@@ -112,6 +138,19 @@ def claim(db, *, kind=None):
     except BaseException:
         db.rollback()
         raise
+
+def set_not_before(db, identity, when):
+    """Gate a queued task until a date (e.g. a code freeze). Running or finished tasks are not changed."""
+    gate = normalize_not_before(when)
+    with db:
+        changed = db.execute("UPDATE tasks SET not_before=?,updated=? WHERE id=? AND state IN ('ready','blocked')",
+                             (gate,now(),identity)).rowcount
+        if changed != 1:
+            raise ValueError('Only a ready or blocked task can be gated')
+        db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                   (identity,now(),db.execute('SELECT state FROM tasks WHERE id=?',(identity,)).fetchone()[0],
+                    'Owner action: not_before '+(gate or 'cleared')))
+    return gate
 
 def finish(db, identity, state, result, error=''):
     if state not in ('done','review','blocked','cancelled'):
@@ -282,6 +321,7 @@ def main():
     a=sub.add_parser('decision');a.add_argument('file',help='Owner decision JSON with id, scope, quote, source, optional expires')
     a=sub.add_parser('revoke');a.add_argument('id')
     a=sub.add_parser('recover');a.add_argument('id',help='Mark an interrupted running task blocked after inspecting its workspace')
+    a=sub.add_parser('not-before');a.add_argument('id');a.add_argument('when',help='ISO-8601 time with UTC offset, or "none" to clear')
     a=sub.add_parser('replan-brief');a.add_argument('id',help='Print a neutral Delta Brief for parallel re-planning')
     args=p.parse_args();db=connect()
     if args.action=='list':
@@ -299,6 +339,8 @@ def main():
         with db:
             db.execute('INSERT INTO decisions VALUES(?,?,?,?,?,?,1)',(v['id'],v['scope'],v['quote'],v['source'],expires,now()))
         print(v['id'])
+    elif args.action=='not-before':
+        print(set_not_before(db,args.id,None if args.when.lower()=='none' else args.when) or 'none')
     elif args.action=='revoke':
         with db:db.execute('UPDATE decisions SET active=0 WHERE id=?',(args.id,))
     else:
