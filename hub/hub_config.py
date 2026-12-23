@@ -86,10 +86,21 @@ def get_repo_policy(repo: str | None = None) -> dict:
     )
     policy.setdefault("high_risk_paths", [])
     policy.setdefault("forbidden_files", [])
+    policy.setdefault("pinned_files", {})
     policy.setdefault("verify_commands", [])
     policy.setdefault("memory_doc", "")
     policy["auto_deliver_labels"] = auto_deliver_labels(target)
     return policy
+
+
+def vm_profile(repo: str) -> str:
+    """The isolated-VM check profile for a repository (vm-ci.py --profile).
+
+    repos[repo].vm_profile wins; otherwise the repository name, so each repo runs its own contract
+    instead of silently inheriting the default repository's commands.
+    """
+    explicit = (load_hub_config().get("repos") or {}).get(repo) or {}
+    return str(explicit.get("vm_profile") or repo.rstrip("/").split("/")[-1])
 
 
 def auto_deliver_labels(repo: str) -> list[str]:

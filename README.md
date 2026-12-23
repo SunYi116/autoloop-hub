@@ -146,6 +146,8 @@ collab-dispatch status            # 核对本机已点亮的模型、路径与�
       "blocked_paths": [".env", ".env.*", "*.pem", "*.key", "*.pt", "*.ckpt"],
       "high_risk_paths": ["src/auth/**", "src/billing/**", "configs/production*.json"],
       "forbidden_files": [],
+      "pinned_files": {"configs/approved.json": "<sha256>"},
+      "vm_profile": "",
       "verify_commands": ["pytest -q"],
       "memory_doc": "project.md"
     }
@@ -156,7 +158,9 @@ collab-dispatch status            # 核对本机已点亮的模型、路径与�
 **翻译成人话就是：**
 - `allowed_paths` / `blocked_paths`：给自动开发和自动修复划好**电子围栏**——哪些目录允许 AI 改，哪些文件（密钥、环境变量、大模型权重）碰都不许碰。
 - `high_risk_paths`：**分级审查升档清单**——普通文件默认 `high` 档审查省额度，一旦 PR 改到了鉴权、计费、生产配置等高危路径，自动升档 `xhigh` 深度审查。
-- `forbidden_files` / `verify_commands`：PR 合入 `main` 后，`post_merge_verify.py` 自动拉取最新主干，检查有没有违规文件、跑一遍你的测试命令，**全绿静默零打扰，失败才告警**。
+- `forbidden_files` / `verify_commands`：PR 合入 `main` 后，`post_merge_verify.py` 自动拉取最新主干，检查有没有违规文件、跑一遍你的测试命令，**全绿静默零打扰，失败才告警**（同一提交的同一失败只告警一次）。
+- `pinned_files`：已获批准的红线文件按 SHA-256 锁定——文件存在本身不算违例，只有内容偏离批准哈希或被删除才告警，避免已批准文件在之后每个提交上反复误报。
+- `vm_profile`：隔离 VM CPU 检查用哪套命令（`vm-ci.py --profile`），默认取仓库名；`vm-ci-poll.py --repo owner/repo` 每个仓库各配一条定时规则。
 
 ### 3. 多端共享规则与「先问清单」：`~/.agent-autoloop/shared-rules.md`
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """PR 合入 main 后自动发布（同步本机验证镜像）& 线上核实（零 Token 巡检，支持 Windows / macOS / Linux）。"""
 from __future__ import annotations
+import hashlib
 import json
 import shlex
 import subprocess
@@ -16,6 +17,7 @@ POLICY = hub_config.get_repo_policy(REPO)
 REPO_SLUG = REPO.replace("/", "__")
 STATE_FILE = ROOT / "state" / f"last_verified_main_sha_{REPO_SLUG}.txt"
 LOG_FILE = ROOT / "logs" / "post-merge-verify.jsonl"
+ALERT_STATE = ROOT / "state" / f"last_alerted_main_{REPO_SLUG}.json"
 MIRROR = ROOT / "verify-repo" / REPO_SLUG
 GH = hub_config.resolve_cmd("gh", fallback="~/.local/bin/gh")
 GIT = hub_config.resolve_cmd("git")
@@ -26,11 +28,58 @@ def run(cmd, cwd=None, timeout=300):
     return subprocess.run(cmd, cwd=cwd, text=True, encoding="utf-8", capture_output=True, timeout=timeout, **hub_config.subprocess_kwargs())
 
 
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def redline_failures(mirror: Path, policy: dict) -> list[str]:
+    """Redline guards for a checked-out main.
+
+    forbidden_files: must never exist on main.
+    pinned_files: {path: sha256} of owner-approved files. Presence alone is fine; only a content change
+    away from the approved hash (or the approved file disappearing) is a redline breach. Without the pin an
+    approved file alerts on every later main commit, which hides real post-merge failures.
+    """
+    failures = []
+    for forbidden in policy.get("forbidden_files", []):
+        if (mirror / forbidden).exists():
+            failures.append(f"红线违例：main 中出现禁止提交文件 {forbidden}")
+    for pinned, approved in (policy.get("pinned_files") or {}).items():
+        target = mirror / pinned
+        if not target.is_file():
+            failures.append(f"红线告警：已批准文件 {pinned} 在 main 中缺失")
+            continue
+        actual = file_sha256(target)
+        if actual != str(approved).lower():
+            failures.append(f"红线违例：{pinned} 与已批准哈希不一致（main {actual[:12]}，批准 {str(approved)[:12]}）")
+    return failures
+
+
+def should_alert(state: Path, sha: str, summary: str) -> bool:
+    """Alert once per (main SHA, failure summary); a cron retry of the same failure stays quiet."""
+    key = {"sha": sha, "summary": summary}
+    try:
+        if json.loads(state.read_text(encoding="utf-8")) == key:
+            return False
+    except (OSError, ValueError):
+        pass
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps(key, ensure_ascii=False), encoding="utf-8")
+    return True
+
+
 def notify_failure(sha: str, summary: str):
-    """仅失败时通过中台事件投递告警（或记录到告警日志）。"""
+    """仅失败时通过中台事件投递告警（或记录到告警日志）；同一提交的同一失败只告警一次。"""
+    if not should_alert(ALERT_STATE, sha, summary):
+        print(f"[post_merge_verify] same failure already alerted for {sha[:12]}", file=sys.stderr)
+        return
     alert_file = ROOT / "logs" / "post-merge-alerts.log"
     alert_file.parent.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with alert_file.open("a", encoding="utf-8") as f:
         f.write(f"[{ts}] POST-MERGE VERIFY FAILED repo={REPO} sha={sha[:12]}: {summary}\n")
     if Path(AUTOLOOP).exists() or hub_config.resolve_cmd("agent-autoloop") != "agent-autoloop":
@@ -76,10 +125,7 @@ def main():
         return 1
 
     # 3. Run repo-configured redline guards & verification commands (decoupled via hub-config.json)
-    failures = []
-    for forbidden in POLICY.get("forbidden_files", []):
-        if (MIRROR / forbidden).exists():
-            failures.append(f"红线违例：main 中出现禁止提交文件 {forbidden}")
+    failures = redline_failures(MIRROR, POLICY)
 
     bp = run([GH, "api", f"repos/{REPO}/branches/main/protection/enforce_admins", "--jq", ".enabled"], timeout=20)
     if bp.returncode == 0 and bp.stdout.strip() == "false":
@@ -95,7 +141,7 @@ def main():
 
     ok = len(failures) == 0
     record = {
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "repo": REPO,
         "sha": head_sha,
         "ok": ok,

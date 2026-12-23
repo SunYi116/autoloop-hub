@@ -4,7 +4,7 @@
   "admin_merge": [],
   "check": {
     "workflow": "ci.yml",
-    "job": "check",
+    "job": "ci",
     "follow_main": false
   },
   "review": {
