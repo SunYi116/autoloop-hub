@@ -17,6 +17,9 @@ import hub_config
 ROOT = Path(os.environ.get('AUTOLOOP_TASK_HOME', str(hub_config.ROOT/'tasks')))
 DEFAULT_REPO = hub_config.get_default_repo()
 REPOSITORIES = tuple(hub_config.get_all_repos())
+# 'experiment' tasks run on the GPU lane (gpu_worker.py). They never block, and are never
+# claimed by, the plan and develop workers, which share one running slot.
+KINDS = ('plan', 'develop', 'experiment')
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -55,6 +58,11 @@ def connect():
             db.execute('BEGIN IMMEDIATE')
             if not any(row['name'] == 'not_before' for row in db.execute('PRAGMA table_info(tasks)')):
                 db.execute('ALTER TABLE tasks ADD COLUMN not_before TEXT')
+    if not any(row['name'] == 'spec' for row in db.execute('PRAGMA table_info(tasks)')):
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if not any(row['name'] == 'spec' for row in db.execute('PRAGMA table_info(tasks)')):
+                db.execute("ALTER TABLE tasks ADD COLUMN spec TEXT NOT NULL DEFAULT '{}'")
     migrate_reviews_repo(db)
     os.chmod(ROOT/'tasks.db', 0o600)
     return db
@@ -163,8 +171,15 @@ def add(db, value, source='Owner submitted task'):
     if type(priority) is not int or priority not in range(4):
         raise ValueError('Priority must be 0..3; 0 is highest')
     kind = value.get('kind', 'plan')
-    if kind not in ('plan', 'develop'):
-        raise ValueError('Kind must be plan or develop')
+    if kind not in KINDS:
+        raise ValueError('Kind must be plan, develop or experiment')
+    spec = value.get('spec', {})
+    if kind == 'experiment':
+        if not isinstance(spec, dict) or not isinstance(spec.get('runner'), str) or not spec['runner'].strip():
+            raise ValueError('Experiment tasks need spec.runner')
+    elif spec not in (None, {}):
+        raise ValueError('Only experiment tasks take a spec')
+    spec_json = json.dumps(spec or {}, sort_keys=True)
     repo = value.get('repo', DEFAULT_REPO)
     if repo not in REPOSITORIES:
         raise ValueError('Repository is not enabled for tasks')
@@ -177,27 +192,32 @@ def add(db, value, source='Owner submitted task'):
             raise ValueError('Dependencies must already exist')
         old = db.execute('SELECT * FROM tasks WHERE id=?',(identity,)).fetchone()
         if old:
-            same = (old['title'],old['goal'],old['acceptance'],old['priority'],old['kind'],old['repo'],json.loads(old['dependencies']),old['not_before'])
-            if same != (value['title'],value['goal'],value['acceptance'],priority,kind,repo,dependencies,not_before):
+            same = (old['title'],old['goal'],old['acceptance'],old['priority'],old['kind'],old['repo'],json.loads(old['dependencies']),old['spec'],old['not_before'])
+            if same != (value['title'],value['goal'],value['acceptance'],priority,kind,repo,dependencies,spec_json,not_before):
                 raise ValueError('Existing task differs; use a new ID')
             return identity
-        db.execute('INSERT INTO tasks(id,title,goal,acceptance,priority,dependencies,kind,repo,state,created,updated,not_before) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                   (identity,value['title'],value['goal'],value['acceptance'],priority,json.dumps(dependencies),kind,repo,'ready',now(),now(),not_before))
+        db.execute('INSERT INTO tasks(id,title,goal,acceptance,priority,dependencies,kind,repo,state,created,updated,spec,not_before) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (identity,value['title'],value['goal'],value['acceptance'],priority,json.dumps(dependencies),kind,repo,'ready',now(),now(),spec_json,not_before))
         db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(identity,now(),'ready',source))
     return identity
 
-def claim(db, *, kind=None):
-    if kind is not None and kind not in ('plan', 'develop'):
+def claim(db, *, kind=None, accept=None):
+    """Claim the next ready task. The experiment lane is independent of the plan/develop slot.
+
+    accept, if given, is called with each dependency-ready row and may skip it.
+    """
+    if kind is not None and kind not in KINDS:
         raise ValueError('Invalid queue kind')
+    lane = "kind='experiment'" if kind == 'experiment' else "kind!='experiment'"
     db.execute('BEGIN IMMEDIATE')
     try:
         # Plan and develop share one running slot. An orphaned running task never holds it for long:
         # plan_worker and worker.py recover their own kind's orphans on every run.
-        if db.execute("SELECT 1 FROM tasks WHERE state='running'").fetchone():
+        if db.execute(f"SELECT 1 FROM tasks WHERE state='running' AND {lane}").fetchone():
             db.commit()
             return None
         candidates = db.execute(
-            "SELECT * FROM tasks WHERE state='ready' AND (? IS NULL OR kind=?) ORDER BY priority,created,id",
+            f"SELECT * FROM tasks WHERE state='ready' AND {lane} AND (? IS NULL OR kind=?) ORDER BY priority,created,id",
             (kind, kind),
         ).fetchall()
         for row in candidates:
@@ -205,6 +225,8 @@ def claim(db, *, kind=None):
                 continue
             deps = [db.execute('SELECT state FROM tasks WHERE id=?',(x,)).fetchone()[0] for x in json.loads(row['dependencies'])]
             if any(x!='done' for x in deps):
+                continue
+            if accept is not None and not accept(row):
                 continue
             db.execute("UPDATE tasks SET state='running',updated=?,error='',attempts=attempts+1 WHERE id=?",(now(),row['id']))
             detail = 'Worker claimed '+kind+' task' if kind else 'Worker claimed task'
@@ -422,6 +444,7 @@ def main():
     a=sub.add_parser('decision');a.add_argument('file',help='Owner decision JSON with id, scope, quote, source, optional expires')
     a=sub.add_parser('revoke');a.add_argument('id')
     a=sub.add_parser('recover');a.add_argument('id',help='Mark an interrupted running task blocked after inspecting its workspace')
+    a=sub.add_parser('reprioritize');a.add_argument('id');a.add_argument('priority',type=int,choices=range(4))
     a=sub.add_parser('not-before');a.add_argument('id');a.add_argument('when',help='ISO-8601 time with UTC offset, or "none" to clear')
     a=sub.add_parser('replan-brief');a.add_argument('id',help='Print a neutral Delta Brief for parallel re-planning')
     a=sub.add_parser('resume-downstream');a.add_argument('id',help='Requeue tasks paused by this upstream task\'s major plan_impact')
@@ -445,6 +468,14 @@ def main():
         print(v['id'])
     elif args.action=='not-before':
         print(set_not_before(db,args.id,None if args.when.lower()=='none' else args.when) or 'none')
+    elif args.action=='reprioritize':
+        with db:
+            if db.execute('UPDATE tasks SET priority=?,updated=? WHERE id=?',(args.priority,now(),args.id)).rowcount!=1:
+                raise ValueError('Unknown task')
+            db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                       (args.id,now(),db.execute('SELECT state FROM tasks WHERE id=?',(args.id,)).fetchone()[0],
+                        'Owner action: priority '+str(args.priority)))
+        print(args.priority)
     elif args.action=='revoke':
         with db:db.execute('UPDATE decisions SET active=0 WHERE id=?',(args.id,))
     else:
