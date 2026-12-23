@@ -72,9 +72,60 @@ def normalize_not_before(value):
         raise ValueError('not_before needs a UTC offset, e.g. 2027-01-03T00:00:00+08:00')
     return moment.astimezone(datetime.timezone.utc).isoformat()
 
+def retry_after(row):
+    """The backoff gate an automatic requeue left in the task result, or None."""
+    try:
+        after = (json.loads(row['result'] or '{}').get('auto_resume') or {}).get('after')
+        return datetime.datetime.fromisoformat(after) if after else None
+    except (ValueError, TypeError, AttributeError, IndexError, KeyError):
+        return None
+
 def not_yet(row):
+    current = datetime.datetime.now(datetime.timezone.utc)
     gate = row['not_before'] if 'not_before' in row.keys() else None
-    return bool(gate) and datetime.datetime.fromisoformat(gate) > datetime.datetime.now(datetime.timezone.utc)
+    if gate and datetime.datetime.fromisoformat(gate) > current:
+        return True
+    backoff = retry_after(row) if 'result' in row.keys() else None
+    return bool(backoff) and backoff > current
+
+# Transient infrastructure failures (network drops, worker restarts) return a task to the queue
+# on their own, with a growing backoff, instead of parking it until someone clicks a card.
+AUTO_RESUME_LIMIT = 3
+AUTO_RESUME_DELAYS = (10, 30, 60)  # minutes before the 1st, 2nd and 3rd automatic resume
+
+def requeue(db, identity, kind, summary, *, from_state='running', delay_minutes=None, limit=AUTO_RESUME_LIMIT):
+    """Put a task back in the queue after a transient failure, gated by a backoff.
+
+    Returns the ISO time the task becomes claimable again, or None when the task is no longer
+    in from_state or its automatic budget is spent; the caller then hands it to the owner.
+    The budget lives in the task result, so it survives requeues and resets when the task
+    is handed to the owner (hand-offs write a fresh result).
+    """
+    with db:
+        row = db.execute('SELECT state,result FROM tasks WHERE id=?', (identity,)).fetchone()
+        if not row or row['state'] != from_state:
+            return None
+        result = json.loads(row['result'] or '{}')
+        info = dict(result.get('auto_resume') or {})
+        count = int(info.get('count') or 0)
+        if count >= limit:
+            return None
+        if delay_minutes is None:
+            delay_minutes = AUTO_RESUME_DELAYS[min(count, len(AUTO_RESUME_DELAYS) - 1)]
+        after = (datetime.datetime.now(datetime.timezone.utc)
+                 + datetime.timedelta(minutes=delay_minutes)).isoformat()
+        info.update(count=count + 1, limit=limit, kind=kind, after=after)
+        result['auto_resume'] = info
+        note = f'{summary} 已自动排回队列，{delay_minutes} 分钟后续跑（自动续跑 {count + 1}/{limit}）。'
+        result['next'] = note
+        changed = db.execute("UPDATE tasks SET state='ready',result=?,error=?,updated=? WHERE id=? AND state=?",
+                             (json.dumps(result, ensure_ascii=False), summary, now(), identity, from_state)).rowcount
+        if changed != 1:
+            return None
+        db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                   (identity, now(), 'ready', 'Auto-resume ('+kind+'): '+note))
+    write_handoff(db, identity)
+    return after
 
 def add(db, value, source='Owner submitted task'):
     for key in ('title', 'goal', 'acceptance'):
@@ -115,7 +166,10 @@ def claim(db, *, kind=None):
         raise ValueError('Invalid queue kind')
     db.execute('BEGIN IMMEDIATE')
     try:
-        if db.execute("SELECT 1 FROM tasks WHERE state='running'").fetchone():
+        # One task at a time per lane: a running plan task must not stall the develop queue
+        # (or the reverse). The plan and develop workers own their lanes' orphan recovery.
+        if db.execute("SELECT 1 FROM tasks WHERE state='running' AND (? IS NULL OR kind=?)",
+                      (kind, kind)).fetchone():
             db.commit()
             return None
         candidates = db.execute(
@@ -267,6 +321,29 @@ def apply_plan_impact(db, task_id, plan_impact):
     return sorted(paused)
 
 
+def replan_gate_prefix(task_id):
+    return f'Re-plan Gate: upstream {task_id} '
+
+
+def resume_downstream(db, task_id, source='Owner action: resume-downstream'):
+    """Return tasks paused by an upstream major plan_impact to the queue (keep-plan decision)."""
+    resumed = []
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        prefix = replan_gate_prefix(task_id)
+        for row in db.execute("SELECT id,error FROM tasks WHERE state='blocked'").fetchall():
+            if not (row['error'] or '').startswith(prefix):
+                continue
+            if db.execute("UPDATE tasks SET state='ready',error='',updated=? WHERE id=? AND state='blocked'",
+                          (now(), row['id'])).rowcount:
+                db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                           (row['id'], now(), 'ready', source + ' (upstream ' + task_id + ')'))
+                resumed.append(row['id'])
+    for tid in resumed:
+        write_handoff(db, tid)
+    return sorted(resumed)
+
+
 def build_replan_brief(db, task_id):
     """Build a compact neutral Delta Brief for parallel Claude + Gemini re-planning."""
     row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
@@ -323,11 +400,14 @@ def main():
     a=sub.add_parser('recover');a.add_argument('id',help='Mark an interrupted running task blocked after inspecting its workspace')
     a=sub.add_parser('not-before');a.add_argument('id');a.add_argument('when',help='ISO-8601 time with UTC offset, or "none" to clear')
     a=sub.add_parser('replan-brief');a.add_argument('id',help='Print a neutral Delta Brief for parallel re-planning')
+    a=sub.add_parser('resume-downstream');a.add_argument('id',help='Requeue tasks paused by this upstream task\'s major plan_impact')
     args=p.parse_args();db=connect()
     if args.action=='list':
         print(json.dumps([dict(x) for x in db.execute('SELECT * FROM tasks ORDER BY priority,created')],ensure_ascii=False,indent=2))
     elif args.action=='replan-brief':
         print(build_replan_brief(db, args.id), end='')
+    elif args.action=='resume-downstream':
+        print(json.dumps(resume_downstream(db, args.id)))
     elif args.action=='add':
         v=json.loads(sys.stdin.read() if args.file=='-' else Path(args.file).read_text(encoding='utf-8'));print(add(db,v))
     elif args.action=='decision':

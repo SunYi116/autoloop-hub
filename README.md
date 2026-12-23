@@ -222,14 +222,14 @@ remember list
   1. **挂起零消耗**：发完请示就“游戏存档”下班，不空轮询、不烧 Token，等你拍板后再读档接续原对话；
   2. **任务与事件账本**：本地 SQLite 任务台账（`tasks.db`），断电或网络抖动重启后不重跑、不漏单；
   3. **指令与数据分离**：外部 Issue/PR 评论作为证据输入，配合电子围栏（`allowed_paths` / `blocked_paths`）防越权修改；
-  4. **有界重试与自动续跑**：审查退回最多有限轮自动修复（`autofix.py`），僵局触发 Gemini 跨模型仲裁（`gemini_arbiter.py`）；额度耗尽自动挂起并在刷新后恢复（`cron_quota_resume.py`），绝不无限烧钱死循环；
+  4. **有界重试与自动续跑**：审查退回最多有限轮自动修复（`autofix.py`），僵局触发 Gemini 跨模型仲裁（`gemini_arbiter.py`）；额度耗尽自动挂起并在刷新后恢复（`cron_quota_resume.py`），绝不无限烧钱死循环；网络抖动、GitHub TLS 断连、Codex 服务连不上、工作机被杀等基础设施故障不再停在台账等人点：任务按 10/30/60 分钟退避自动排回队列（最多 3 次，全程写入 history），预算用完才发带「继续任务」按钮的决策卡；每个需要人处理的暂停都必有卡片，不会静默卡死；
   5. **执行反哺规划闭环 & 人话推荐决策卡**：所有需要人工拍板的飞书/Lark 卡片统一 4 段排版（含具体越界路径/数量线索与 `（推荐）` 选项），后台轮询默认静音不刷屏；执行结果通过 **三级有界闭环（Re-plan Gate）** 按影响级别自动分流，避免每次小改动都重做全套双模型规划：
 
 | 影响级别 | 触发条件（由执行回执 `PLAN_IMPACT:` / 验收证据判定） | 中台动作 |
 | :--- | :--- | :--- |
 | **L0 `none`（符合预期）** | 指标达标、接口未变、CI/VM 全绿 | **不重规划**，直接按原 DAG 推进下一个 `develop` 任务，仅同步摘要到台账与 README。 |
 | **L1 `minor`（局部微调）** | 小接口签名变化、边界条件补充、不改核心主线 | **不开双模型大会**，由大管家（默认 Claude）读完 PR/结果后，直接微调下一条待办任务的 `goal` / `acceptance`。 |
-| **L2 `major`（触发增量重规划）** | ① 关键验收/实验门禁未通过或大幅超预期；② 实作发现原设计假设不成立；③ 需改合同、预算或受保护文件 | **自动暂停下游依赖任务**，通过 `python3 hub/tasks.py replan-brief <id>` 打包极短的 **Delta Brief**（原假设 vs 最新 SHA/实测结果 vs 受影响下游任务），触发 **大管家 + Gemini 并行增量重规划**（只答：留什么、改什么、砍/加什么）→ 你拍板后更新 `tasks.db` 再放行。 |
+| **L2 `major`（触发增量重规划）** | ① 关键验收/实验门禁未通过或大幅超预期；② 实作发现原设计假设不成立；③ 需改合同、预算或受保护文件 | **自动暂停下游依赖任务**，同时发一张「保持暂停 / 按原计划恢复下游」决策卡，通过 `python3 hub/tasks.py replan-brief <id>` 打包极短的 **Delta Brief**（原假设 vs 最新 SHA/实测结果 vs 受影响下游任务），触发 **大管家 + Gemini 并行增量重规划**（只答：留什么、改什么、砍/加什么）→ 你拍板后更新 `tasks.db` 再放行。 |
 - **零 Token 定时巡检**（Windows 任务计划程序 / macOS `launchd` / Linux `cron` 均可）：
   - `post_merge_verify.py`：主干有新合入才拉取并跑验收命令，无新提交零开销直接退出；
   - `cron_neat_freak_check.py`：每周检查记忆长度、规则一致性与文档漂移，自动清理“历史包袱”；
@@ -251,6 +251,8 @@ remember list
 | `agy-ask [--plan\|--review\|--copy\|--ppt\|--proposal] [--ssh <host>]` | 调用 Gemini / Opus 做规划、评审、润色、PPT 或项目书（单机默认，加 `--ssh` 跨机，`--local` 强制本地） |
 | `codex-worker --mode [review\|debug\|plan\|dev] [--ssh <host>] [--cwd '<dir>']` | 调用 Codex 做分级代码审查（支持 `--xhigh`）、排障、方案审视或独立开发（支持跨机 `--ssh`） |
 | `python3 hub/tasks.py replan-brief <task-id>` | 基于上游 `major` 执行结果生成中性 Delta Brief，供双模型并行增量重规划 |
+| `python3 hub/tasks.py resume-downstream <task-id>` | Delta Re-plan 确认原计划仍成立后，把因该上游 `major` 结果暂停的下游任务一次性放回队列 |
+| `python3 hub/delivery-entry.py poll\|deliver [owner/repo]` | 同一入口服务 `hub-config.json` 里启用的任意仓库（每个仓库各配一条 poll/deliver 规则，无需复制包装脚本）；任务 PR 是否自动挂 `deliver`/`autofix` 由该仓库的 `auto_deliver_labels` 决定，PR 合入后台账自动转 `done` 并放行下游 |
 | `python3 hub/tasks.py not-before <task-id> <ISO时间\|none>` | 给排队中（ready/blocked）的任务加日期门禁（如代码封板日），到点前不会被领取；任务 JSON 也可直接写 `"not_before": "2027-01-03T00:00:00+08:00"`（必须带时区） |
 | `remember [list\|profile\|project\|update\|delete]` | 维护共享记忆（自动适配单机本机模式 / 多机中台模式） |
 | `python3 ~/.agent-autoloop/bin/sync_agent_rules.py` | 将 `shared-rules.md` 同步到本机已安装的 Claude/Codex/Gemini 规则文件 |

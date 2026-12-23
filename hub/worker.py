@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Single-consumer task worker. Models edit locally; fixed code validates and publishes."""
 from contextlib import closing
-import fnmatch
 import json
 import os
 from pathlib import Path
@@ -28,9 +27,15 @@ TASK_MODEL = os.environ.get('AUTOLOOP_CODEX_MODEL', 'gpt-6.3-astra')
 DEVELOP_REASONING_EFFORT = os.environ.get('AUTOLOOP_DEVELOP_EFFORT', 'medium')
 TRANSIENT_MODEL_ERROR_RE = re.compile(
     r'\b(?:500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b'
-    r'|connection reset by peer|request timed out|Transport channel closed|ETIMEDOUT',
+    r'|connection reset by peer|request timed out|Transport channel closed|ETIMEDOUT'
+    r'|workspace routing discovery failed|error sending request|stream disconnected|Connection failed',
     re.I,
 )
+# Failure kinds that are infrastructure noise, not task defects: the worker requeues them with a
+# backoff (tasks.requeue) and only asks the owner once the automatic budget is spent.
+AUTO_RESUME_KINDS = ('checkout', 'github_read', 'github_publish', 'model_network', 'review_unavailable', 'interrupted')
+# Usage-limit holds are resumed by cron_quota_resume.py when the window resets; no card needed.
+QUOTA_KINDS = ('claude_limit', 'codex_review_limit')
 MODEL_TIMEOUT = 900
 MODEL_RETRY_TIMEOUT = 600
 REPO = tasks.DEFAULT_REPO
@@ -46,21 +51,6 @@ def _repo_rules(repo):
 
 def path_allowed(repo, path, task=None):
     return hub_config.path_allowed(repo, path)
-
-
-def readme_link_only(folder, before):
-    original = sp.check_output(GIT+['show', before+':README.md'], cwd=folder)
-    current = (folder/'README.md').read_bytes()
-    if command(GIT+['diff', '--summary', before, '--', 'README.md'], folder):
-        return False
-    if WAN_README_LINE in original.splitlines():
-        return False
-    lines = current.splitlines(keepends=True)
-    matches = [i for i, line in enumerate(lines) if line.rstrip(b'\r\n') == WAN_README_LINE]
-    return len(matches) == 1 and b''.join(
-        line for i, line in enumerate(lines) if i != matches[0]
-    ) == original
-
 
 
 def command(argv, cwd=None, timeout=120, **kwargs):
@@ -104,14 +94,27 @@ def api(path, repo=REPO):
                 raise CheckoutFailure('github_read') from error
             time.sleep(3)
 
+def created_pr(query, repo):
+    """Read back a just-created PR; the pulls listing can lag a few seconds behind creation."""
+    for attempt in (1, 2, 3):
+        existing = api(query, repo)
+        if existing:
+            return existing[0]
+        if attempt < 3:
+            time.sleep(3)
+    raise CheckoutFailure('github_read')
+
+
 def create_draft(repo, branch, title, body, query):
-    # For default repo, open ready PR directly with deliver + autofix labels for hands-free auto-delivery.
-    if repo == REPO:
-        argv = [GH,'pr','create','--repo',repo,'--base','main','--head',branch,
-                '--title',title,'--body-file',str(body),'--label','deliver','--label','autofix']
+    # Repos that opt in (hub-config auto_deliver_labels) open a ready PR with the delivery labels so
+    # review, autofix and the merge gate start without a manual step; the rest stay plain drafts.
+    labels = hub_config.auto_deliver_labels(repo)
+    argv = [GH,'pr','create','--repo',repo,'--base','main','--head',branch,'--title',title,'--body-file',str(body)]
+    if labels:
+        for label in labels:
+            argv += ['--label', label]
     else:
-        argv = [GH,'pr','create','--repo',repo,'--base','main','--head',branch,
-                '--draft','--title',title,'--body-file',str(body)]
+        argv.append('--draft')
     for attempt in (1,2):
         try:
             command(argv,timeout=30)
@@ -125,7 +128,7 @@ def create_draft(repo, branch, title, body, query):
             if attempt==2:
                 raise CheckoutFailure('github_publish') from error
         else:
-            return api(query, repo)[0]
+            return created_pr(query, repo)
 
 
 class CheckoutFailure(RuntimeError):
@@ -180,8 +183,8 @@ def _checkout_once(repo, origin, folder):
         raise
 
 
-def receipt(title, text, identity, options=None, *, keep_paused=False, attempt=None, extra_about=None):
-    card={'key':'task-'+identity,'title':title.replace('`', '’')[:95],'text':text}
+def receipt(title, text, identity, options=None, *, keep_paused=False, attempt=None, extra_about=None, key=None):
+    card={'key':key or 'task-'+identity,'title':title.replace('`', '’')[:95],'text':text}
     if options:
         about={'task':identity, 'keep_paused':keep_paused, 'attempt':attempt}
         if extra_about:
@@ -201,6 +204,8 @@ def failure_kind(error):
         return error.kind
     if isinstance(error, ModelTimeout):
         return 'model_timeout'
+    if isinstance(error, ModelNetworkFailure):
+        return 'model_network'
     detail = str(error)
     if '登录或授权失效' in detail:
         return 'codex_login'
@@ -255,7 +260,13 @@ def hand_off_failure(db, task, kind, diagnosis):
     # Transient GitHub transport failures: a resume reuses the saved candidate (no model rerun).
     for transient_kind in ('checkout', 'github_read', 'github_publish'):
         actions[transient_kind] = ('网络恢复后可直接续跑：已保存的候选提交会被复用，不会重跑模型。', '（推荐）网络已恢复，继续任务')
+    actions['model_network'] = ('网络恢复后可直接续跑：工作区改动已保留，续跑时会先核对范围。', '（推荐）网络已恢复，继续任务')
     next_step, resume=actions.get(kind,('任务已留在台账，接下来需要核对诊断记录。',None))
+    # Every hold gets a decision card: a blocked task with no card is invisible and never runs
+    # again. Exceptions: quota waits (cron_quota_resume.py resumes them) and review_failed, whose
+    # caller posts its own repair/override card.
+    if resume is None and kind not in QUOTA_KINDS and kind != 'review_failed':
+        resume = '（推荐）已核对，继续任务'
     head = candidate_head(task)
     completed = '候选提交已记录，待核对工作区和后续检查。' if head else '尚无已记录的候选提交，保留现有工作现场。'
     if kind == 'checkout':
@@ -294,6 +305,10 @@ def codex_usage(path):
 
 class ModelTimeout(RuntimeError):
     pass
+
+
+class ModelNetworkFailure(RuntimeError):
+    """Codex could not reach its service (routing discovery, transport drop, 5xx)."""
 
 
 def candidate_paths(repo, folder, before, task=None):
@@ -342,10 +357,17 @@ def run_model(task, root, folder, before, prompt):
         diagnostic=stem.with_suffix('.stderr').read_text(encoding='utf-8')
         if re.search(r'\b(?:401 Unauthorized|403 Forbidden)\b|token_revoked|refresh_token_reused',diagnostic,re.I):
             raise RuntimeError('Codex 登录或授权失效，请恢复登录后重试。诊断日志：'+str(stem.with_suffix('.stderr')))
+        # `codex exec --json` reports the failed turn (e.g. "workspace routing discovery failed")
+        # on stdout, not stderr.
+        if stdout.is_file():
+            diagnostic += '\n' + stdout.read_text(encoding='utf-8', errors='replace')[-4000:]
         temporary=TRANSIENT_MODEL_ERROR_RE.search(diagnostic)
-        if attempt==2 or not temporary or (before and (command(GIT+['rev-parse','HEAD'],folder)!=before
-                                                       or command(GIT+['status','--porcelain'],folder))):
+        if not temporary or (before and command(GIT+['rev-parse','HEAD'],folder)!=before):
             raise RuntimeError('Codex 执行未完成。诊断日志：'+str(stem.with_suffix('.stderr')))
+        if attempt==2 or (before and command(GIT+['status','--porcelain'],folder)):
+            # A network outage, not a task defect: the worker requeues it with a backoff and the
+            # next run resumes any in-scope edits (execute() validates them first).
+            raise ModelNetworkFailure('Codex 连接中断，执行未完成。诊断日志：'+str(stem.with_suffix('.stderr')))
         retry_note='模型连接短暂故障，检查工作区后重试一次。'
         time.sleep(5)
 
@@ -750,12 +772,14 @@ def execute(db, task):
     if not remote:push_branch(folder,branch)
     query='pulls?state=all&head='+repo.split('/')[0]+':'+branch+'&base=main'
     prs=api(query, repo)
+    delivery_labels=hub_config.auto_deliver_labels(repo)
     if prs:
         pr=prs[0]
     else:
         body=root/'pr-body.md'
         clean_summary = summary.replace(str(folder) + '/', '').replace(str(folder), '.')
-        review_note='隔离 CPU VM 检查通过，已自动挂载 deliver + autofix 进入交付闭环。' if repo==REPO else 'Codex 独立审查通过。CPU VM 检查通过。'
+        review_note=('隔离 CPU VM 检查通过，已自动挂载 '+' + '.join(delivery_labels)+' 进入交付闭环。'
+                     if delivery_labels else 'Codex 独立审查通过。CPU VM 检查通过。')
         body.write_text(task['goal']+'\n\n验收标准\n'+task['acceptance']+'\n\n执行报告\n'+clean_summary+'\n\n'+review_note, encoding='utf-8')
         pr=create_draft(repo,branch,task['title'],body,query)
     if pr['head']['sha']!=sha or (pr['head']['repo'] or {}).get('full_name')!=repo or pr['base']['ref']!='main' or (pr['state']!='open' and not pr.get('merged_at')):
@@ -765,8 +789,8 @@ def execute(db, task):
     paused_downstream = tasks.apply_plan_impact(db, identity, plan_impact) if plan_impact['level'] == 'major' else []
     if paused_downstream:
         extra['paused_downstream'] = paused_downstream
-    next_step=('本人审查 PR 后 accept，或发送绑定提交的 revise 评论。' if repo==REPO
-               else '在 GitHub 审查草稿 PR，确认后在任务台账点击验收完成。')
+    next_step=('交付流水线自动审查；PR 合入后台账自动转为完成。如需修改，发送绑定提交的 revise 评论。'
+               if delivery_labels else '在 GitHub 审查草稿 PR；合入后台账自动转为完成。')
     if plan_impact['level'] == 'major':
         next_step = (
             f"执行报告标记 major plan_impact（已暂停下游：{', '.join(paused_downstream) or '无'}），"
@@ -827,10 +851,15 @@ def arbitrate_review_with_gemini(task, head, finding_text):
 
 
 def run_queue(db, *, develop_only=False):
-    # An interrupted model/commit/push is never silently rerun.
+    # This process holds worker.lock, so a running task here was orphaned by a killed worker.
+    # It is requeued with a backoff and an audit entry (execute() re-verifies the saved candidate or
+    # the in-scope dirty worktree before any resumed work); once the budget is spent, the owner decides.
     for row in db.execute("SELECT id FROM tasks WHERE state='running' AND (?=0 OR kind='develop')",
                           (develop_only,)).fetchall():
         task=db.execute('SELECT * FROM tasks WHERE id=?',(row['id'],)).fetchone()
+        if tasks.requeue(db,task['id'],'interrupted',receipt_triage.FAILURES['interrupted']):
+            print('中断的任务已自动排回队列：'+task['id'])
+            continue
         diagnosis=receipt_triage.diagnose('interrupted',task_id=task['id'])
         hand_off_failure(db,task,'interrupted',diagnosis)
     context_path=os.environ.get('AGENT_AUTOLOOP_CONTEXT')
@@ -852,6 +881,12 @@ def run_queue(db, *, develop_only=False):
             if develop_only and row and row['kind'] != 'develop':
                 continue
             choice=answer.get('choice')
+            if about.get('action') == 'replan_gate':
+                # choice 0 keeps the downstream paused for a Delta Re-plan; choice 1 keeps the plan.
+                if row and choice == 1:
+                    resumed = tasks.resume_downstream(db, identity, 'Owner card '+str(answer.get('card')))
+                    print('已按原计划恢复下游任务：'+(', '.join(resumed) or '无'))
+                continue
             if row and about.get('attempt') is not None and row['attempts'] != about['attempt']:
                 continue
             if about.get('action') == 'review_repair':
@@ -947,6 +982,12 @@ def run_queue(db, *, develop_only=False):
                 (attempt == 1 and (kind == 'checkout' or (kind == 'review_unavailable' and candidate_head(task) is not None)))
                 or (attempt < 3 and kind == 'review_failed' and repair_authorized(db, task, candidate_head(task)))
             )
+            if not can_retry and kind in AUTO_RESUME_KINDS:
+                after = tasks.requeue(db, task['id'], kind, receipt_triage.FAILURES[kind])
+                if after:
+                    telemetry.step(task, 'requeued')
+                    print(f'{task["title"]}：{receipt_triage.FAILURES[kind]} 已自动排回队列，{after[:16]}Z 后续跑。')
+                    return
             if can_retry and kind=='review_failed' and develop_only:
                 diagnosis={'decision':'retry','summary':f'第 {attempt} 次任务范围内自动修复后复审（最多 2 次）。','source':'开发规则'}
             elif kind in ('claude_limit','codex_review_limit'):
@@ -1032,11 +1073,21 @@ def run_queue(db, *, develop_only=False):
         except ValueError:
             pass  # Optional proposals stay in the ledger unless the owner already opted in.
     if result.get('pr'):
-        receipt('草稿 PR 待审查 · '+task['title'],
-                '改动已通过隔离 CPU 检查。请查看草稿 PR，确认符合验收标准后在任务台账点「验收完成」。\n'+result['pr'],
+        receipt('PR 已提交 · '+task['title'],
+                '改动已通过隔离 CPU 检查。PR 合入后台账会自动转为完成，依赖它的任务随后自动领取。\n'+result['pr'],
                 task['id'])
     else:
         print('任务报告已交到台账。')
+    if result.get('paused_downstream'):
+        impact = result.get('plan_impact') or {}
+        receipt('执行结果影响后续计划 · '+task['title'],
+                f"【仓库】{task['repo']} · 任务 `{task['id']}`\n"
+                f"【发生什么】执行报告标记 major plan_impact：{impact.get('reason') or '未写原因'}\n"
+                f"【已暂停】{', '.join(result['paused_downstream'])}\n"
+                f"【推荐方案】先运行 `python3 tasks.py replan-brief {task['id']}` 做 Delta Re-plan，"
+                '改好下游任务后再恢复；确认原计划仍成立时可直接恢复。',
+                task['id'], ['（推荐）保持暂停，等 Delta Re-plan', '按原计划恢复下游任务'],
+                extra_about={'action': 'replan_gate'}, key='replan-'+task['id'])
 
 if __name__=='__main__':
     if sys.argv[1:] not in ([], ['--develop-only']):
