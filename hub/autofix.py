@@ -383,7 +383,7 @@ def main():
                 shutil.copyfile(archive,remote)
                 test=None
                 for _vm_try in range(1, 13):
-                    test=sp.run([sys.executable, os.path.expanduser('~/agent-ci/bin/vm-ci.py'),'--archive',remote],env=env,capture_output=True,text=True,encoding='utf-8',timeout=720)
+                    test=sp.run([sys.executable, os.path.expanduser('~/agent-ci/bin/vm-ci.py'),'--archive',remote,'--profile',hub_config.vm_profile(REPO)],env=env,capture_output=True,text=True,encoding='utf-8',timeout=720)
                     _busy = bool(test.returncode and not test.stdout.strip() and 'BlockingIOError' in (test.stderr or ''))
                     if _vm_try == 12 or not _busy:
                         break

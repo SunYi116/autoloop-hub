@@ -44,6 +44,8 @@
         "configs/production*.json"
       ],
       "forbidden_files": [],
+      "pinned_files": {},
+      "vm_profile": "",
       "verify_commands": [],
       "memory_doc": "",
       "auto_deliver_labels": ["deliver", "autofix"]

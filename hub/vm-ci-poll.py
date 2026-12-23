@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess as sp
+import sys
 import tempfile
 import urllib.request
 import uuid
@@ -26,6 +27,21 @@ env.update(GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_0='credential.helper',
            GIT_CONFIG_KEY_1='core.hooksPath', GIT_CONFIG_VALUE_1=os.devnull,
            GIT_CONFIG_KEY_2='core.fsmonitor', GIT_CONFIG_VALUE_2='false')
 
+VM_CI = os.path.expanduser('~/agent-ci/bin/vm-ci.py')
+
+def vm_command(archive, repo):
+    """The isolated-VM run for one repository: its own check profile, never the default repo's."""
+    return [sys.executable, VM_CI, '--archive', str(archive), '--profile', hub_config.vm_profile(repo)]
+
+def target_repo(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', default=hub_config.get_default_repo(), help='owner/name; must be in hub-config repos')
+    parser.add_argument('--rerun', type=int, help='rerun the current head of one explicitly selected PR')
+    args = parser.parse_args(argv)
+    if args.repo not in hub_config.get_all_repos():
+        parser.error(f'{args.repo} is not an enabled hub repository')
+    return args
+
 def gh(path, body=None):
     argv = [GH, 'api', f'repos/{REPO}/{path}']
     if body is not None:
@@ -37,10 +53,10 @@ def gh(path, body=None):
 def status(sha, state, text):
     gh('statuses/' + sha, {'state': state, 'context': CONTEXT, 'description': text[:140]})
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--rerun', type=int, help='rerun the current head of one explicitly selected PR')
-    args = parser.parse_args()
+def main(argv=None):
+    global REPO
+    args = target_repo(argv)
+    REPO = args.repo
     prs = gh('pulls?state=open&base=main&per_page=100')
     completed = 0
     for pr in prs:
@@ -73,7 +89,7 @@ def main():
                 run(bare + ['fetch', '--no-tags', f'https://github.com/{REPO}.git', sha])
                 run(bare + ['archive', '--format=tar', '--output=' + str(root / 'source.tar'), sha])
                 shutil.copyfile(root / 'source.tar', remote_file)
-                r = sp.run([sys.executable, os.path.expanduser('~/agent-ci/bin/vm-ci.py'), '--archive', remote_file],
+                r = sp.run(vm_command(remote_file, REPO),
                            env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=720)
                 stdout_lines = [l for l in r.stdout.strip().splitlines() if l.strip()]
                 if not stdout_lines and ('BlockingIOError' in r.stderr or 'fcntl.flock' in r.stderr):
@@ -98,7 +114,7 @@ def main():
             Path(remote_file).unlink(missing_ok=True)
         completed += 1
     if not completed:
-        print('没有新的 PR 提交需要 VM CPU 检查。')
+        print(f'{REPO}：没有新的 PR 提交需要 VM CPU 检查。')
 
 if __name__ == '__main__':
     main()

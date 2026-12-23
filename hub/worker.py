@@ -722,7 +722,7 @@ def execute(db, task):
         command(GIT+['archive','--format=tar','--output='+str(archive),target_sha],folder)
         vm=None
         for attempt in range(1,13):
-            vm=sp.run([sys.executable, str(HOME/'agent-ci/bin/vm-ci.py'),'--archive',str(archive),'--profile',repo.split('/')[1]],capture_output=True,text=True,encoding='utf-8',timeout=720)
+            vm=sp.run([sys.executable, str(HOME/'agent-ci/bin/vm-ci.py'),'--archive',str(archive),'--profile',hub_config.vm_profile(repo)],capture_output=True,text=True,encoding='utf-8',timeout=720)
             (root/f'vm-{task["attempts"]+1}-{attempt}.stderr').write_text(vm.stderr, encoding='utf-8')
             busy=vm.returncode and not vm.stdout.strip() and ('fcntl.flock(lock,' in vm.stderr or 'BlockingIOError:' in vm.stderr)
             if attempt==12 or not busy:
