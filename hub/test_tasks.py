@@ -568,4 +568,49 @@ class TaskTests(unittest.TestCase):
                 for tok in personal_tokens:
                     self.assertNotIn(tok, text, f'personal project token {tok!r} found in {p.relative_to(repo_root)}')
 
+    def test_not_before_gates_claim_until_the_time_passes(self):
+        tasks.add(self.db,dict(id='freeze-eval',title='Final eval',goal='Run once after freeze',acceptance='Archive',
+                               priority=0,not_before='2999-01-03T00:00:00+08:00'))
+        self.add('later',3)
+        # A gated task is skipped, even at higher priority; ungated work still runs.
+        self.assertEqual(tasks.claim(self.db)['id'],'later')
+        tasks.finish(self.db,'later','done',{})
+        self.assertIsNone(tasks.claim(self.db))
+        self.assertEqual(self.db.execute("SELECT not_before FROM tasks WHERE id='freeze-eval'").fetchone()[0],
+                         '2999-01-02T16:00:00+00:00')
+        tasks.set_not_before(self.db,'freeze-eval','2000-01-01T00:00:00Z')
+        self.assertEqual(tasks.claim(self.db)['id'],'freeze-eval')
+        with self.assertRaises(ValueError):tasks.set_not_before(self.db,'freeze-eval',None)  # running: not changed
+
+    def test_not_before_rejects_naive_or_malformed_times(self):
+        for bad in ('2027-01-03T00:00:00','next week',20270103):
+            with self.assertRaises(ValueError):
+                tasks.add(self.db,dict(id='x',title='T',goal='G',acceptance='A',not_before=bad))
+        self.add('y');self.add('y')  # replay without a gate is still idempotent
+        with self.assertRaises(ValueError):
+            tasks.add(self.db,dict(id='y',title='Task',goal='Goal',acceptance='Evidence',not_before='2999-01-01T00:00:00Z'))
+
+    def test_not_before_column_is_added_to_an_existing_queue(self):
+        import sqlite3
+        self.db.close()
+        for suffix in ('','-wal','-shm'):
+            (tasks.ROOT/('tasks.db'+suffix)).unlink(missing_ok=True)
+        old=sqlite3.connect(tasks.ROOT/'tasks.db')
+        old.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, acceptance TEXT NOT NULL, priority INTEGER NOT NULL, dependencies TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, result TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0)")
+        old.execute("INSERT INTO tasks(id,title,goal,acceptance,priority,dependencies,kind,state,created,updated) VALUES('legacy','T','G','A',1,'[]','plan','ready','t','t')")
+        old.commit();old.close()
+        self.db=tasks.connect()
+        self.assertIsNone(self.db.execute("SELECT not_before FROM tasks WHERE id='legacy'").fetchone()[0])
+        self.assertEqual(tasks.claim(self.db)['id'],'legacy')
+
+    def test_transient_github_failures_offer_resume_with_saved_candidate(self):
+        self.add('x');task=tasks.claim(self.db)
+        root=tasks.ROOT/'work'/'x';root.mkdir(parents=True)
+        (root/'candidate.json').write_text(json.dumps({'sha':'a'*40,'repo':task['repo'],'summary':'s','extra':{}}),encoding='utf-8')
+        with patch.object(worker,'receipt') as receipt:
+            worker.hand_off_failure(self.db,task,'github_publish',{'summary':'push failed'})
+        self.assertIn('继续任务',receipt.call_args.args[3][0])
+        row=self.db.execute("SELECT state,result FROM tasks WHERE id='x'").fetchone()
+        self.assertEqual((row['state'],json.loads(row['result'])['head']),('blocked','a'*40))
+
 if __name__=='__main__':unittest.main()

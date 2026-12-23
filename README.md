@@ -251,6 +251,7 @@ remember list
 | `agy-ask [--plan\|--review\|--copy\|--ppt\|--proposal] [--ssh <host>]` | 调用 Gemini / Opus 做规划、评审、润色、PPT 或项目书（单机默认，加 `--ssh` 跨机，`--local` 强制本地） |
 | `codex-worker --mode [review\|debug\|plan\|dev] [--ssh <host>] [--cwd '<dir>']` | 调用 Codex 做分级代码审查（支持 `--xhigh`）、排障、方案审视或独立开发（支持跨机 `--ssh`） |
 | `python3 hub/tasks.py replan-brief <task-id>` | 基于上游 `major` 执行结果生成中性 Delta Brief，供双模型并行增量重规划 |
+| `python3 hub/tasks.py not-before <task-id> <ISO时间\|none>` | 给排队中（ready/blocked）的任务加日期门禁（如代码封板日），到点前不会被领取；任务 JSON 也可直接写 `"not_before": "2027-01-03T00:00:00+08:00"`（必须带时区） |
 | `remember [list\|profile\|project\|update\|delete]` | 维护共享记忆（自动适配单机本机模式 / 多机中台模式） |
 | `python3 ~/.agent-autoloop/bin/sync_agent_rules.py` | 将 `shared-rules.md` 同步到本机已安装的 Claude/Codex/Gemini 规则文件 |
 | `python3 scripts/sanitize_check.py` | 提交前全量校验 Python 语法 + 拦截私网 IP/路径/密钥泄露 |
