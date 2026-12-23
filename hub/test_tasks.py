@@ -138,7 +138,7 @@ class TaskTests(unittest.TestCase):
 
     def test_inline_receipt_replies_to_root_and_deduplicates(self):
         owner={'login':'<your-github>'}
-        row={'pr':17,'id':'inline-21','candidate':'a'*40,'vm':'vm-fixture','summary':'Fixed','url':'https://example.test'}
+        row={'pr':17,'repo':tasks.DEFAULT_REPO,'id':'inline-21','candidate':'a'*40,'vm':'vm-fixture','summary':'Fixed','url':'https://example.test'}
         root={'id':20,'user':owner,'body':'original'}
         request={'id':21,'in_reply_to_id':20,'user':owner,'body':'command'}
         with patch.object(reviews,'pages',return_value=[root,request]),patch.object(reviews,'command') as send:
@@ -158,7 +158,7 @@ class TaskTests(unittest.TestCase):
         receipt={'id':22,'in_reply_to_id':20,'user':owner,'body':'<!-- autoloop-review:inline-20 -->'}
         reply={'id':23,'in_reply_to_id':20,'user':owner,'body':'/autoloop resolve '+head}
         with self.db:
-            self.db.execute('INSERT INTO reviews VALUES(?,?,?,?,?,?,?)',('inline-20',17,'b'*40,'request','url','handled',tasks.now()))
+            self.db.execute('INSERT INTO reviews(id,pr,head,body,url,state,updated,repo) VALUES(?,?,?,?,?,?,?,?)',('inline-20',17,'b'*40,'request','url','handled',tasks.now(),tasks.DEFAULT_REPO))
             self.db.execute('INSERT INTO review_receipts VALUES(?,?,?,?,?)',('inline-20',head,'vm-fixture','summary',1))
         pr={'number':17,'node_id':'pr-node','head':{'sha':head}}
         live={'node':{'headRefOid':head,'state':'OPEN','baseRefName':'main','isCrossRepository':False,
@@ -187,10 +187,11 @@ class TaskTests(unittest.TestCase):
         tasks.claim(self.db)
         tasks.finish(self.db,'x','review',{'pr':url,'head':old})
         with self.db:
-            self.db.execute('INSERT INTO reviews VALUES(?,?,?,?,?,?,?)',('issue-17',17,old,'request',url+'#issuecomment-17','pending',tasks.now()))
+            self.db.execute('INSERT INTO reviews(id,pr,head,body,url,state,updated,repo) VALUES(?,?,?,?,?,?,?,?)',('issue-17',17,old,'request',url+'#issuecomment-17','pending',tasks.now(),tasks.DEFAULT_REPO))
             self.db.execute('INSERT INTO review_receipts(id,candidate,vm,summary) VALUES(?,?,?,?)',('issue-17',candidate,'vm-fixture','修正字段说明'))
         pr={'html_url':url,'head':{'sha':old,'repo':{'full_name':'<your-github>/<your-repo>'}},'base':{'ref':'main'}}
-        def github(path):
+        def github(path,repo):
+            self.assertEqual(repo,tasks.DEFAULT_REPO)
             if path=='pulls/17':return pr
             if path.startswith('compare/'):return {'status':'behind'}
             raise AssertionError(path)

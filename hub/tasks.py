@@ -55,8 +55,33 @@ def connect():
             db.execute('BEGIN IMMEDIATE')
             if not any(row['name'] == 'not_before' for row in db.execute('PRAGMA table_info(tasks)')):
                 db.execute('ALTER TABLE tasks ADD COLUMN not_before TEXT')
+    migrate_reviews_repo(db)
     os.chmod(ROOT/'tasks.db', 0o600)
     return db
+
+REVIEW_URL = re.compile(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues)/\d+')
+
+def review_repo(url):
+    """The repository an owner review row belongs to, read from its GitHub URL."""
+    found = REVIEW_URL.match(url or '')
+    return found[1] if found else hub_config.get_default_repo()
+
+def migrate_reviews_repo(db):
+    """Add reviews.repo so PR numbers from different repositories never share review state.
+
+    Existing rows are backfilled from their own comment URL, not from the process default repo:
+    a per-repo poller may be the first process to open the database after the upgrade.
+    """
+    if any(row['name'] == 'repo' for row in db.execute('PRAGMA table_info(reviews)')):
+        return
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if any(row['name'] == 'repo' for row in db.execute('PRAGMA table_info(reviews)')):
+            return
+        db.execute("ALTER TABLE reviews ADD COLUMN repo TEXT NOT NULL DEFAULT ''")
+        for row in db.execute('SELECT id,url FROM reviews').fetchall():
+            db.execute('UPDATE reviews SET repo=? WHERE id=?', (review_repo(row['url']), row['id']))
+        db.execute('CREATE INDEX IF NOT EXISTS reviews_repo_pr ON reviews(repo,pr)')
 
 def normalize_not_before(value):
     """Return a UTC ISO-8601 time, or None. Naive times are rejected: the queue spans time zones."""

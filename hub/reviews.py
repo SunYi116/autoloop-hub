@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Poll owner review instructions, deduplicate them, and emit bounded repair events."""
+import argparse
 import json
 import os
 import re
@@ -24,20 +25,21 @@ def instruction(item, head):
     if item.get('commit_id') and item['commit_id']!=head and not item.get('in_reply_to_id'):return None
     return text
 
-def pages(path):
+def pages(path, repo=REPO):
     for page in range(1,101):
-        rows=api(path+('&' if '?' in path else '?')+f'per_page=100&page={page}')
+        rows=api(path+('&' if '?' in path else '?')+f'per_page=100&page={page}',repo)
         yield from rows
         if len(rows)<100:return
     raise RuntimeError('Pagination limit reached')
 
 def publish_receipt(row):
     number=row['pr']
+    repo=row['repo']
     marker='<!-- autoloop-review:'+row['id']+' -->'
     body=('已处理审查指令 '+row['url']+'\n\n修复提交 `'+row['candidate']+'`，隔离 CPU 检查通过（'
           +row['vm']+'）。\n\n'+row['summary']+'\n\n'+marker)
     if row['id'].startswith('inline-'):
-        comments=list(pages(f'pulls/{number}/comments'))
+        comments=list(pages(f'pulls/{number}/comments',repo))
         original=next((c for c in comments if 'inline-'+str(c['id'])==row['id']),None)
         if original:
             root=original.get('in_reply_to_id') or original['id']
@@ -46,18 +48,18 @@ def publish_receipt(row):
                 return
             if any(c['id']==root for c in comments):
                 body+='\n\n验收后可在本线程回复 `/autoloop resolve '+row['candidate']+'`。'
-                command([GH,'api','--method','POST',f'repos/{REPO}/pulls/{number}/comments/{root}/replies',
+                command([GH,'api','--method','POST',f'repos/{repo}/pulls/{number}/comments/{root}/replies',
                          '-f','body='+body])
                 return
         body+='\n\n原行内讨论已移除，这里保留处理记录。'
     if any(marker in (item.get('body') or '') and (item.get('user') or {}).get('login')==OWNER
-           for item in pages(f'issues/{number}/comments')):
+           for item in pages(f'issues/{number}/comments',repo)):
         return
     fd, reply_name = tempfile.mkstemp(suffix='.md')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as reply:
             reply.write(body)
-        command([GH,'pr','comment',str(number),'--repo',REPO,'--body-file',reply_name])
+        command([GH,'pr','comment',str(number),'--repo',repo,'--body-file',reply_name])
     finally:
         try:
             os.unlink(reply_name)
@@ -71,12 +73,12 @@ def graphql(query, **values):
             args.extend(['-f',key+'='+value])
     return json.loads(command(args))['data']
 
-def resolve_threads(db, pr, comments):
+def resolve_threads(db, pr, comments, repo=REPO):
     number=pr['number']
     head=pr['head']['sha']
     current_receipts=db.execute('''SELECT r.id FROM reviews r JOIN review_receipts p ON p.id=r.id
-                                  WHERE r.pr=? AND r.id LIKE 'inline-%' AND p.replied=1 AND p.candidate=?''',
-                                (number,head)).fetchall()
+                                  WHERE r.repo=? AND r.pr=? AND r.id LIKE 'inline-%' AND p.replied=1 AND p.candidate=?''',
+                                (repo,number,head)).fetchall()
     if not current_receipts:
         return
     markers={'<!-- autoloop-review:'+r['id']+' -->' for r in current_receipts}
@@ -107,7 +109,7 @@ def resolve_threads(db, pr, comments):
                 continue
             if not thread['isResolved']:
                 if not thread['viewerCanResolve']:break
-                refreshed=api(f'pulls/comments/{item["id"]}')
+                refreshed=api(f'pulls/comments/{item["id"]}',repo)
                 if any(refreshed.get(k)!=item.get(k) for k in ('user','body','in_reply_to_id','pull_request_url')):
                     break
                 resolved=graphql('''mutation($thread:ID!){resolveReviewThread(input:{threadId:$thread}){
@@ -117,23 +119,23 @@ def resolve_threads(db, pr, comments):
                 db.execute('INSERT OR IGNORE INTO resolved_reviews VALUES(?,?,?,?)',(item['id'],number,head,tasks.now()))
             break
 
-def reconcile(db):
+def reconcile(db, repo=REPO):
     rows = db.execute("""SELECT r.*, p.candidate, p.vm, p.summary
                        FROM reviews r JOIN review_receipts p ON p.id=r.id
-                       WHERE p.replied=0""").fetchall()
+                       WHERE p.replied=0 AND r.repo=?""", (repo,)).fetchall()
     for row in rows:
         number = row['pr']
-        pr = api(f'pulls/{number}')
-        if pr['head']['repo'] is None or pr['head']['repo']['full_name'] != REPO or pr['base']['ref'] != 'main':
+        pr = api(f'pulls/{number}', repo)
+        if pr['head']['repo'] is None or pr['head']['repo']['full_name'] != repo or pr['base']['ref'] != 'main':
             continue
         head = pr['head']['sha']
         candidate = row['candidate']
-        if head != candidate and api(f'compare/{candidate}...{head}')['status'] not in ('ahead','identical'):
+        if head != candidate and api(f'compare/{candidate}...{head}', repo)['status'] not in ('ahead','identical'):
             continue
         url = pr['html_url']
         with db:
             db.execute("UPDATE reviews SET state='handled',updated=? WHERE id=?", (tasks.now(), row['id']))
-            for task in db.execute("SELECT id,result FROM tasks WHERE state='review'").fetchall():
+            for task in db.execute("SELECT id,result FROM tasks WHERE state='review' AND repo=?", (repo,)).fetchall():
                 result = json.loads(task['result'])
                 if result.get('pr') != url or result.get('head') not in (row['head'],candidate):
                     continue
@@ -186,56 +188,76 @@ def settle_submitted(db):
         settled.append((task['id'],state))
     return settled
 
-def main():
+def target_repo(argv=None):
+    """The repository this poller run serves. One scheduled rule per repository passes --repo."""
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo',default=REPO,help='owner/name; must be an enabled hub repository')
+    repo=parser.parse_args(argv).repo
+    if repo not in tasks.REPOSITORIES:
+        parser.error(f'{repo} is not an enabled hub repository')
+    return repo
+
+def main(argv=None):
+    repo=target_repo(argv)
     db=tasks.connect()
     try:
-        reconcile(db)
+        poll(db,repo)
+    finally:
+        db.close()
+
+def poll(db, repo):
+    try:
+        reconcile(db,repo)
     except (subprocess.SubprocessError, KeyError, TypeError):
         # A reply failure should not stop intake. The next poll retries the persisted receipt.
         print('审查回执暂待补发。')
-    settle_submitted(db)
-    prs=list(pages('pulls?state=open&base=main'))
+    # Merged-PR settlement already spans every enabled repository; one poller runs it.
+    if repo==tasks.DEFAULT_REPO:
+        settle_submitted(db)
+    prs=list(pages('pulls?state=open&base=main',repo))
     events=[]
     for pr in prs:
-        if (pr['head']['repo'] or {}).get('full_name')!=REPO or (pr['user'] or {}).get('login')!=OWNER:continue
+        if (pr['head']['repo'] or {}).get('full_name')!=repo or (pr['user'] or {}).get('login')!=OWNER:continue
         labels={x['name'] for x in pr['labels']}
         number=pr['number'];head=pr['head']['sha']
         ready={'deliver','autofix'}.issubset(labels)
         can_resolve=db.execute('''SELECT 1 FROM reviews r JOIN review_receipts p ON p.id=r.id
-                                  WHERE r.pr=? AND r.id LIKE 'inline-%' AND p.replied=1 AND p.candidate=?''',
-                               (number,head)).fetchone()
+                                  WHERE r.repo=? AND r.pr=? AND r.id LIKE 'inline-%' AND p.replied=1 AND p.candidate=?''',
+                               (repo,number,head)).fetchone()
         if not ready and not can_resolve:continue
-        inline=list(pages(f'pulls/{number}/comments'))
+        inline=list(pages(f'pulls/{number}/comments',repo))
         if can_resolve:
             try:
-                resolve_threads(db,pr,inline)
+                resolve_threads(db,pr,inline,repo)
             except (subprocess.SubprocessError, KeyError, TypeError):
                 print(f'PR #{number} 的讨论暂未关闭，下一轮再核对。')
         if not ready:continue
         sources=[('issue',f'issues/{number}/comments'),('review',f'pulls/{number}/reviews'),('inline',f'pulls/{number}/comments')]
         for source,path in sources:
-            for item in inline if source=='inline' else pages(path):
+            for item in inline if source=='inline' else pages(path,repo):
                 text=instruction(item,head)
                 if text is None:continue
                 key=f'{source}-{item["id"]}'
                 old=db.execute('SELECT * FROM reviews WHERE id=?',(key,)).fetchone()
                 if old:
+                    if old['repo']!=repo or old['pr']!=number:continue
                     if old['head']!=head or old['body']!=text:continue
                     if old['state']!='pending':continue
                 else:
-                    with db:db.execute('INSERT INTO reviews VALUES(?,?,?,?,?,?,?)',(key,number,head,text,item['html_url'],'pending',tasks.now()))
+                    with db:db.execute('INSERT INTO reviews(id,pr,head,body,url,state,updated,repo) VALUES(?,?,?,?,?,?,?,?)',
+                                       (key,number,head,text,item['html_url'],'pending',tasks.now(),repo))
                 # Verify current PR head immediately before returning the event.
-                current=api(f'pulls/{number}')
+                current=api(f'pulls/{number}',repo)
                 if (current['head']['sha']!=head or current['state']!='open' or current['base']['ref']!='main'
                     or not {'deliver','autofix'}.issubset({x['name'] for x in current['labels']})):continue
                 # Kernel event id is stable. Repeated polling is safe even after a crash.
-                events.append({'id':'owner-review-'+key,'type':'delivery.repair','subject':f'{REPO}#{number}',
+                events.append({'id':'owner-review-'+key,'type':'delivery.repair','subject':f'{repo}#{number}',
                                'summary':f'本人要求处理 PR #{number} 的审查意见',
-                               'detail':json.dumps({'repo':REPO,'number':number,'head':head,'kind':'owner-review',
+                               'detail':json.dumps({'repo':repo,'number':number,'head':head,'kind':'owner-review',
                                                     'findings':[{'title':'本人审查意见','text':text}],
                                                     'ownerComment':{'id':key,'url':item['html_url']}},ensure_ascii=False),
                                'link':item['html_url']})
-    print(f'核对了 {len(prs)} 个 PR，{len(events)} 条本人修订指令。')
+    print(f'{repo}：核对了 {len(prs)} 个 PR，{len(events)} 条本人修订指令。')
     if events:print('```agent-autoloop\n'+json.dumps({'events':events},ensure_ascii=False)+'\n```')
 
 if __name__=='__main__':main()
