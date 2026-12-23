@@ -8,6 +8,8 @@
     "name": "",
     "email": ""
   },
+  "gpu_lease": "locks/gpu.lock",
+  "experiment_runners": {},
   "hub": {
     "remote_ssh": "",
     "dashboard_url": "http://127.0.0.1:13351"

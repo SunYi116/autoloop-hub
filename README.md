@@ -257,6 +257,7 @@ remember list
 | `python3 hub/tasks.py replan-brief <task-id>` | 基于上游 `major` 执行结果生成中性 Delta Brief，供双模型并行增量重规划 |
 | `python3 hub/tasks.py resume-downstream <task-id>` | Delta Re-plan 确认原计划仍成立后，把因该上游 `major` 结果暂停的下游任务一次性放回队列 |
 | `python3 hub/delivery-entry.py poll\|deliver [owner/repo]` | 同一入口服务 `hub-config.json` 里启用的任意仓库（每个仓库各配一条 poll/deliver 规则，无需复制包装脚本）；任务 PR 是否自动挂 `deliver`/`autofix` 由该仓库的 `auto_deliver_labels` 决定，PR 合入后台账自动转 `done` 并放行下游 |
+| `python3 hub/gpu_worker.py` | GPU 实验车道：每 2 分钟一轮，持有 GPU 租约（`gpu_lease`，默认 `locks/gpu.lock`）时一次只跑一个 `kind: experiment` 任务；只领取已有本人 `gpu-lane-*` 批准决定的仓库，并等所有 GPU（`experiments/hosts.json`，见 `configs/gpu-hosts.example.json`）空闲后才开跑；跑法由 `experiment_runners` 指定脚本，结果回执进台账 `review` 等本人决定。与规划/开发共享的单一运行位互不阻塞 |
 | `python3 hub/reviews.py [--repo owner/repo]` | 轮询本人在 PR 上的 `/autoloop revise <40 位 head SHA>` 指令并发出修复事件；每个仓库各配一条定时规则（不带 `--repo` 时为默认仓库，并负责全部仓库的合入后台账结算）。`reviews` 表按 `repo` 区分，不同仓库的同号 PR 互不串线；老数据升级时按评论链接回填 `repo` |
 | `python3 hub/tasks.py not-before <task-id> <ISO时间\|none>` | 给排队中（ready/blocked）的任务加日期门禁（如代码封板日），到点前不会被领取；任务 JSON 也可直接写 `"not_before": "2027-01-03T00:00:00+08:00"`（必须带时区） |
 | `remember [list\|profile\|project\|update\|delete]` | 维护共享记忆（自动适配单机本机模式 / 多机中台模式） |

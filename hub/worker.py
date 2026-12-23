@@ -854,7 +854,7 @@ def run_queue(db, *, develop_only=False):
     # This process holds worker.lock, so a running task here was orphaned by a killed worker.
     # It is requeued with a backoff and an audit entry (execute() re-verifies the saved candidate or
     # the in-scope dirty worktree before any resumed work); once the budget is spent, the owner decides.
-    for row in db.execute("SELECT id FROM tasks WHERE state='running' AND (?=0 OR kind='develop')",
+    for row in db.execute("SELECT id FROM tasks WHERE state='running' AND kind!='experiment' AND (?=0 OR kind='develop')",
                           (develop_only,)).fetchall():
         task=db.execute('SELECT * FROM tasks WHERE id=?',(row['id'],)).fetchone()
         if tasks.requeue(db,task['id'],'interrupted',receipt_triage.FAILURES['interrupted']):

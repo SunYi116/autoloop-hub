@@ -1,0 +1,7 @@
+{
+  "comment": "Copy to ~/.agent-autoloop/experiments/hosts.json. gpu_worker.py waits until every listed GPU shows no compute process before claiming an experiment. 'ssh' is the command prefix to reach that host; use [] for the local machine. Keep real hostnames out of the repository.",
+  "gpus": {
+    "local": {"ssh": []},
+    "remote": {"ssh": ["ssh", "-o", "BatchMode=yes", "<ssh-alias>"]}
+  }
+}

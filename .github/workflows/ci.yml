@@ -39,4 +39,4 @@ jobs:
           PYTHONPATH: hub${{ runner.os == 'Windows' && ';' || ':' }}memory
           AUTOLOOP_GITHUB_OWNER: "<your-github>"
           AUTOLOOP_DEFAULT_REPO: "<your-github>/<your-repo>"
-        run: python -m unittest -v hub/test_tasks.py hub/test_cron_guards.py hub/test_worker_improvements.py hub/test_automation_flow.py hub/test_reviews_multi_repo.py hub/test_delivery_gates.py
+        run: python -m unittest -v hub/test_tasks.py hub/test_cron_guards.py hub/test_worker_improvements.py hub/test_automation_flow.py hub/test_reviews_multi_repo.py hub/test_delivery_gates.py hub/test_gpu_worker.py
