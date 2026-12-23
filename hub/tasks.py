@@ -166,10 +166,9 @@ def claim(db, *, kind=None):
         raise ValueError('Invalid queue kind')
     db.execute('BEGIN IMMEDIATE')
     try:
-        # One task at a time per lane: a running plan task must not stall the develop queue
-        # (or the reverse). The plan and develop workers own their lanes' orphan recovery.
-        if db.execute("SELECT 1 FROM tasks WHERE state='running' AND (? IS NULL OR kind=?)",
-                      (kind, kind)).fetchone():
+        # Plan and develop share one running slot. An orphaned running task never holds it for long:
+        # plan_worker and worker.py recover their own kind's orphans on every run.
+        if db.execute("SELECT 1 FROM tasks WHERE state='running'").fetchone():
             db.commit()
             return None
         candidates = db.execute(

@@ -3,7 +3,7 @@
 
 Each test pins one way a task used to stop moving without telling anyone:
 a transient failure parked without a card, a merged PR left in `review`,
-one lane's orphan freezing the other lane, an outage hold that never cleared,
+an orphaned task holding the shared plan/develop slot, an outage hold that never cleared,
 or downstream work paused with no way to resume it.
 """
 import contextlib
@@ -70,15 +70,17 @@ class AutomationFlowTests(unittest.TestCase):
         with self.db:
             self.db.execute('UPDATE tasks SET result=? WHERE id=?', (json.dumps(result), identity))
 
-    # 1. Lanes: a running plan task must not stall the develop queue, and the reverse.
-    def test_plan_and_develop_lanes_claim_independently(self):
+    # 1. Plan and develop share one running slot by design; an orphaned plan task must not hold it
+    #    forever (plan_worker recovers it), so the develop queue resumes on its own.
+    def test_plan_and_develop_share_one_slot_and_orphans_release_it(self):
         self.add('plan-a', kind='plan')
         self.add('dev-a')
-        self.add('dev-b')
         self.assertEqual(tasks.claim(self.db, kind='plan')['id'], 'plan-a')
+        self.assertIsNone(tasks.claim(self.db, kind='develop'))  # shared slot
+        with patch.object(plan_worker, 'ask'), contextlib.redirect_stdout(io.StringIO()):
+            plan_worker.run_queue(self.db)  # plan_worker holds worker.lock: plan-a is an orphan
+        self.assertNotEqual(self.state('plan-a'), 'running')
         self.assertEqual(tasks.claim(self.db, kind='develop')['id'], 'dev-a')
-        self.assertIsNone(tasks.claim(self.db, kind='develop'))  # still one at a time per lane
-        self.assertIsNone(tasks.claim(self.db))  # the generic claimer still waits for everything
 
     # 2. Transient failures requeue with a growing backoff, then fall back to the owner.
     def test_requeue_backs_off_and_stops_at_the_budget(self):
