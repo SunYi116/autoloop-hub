@@ -20,6 +20,9 @@ ISSUES = {
     'input': '任务资料超过一次规划可处理的长度。请缩小范围。',
 }
 OUTAGES = ('quota', 'login', 'worker')
+# Holds that clear on their own: requeue after this many minutes instead of waiting for a click.
+# 'login' and 'timeout'/'input' still need the owner (re-login, or a smaller brief).
+AUTO_RETRY_MINUTES = {'quota': 60, 'worker': 15, 'format': 0}
 
 
 def ask(task, question, options, reason):
@@ -66,6 +69,7 @@ def apply_answers(db):
             if choice not in (0, 1):
                 continue
             state = 'ready' if choice == 0 else 'cancelled'
+            result.pop('auto_resume', None)  # an owner retry starts a fresh automatic budget
         with db:
             changed = db.execute("UPDATE tasks SET state=?,result=?,updated=? WHERE id=? AND state='blocked' AND attempts=?",
                                  (state, json.dumps(result, ensure_ascii=False), tasks.now(), row['id'], row['attempts'])).rowcount
@@ -148,15 +152,37 @@ def prompt(db, task, answers):
                          'decisions': decisions, 'owner_answers': answers}, ensure_ascii=False))
 
 
+def auto_retry_holds(db):
+    """Requeue plan tasks parked by a self-clearing hold (quota window, offline node, format drift)."""
+    for row in db.execute("SELECT id,result FROM tasks WHERE kind='plan' AND state='blocked'").fetchall():
+        reason = json.loads(row['result'] or '{}').get('hold')
+        if reason in AUTO_RETRY_MINUTES:
+            tasks.requeue(db, row['id'], reason, ISSUES[reason], from_state='blocked',
+                          delay_minutes=AUTO_RETRY_MINUTES[reason])
+
+
+def outage_pending(db):
+    """True while an outage holds the plan lane: a blocked outage, or an outage requeue still backing off."""
+    for row in db.execute("SELECT state,result FROM tasks WHERE kind='plan' AND state IN ('blocked','ready')").fetchall():
+        result = json.loads(row['result'] or '{}')
+        if row['state'] == 'blocked' and result.get('hold') in OUTAGES:
+            return True
+        if (row['state'] == 'ready' and (result.get('auto_resume') or {}).get('kind') in OUTAGES
+                and tasks.not_yet(row)):
+            return True
+    return False
+
+
 def run_queue(db):
     apply_answers(db)
-    interrupted = db.execute("""SELECT t.* FROM tasks t WHERE t.state='running' AND t.kind='plan'
-        AND (SELECT detail FROM history WHERE task=t.id ORDER BY seq DESC LIMIT 1)='Worker claimed plan task'""").fetchone()
+    # plan_worker holds worker.lock, which every claimer shares, so any running plan task is an
+    # orphan, whichever worker claimed it (a generic worker.py run writes a different history line).
+    interrupted = db.execute("SELECT * FROM tasks WHERE state='running' AND kind='plan'").fetchone()
     if interrupted:
         hold(db, interrupted, 'interrupted', json.loads(interrupted['result']))
         return
-    blocked = db.execute("SELECT result FROM tasks WHERE kind='plan' AND state='blocked'").fetchall()
-    if any(json.loads(row['result']).get('hold') in OUTAGES for row in blocked):
+    auto_retry_holds(db)
+    if outage_pending(db):
         print('Gemini 规划暂候恢复，剩余任务继续排队。')
         return
     task = tasks.claim(db, kind='plan')
@@ -167,8 +193,12 @@ def run_queue(db):
     identity = task['id']
     folder = tasks.ROOT/'work'/identity
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    answers = json.loads(task['result']).get('answers', [])
+    previous = json.loads(task['result'] or '{}')
+    answers = previous.get('answers', [])
     result = {'planner': 'gemini', 'answers': answers}
+    if previous.get('auto_resume'):
+        # Keep the automatic-retry budget across holds, so a lasting outage ends at the owner.
+        result['auto_resume'] = previous['auto_resume']
     brief = prompt(db, task, answers)
     if len(brief.encode()) > 90000:
         hold(db, task, 'input', result)

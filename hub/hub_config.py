@@ -88,8 +88,21 @@ def get_repo_policy(repo: str | None = None) -> dict:
     policy.setdefault("forbidden_files", [])
     policy.setdefault("verify_commands", [])
     policy.setdefault("memory_doc", "")
-    policy.setdefault("auto_deliver_labels", ["deliver", "autofix"])
+    policy["auto_deliver_labels"] = auto_deliver_labels(target)
     return policy
+
+
+def auto_deliver_labels(repo: str) -> list[str]:
+    """Labels a task PR opens with, which hand it to the delivery pipeline (review, autofix, merge gate).
+
+    An explicit repos[repo].auto_deliver_labels wins (use [] to keep plain draft PRs). Without one,
+    only the default repository opts in, so adding a repository never starts delivery on its own.
+    """
+    explicit = (load_hub_config().get("repos") or {}).get(repo) or {}
+    if "auto_deliver_labels" in explicit:
+        labels = explicit["auto_deliver_labels"]
+        return [str(x) for x in labels if str(x).strip()] if isinstance(labels, list) else []
+    return ["deliver", "autofix"] if repo == get_default_repo() else []
 
 
 def path_matches(path: str, pattern: str) -> bool:

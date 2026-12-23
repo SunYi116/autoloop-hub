@@ -7,8 +7,9 @@ import subprocess
 import tempfile
 import hub_config
 import tasks
-from worker import api, command, GH, REPO
+from worker import api, command, CheckoutFailure, GH, REPO
 
+PR_URL=re.compile(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)')
 COMMAND=re.compile(r'^/autoloop revise ([a-f0-9]{40})\s*\n([\s\S]+)$')
 RESOLVE=re.compile(r'^/autoloop resolve ([a-f0-9]{40})$')
 OWNER=hub_config.get_owner()
@@ -151,6 +152,40 @@ def reconcile(db):
         with db:
             db.execute('UPDATE review_receipts SET replied=1 WHERE id=?',(row['id'],))
 
+def settle_submitted(db):
+    """A submitted task is complete only after its PR has actually merged, in any enabled repository.
+
+    Dependents wait for `done`, so a merged PR left in `review` stalls the queue behind it.
+    A PR closed without merging moves its task to `blocked`, so the stall is visible.
+    """
+    settled=[]
+    for task in db.execute("SELECT * FROM tasks WHERE state='review'").fetchall():
+        result=json.loads(task['result'] or '{}')
+        match=PR_URL.fullmatch(result.get('pr') or '')
+        if not match or match[1]!=task['repo'] or match[1] not in tasks.REPOSITORIES:
+            continue
+        try:
+            pr=api('pulls/'+match[2],match[1])
+        except (CheckoutFailure, subprocess.SubprocessError, ValueError):
+            print(f'{task["id"]} 的 PR 状态暂时读不到，下一轮再核对。')
+            continue
+        if pr.get('merged_at'):
+            state,error,detail='done','','PR merged: '+str(pr.get('merge_commit_sha'))
+        elif pr.get('state')=='closed':
+            result['next']='PR 已关闭且未合入。误关时重开 PR 再在台账 retry；不再需要时 cancel。'
+            state,error,detail='blocked','PR closed without merging','PR closed without merging: '+result['pr']
+        else:
+            continue
+        with db:
+            changed=db.execute("UPDATE tasks SET state=?,error=?,result=?,updated=? WHERE id=? AND state='review'",
+                               (state,error,json.dumps(result,ensure_ascii=False),tasks.now(),task['id'])).rowcount
+            if not changed:continue
+            db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                       (task['id'],tasks.now(),state,detail))
+        tasks.write_handoff(db,task['id'])
+        settled.append((task['id'],state))
+    return settled
+
 def main():
     db=tasks.connect()
     try:
@@ -158,22 +193,8 @@ def main():
     except (subprocess.SubprocessError, KeyError, TypeError):
         # A reply failure should not stop intake. The next poll retries the persisted receipt.
         print('审查回执暂待补发。')
+    settle_submitted(db)
     prs=list(pages('pulls?state=open&base=main'))
-    # A submitted task is complete only after its PR has actually merged.
-    for task in db.execute("SELECT * FROM tasks WHERE state='review'").fetchall():
-        result=json.loads(task['result'])
-        url=result.get('pr','')
-        match=re.fullmatch(rf'https://github.com/{re.escape(REPO)}/pull/(\d+)',url)
-        if match:
-            pr=api('pulls/'+match[1])
-            if pr.get('merged_at'):
-                with db:
-                    changed=db.execute("UPDATE tasks SET state='done',updated=? WHERE id=? AND state='review'",
-                                       (tasks.now(),task['id'])).rowcount
-                    if not changed:continue
-                    db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
-                               (task['id'],tasks.now(),'done','PR merged: '+pr['merge_commit_sha']))
-                tasks.write_handoff(db,task['id'])
     events=[]
     for pr in prs:
         if (pr['head']['repo'] or {}).get('full_name')!=REPO or (pr['user'] or {}).get('login')!=OWNER:continue
