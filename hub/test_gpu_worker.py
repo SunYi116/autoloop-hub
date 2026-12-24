@@ -132,6 +132,58 @@ class LaneTests(unittest.TestCase):
         self.add('exp', 'experiment', deps=['dev'])
         self.assertEqual(gpu_worker.tick(gpu_check=lambda: [], sleep=lambda s: None), 'idle')
 
+    def test_unset_gpu_lease_fails_loudly(self):
+        with patch.object(gpu_worker, 'LOCK', None), \
+             patch.object(hub_config, 'load_hub_config', return_value={}), \
+             patch.dict('os.environ', {}, clear=False):
+            import os
+            os.environ.pop('AUTOLOOP_GPU_LEASE', None)
+            with self.assertRaises(RuntimeError):
+                gpu_worker.resolve_lock()
+
+    def test_not_before_skips_future_experiment_and_claims_ready_other_repo(self):
+        with self.db:
+            self.db.execute('INSERT INTO decisions VALUES(?,?,?,?,?,?,1)',
+                            ('gpu-lane-r1', tasks.DEFAULT_REPO, 'approved', 'test', None, tasks.now()))
+            self.db.execute('INSERT INTO decisions VALUES(?,?,?,?,?,?,1)',
+                            ('gpu-lane-r2', OTHER_REPO, 'approved', 'test', None, tasks.now()))
+        tasks.add(self.db, dict(
+            id='fleet-future', title='F', goal='G', acceptance='A', kind='experiment',
+            priority=0, repo=tasks.DEFAULT_REPO, spec=SPEC, not_before='2099-01-01T00:00:00+00:00'))
+        tasks.add(self.db, dict(
+            id='vla-ready', title='V', goal='G', acceptance='A', kind='experiment',
+            priority=1, repo=OTHER_REPO, spec=SPEC))
+        cand = gpu_worker.next_candidate(self.db)
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand['id'], 'vla-ready')
+
+    def test_clearing_not_before_on_final_task_requires_owner_decision(self):
+        tasks.add(self.db, dict(
+            id='fleet-heldout-final', title='F', goal='G', acceptance='A', kind='experiment',
+            priority=0, repo=OTHER_REPO, spec=SPEC, not_before='2099-01-01T00:00:00+00:00'))
+        with self.assertRaises(ValueError):
+            tasks.set_not_before(self.db, 'fleet-heldout-final', None)
+        self.approve()
+        self.assertIsNone(tasks.set_not_before(
+            self.db, 'fleet-heldout-final', None, actor='owner', reason='approved early', decision_id='gpu-lane-test'))
+        hist = self.db.execute("SELECT detail FROM history WHERE task='fleet-heldout-final' ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+        self.assertIn('decision=gpu-lane-test', hist)
+        self.assertIn('reason=approved early', hist)
+
+    def test_orphan_recovery_attempts_pid_and_remote_cleanup(self):
+        self.add('exp', 'experiment')
+        tasks.claim(self.db, kind='experiment')
+        folder = gpu_worker.EXPERIMENTS / 'exp'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'runner.pid').write_text('999999', encoding='utf-8')
+        (folder / 'remote_pid.json').write_text(json.dumps({'ssh': [], 'pid': 999999}), encoding='utf-8')
+        with patch.object(gpu_worker, '_kill_pid_group') as kill_local, \
+             patch.object(gpu_worker, '_kill_remote_pid') as kill_remote:
+            gpu_worker.tick(gpu_check=lambda: [], sleep=lambda s: None)
+            kill_local.assert_called_once_with(999999)
+            kill_remote.assert_called_once()
+        self.assertFalse((folder / 'runner.pid').exists())
+
 
 class RunnerConfigTests(unittest.TestCase):
     def test_runners_come_from_hub_config(self):

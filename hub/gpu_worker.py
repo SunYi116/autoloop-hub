@@ -35,9 +35,19 @@ import hub_config  # noqa: E402
 import tasks  # noqa: E402
 
 AUTO = hub_config.ROOT
-LOCK = AUTO / str(hub_config.load_hub_config().get('gpu_lease') or 'locks/gpu.lock')
+LOCK: Path | None = None
 EXPERIMENTS = AUTO / 'experiments'
 HOSTS = EXPERIMENTS / 'hosts.json'
+
+
+def resolve_lock() -> Path:
+    """Return the configured GPU lease path; fail loudly if gpu_lease is unset."""
+    if LOCK is not None:
+        return LOCK
+    raw = os.environ.get('AUTOLOOP_GPU_LEASE') or hub_config.load_hub_config().get('gpu_lease')
+    if not raw or not str(raw).strip():
+        raise RuntimeError('gpu_lease must be configured in hub-config.json (e.g. locks/gpu-3090.lock)')
+    return AUTO / str(raw).strip()
 
 
 def runners() -> dict:
@@ -84,11 +94,66 @@ def gpu_processes() -> list[str] | None:
     return found
 
 
+def _kill_pid_group(pid: int) -> None:
+    """Terminate a lingering runner process group (POSIX) or process."""
+    if pid <= 0:
+        return
+    try:
+        if hasattr(os, 'killpg'):
+            os.killpg(pid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except OSError:
+            return
+        time.sleep(0.2)
+    try:
+        if hasattr(os, 'killpg'):
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _kill_remote_pid(remote_pid_file: Path) -> None:
+    """Terminate a recorded remote GPU process and confirm exit before releasing lease."""
+    if not remote_pid_file.exists():
+        return
+    try:
+        info = json.loads(remote_pid_file.read_text(encoding='utf-8'))
+        ssh = info.get('ssh') or []
+        pid = int(info.get('pid') or 0)
+        if pid > 0:
+            cmd = f'kill -TERM {pid} 2>/dev/null || true; sleep 2; kill -0 {pid} 2>/dev/null && kill -KILL {pid} 2>/dev/null || true'
+            subprocess.run([*ssh, cmd] if ssh else ['sh', '-c', cmd], capture_output=True, text=True, timeout=30)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        remote_pid_file.unlink(missing_ok=True)
+
+
 def recover_orphans(db) -> list[str]:
-    """Only called while holding the lease, so any running experiment has no live runner."""
+    """Only called while holding the lease, so any running experiment has no live worker."""
     ids = [r['id'] for r in db.execute("SELECT id FROM tasks WHERE state='running' AND kind='experiment'")]
     for identity in ids:
-        receipt = EXPERIMENTS / identity / 'receipt.json'
+        folder = EXPERIMENTS / identity
+        pid_file = folder / 'runner.pid'
+        if pid_file.exists():
+            try:
+                _kill_pid_group(int(pid_file.read_text(encoding='utf-8').strip()))
+            except ValueError:
+                pass
+            pid_file.unlink(missing_ok=True)
+        _kill_remote_pid(folder / 'remote_pid.json')
+        receipt = folder / 'receipt.json'
         result = json.loads(receipt.read_text(encoding='utf-8')) if receipt.exists() else {}
         result.setdefault('next', 'Inspect the experiment folder, then retry; finished arms are skipped.')
         tasks.finish(db, identity, 'blocked', result, 'GPU runner exited without a final receipt')
@@ -104,7 +169,7 @@ def next_candidate(db):
         for row in db.execute("SELECT * FROM tasks WHERE state='ready' AND kind='experiment' ORDER BY priority,created,id"):
             deps = [db.execute('SELECT state FROM tasks WHERE id=?', (x,)).fetchone()[0]
                     for x in json.loads(row['dependencies'])]
-            if all(x == 'done' for x in deps) and approved(db, row['repo']):
+            if not tasks.not_yet(row) and all(x == 'done' for x in deps) and approved(db, row['repo']):
                 seen.append(dict(row))
                 break
     finally:
@@ -163,8 +228,9 @@ def run_task(db, task: dict) -> None:
 
 
 def tick(*, gpu_check=gpu_processes, sleep=time.sleep) -> str:
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with LOCK.open('a+b') as lease, closing(tasks.connect()) as db:
+    lock_path = resolve_lock()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open('a+b') as lease, closing(tasks.connect()) as db:
         try:
             hub_config.acquire_lock(lease, blocking=False)
         except BlockingIOError:
