@@ -239,17 +239,30 @@ def claim(db, *, kind=None, accept=None):
         db.rollback()
         raise
 
-def set_not_before(db, identity, when):
-    """Gate a queued task until a date (e.g. a code freeze). Running or finished tasks are not changed."""
+def set_not_before(db, identity, when, *, actor='owner', reason='', decision_id=None):
+    """Gate a queued task until a date (e.g. a code freeze). Running or finished tasks are not changed.
+
+    Clearing not_before on a final task requires an active owner decision_id.
+    """
     gate = normalize_not_before(when)
+    if gate is None and 'final' in identity.lower():
+        if not decision_id:
+            raise ValueError('Clearing not_before on a final task requires an active owner decision_id')
+        row = db.execute("SELECT id FROM decisions WHERE id=? AND active=1", (decision_id,)).fetchone()
+        if row is None:
+            raise ValueError(f'Unknown or inactive owner decision_id: {decision_id}')
     with db:
         changed = db.execute("UPDATE tasks SET not_before=?,updated=? WHERE id=? AND state IN ('ready','blocked')",
                              (gate,now(),identity)).rowcount
         if changed != 1:
             raise ValueError('Only a ready or blocked task can be gated')
+        detail = f'not_before {(gate or "cleared")} by={actor}'
+        if decision_id:
+            detail += f' decision={decision_id}'
+        if reason:
+            detail += f' reason={reason}'
         db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
-                   (identity,now(),db.execute('SELECT state FROM tasks WHERE id=?',(identity,)).fetchone()[0],
-                    'Owner action: not_before '+(gate or 'cleared')))
+                   (identity,now(),db.execute('SELECT state FROM tasks WHERE id=?',(identity,)).fetchone()[0], detail))
     return gate
 
 def finish(db, identity, state, result, error=''):
