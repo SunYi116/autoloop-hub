@@ -119,6 +119,50 @@ class RedlinePinTests(unittest.TestCase):
         self.approved.unlink()
         self.assertIn('缺失', self.pmv.redline_failures(self.mirror, policy)[0])
 
+
+class ReviewLedgerContractTests(unittest.TestCase):
+    """Guard against v1.13.1 review-ledger deadlocks in delivery-autofix.ts and autofix.py."""
+
+    KEPT_HANDLING = re.compile(
+        r'^(?:不改|不修改|不采纳|保留|误报|不成立|不适用|无需|维持|设计如此|有意|接受|不做|暂不|已知|代码不改|说明不改|按既有|按现有)'
+    )
+
+    def test_override_notes_match_upstream_kept_handling_prefix(self):
+        ts_src = (HUB / 'delivery-autofix.ts').read_text(encoding='utf-8')
+        py_src = (HUB / 'autofix.py').read_text(encoding='utf-8')
+
+        m_prefix = re.search(r'KEPT_OVERRIDE_PREFIX\s*=\s*"([^"]+)"', ts_src)
+        self.assertIsNotNone(m_prefix, 'delivery-autofix.ts must define KEPT_OVERRIDE_PREFIX')
+        self.assertRegex(
+            m_prefix.group(1),
+            self.KEPT_HANDLING,
+            'KEPT_OVERRIDE_PREFIX must match upstream review-ledger.ts KEPT_HANDLING regex',
+        )
+        self.assertIn('formatKeptOverrideNote("本人通过中台决定卡确认放行"', ts_src)
+        self.assertIn('formatKeptOverrideNote("Gemini 仲裁放行"', ts_src)
+        # Ensure stale non-KEPT_HANDLING literals do not creep back.
+        self.assertNotIn("owner_note = f'本人通过中台决定卡确认放行", py_src)
+        self.assertNotIn("note = f'Gemini 仲裁放行", py_src)
+        self.assertIn("owner_note = f'不改，原因：本人通过中台决定卡确认放行", py_src)
+        self.assertIn("note = f'不改，原因：Gemini 仲裁放行", py_src)
+
+    def test_delivery_autofix_handles_unfilled_checklist_refusals_without_missing_owner_export(self):
+        ts_src = (HUB / 'delivery-autofix.ts').read_text(encoding='utf-8')
+        self.assertNotRegex(
+            ts_src,
+            r'import\s*\{[^}]*\bOWNER\b[^}]*\}\s*from\s*"\.\./app/plugins/delivery/review-ledger\.ts"',
+            'upstream v1.13.1 review-ledger.ts does not export OWNER',
+        )
+        self.assertIn('"审查清单第"', ts_src)
+        self.assertIn('"审查清单已出"', ts_src)
+        self.assertIn('isUnhandledChecklistRefusal(message)', ts_src)
+        self.assertIn('if (rounds <= 1 && !message.startsWith("连续两轮审查"))', ts_src)
+        self.assertIn('process.argv[2] || process.env.AUTOLOOP_DEFAULT_REPO', ts_src)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
     def test_forbidden_files_still_fail_on_presence(self):
         failures = self.pmv.redline_failures(self.mirror, {'forbidden_files': ['configs/approved.json']})
         self.assertEqual(len(failures), 1)

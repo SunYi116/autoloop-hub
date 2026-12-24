@@ -214,7 +214,7 @@ def main():
             save(ledger,history)
             receipt('本人停止此提交的自动修复，未推送；不会改变新提交的修复授权。');return
         if answer and answer.get('choice')==2 and about and about.get('allow_override'):
-            owner_note = f'本人通过中台决定卡确认放行（head {expected[:12]}）'
+            owner_note = f'不改，原因：本人通过中台决定卡确认放行（head {expected[:12]}）'
             fill_pr_review_ledger(number, owner_note)
             cmd([GH,'api',f'repos/{REPO}/statuses/{expected}','-X','POST',
                  '-f','state=success','-f',f'context=delivery-owner/{number}',
@@ -337,11 +337,15 @@ def main():
                         lines = [ln.strip() for ln in rep.splitlines() if ln.strip()]
                         if lines and 'OVERRIDE_OK' in lines[0].upper():
                             reason_txt = ' '.join(lines[1:])[:110] or 'Gemini 仲裁确认为误报/非阻断'
-                            note = f'Gemini 仲裁放行（head {expected[:12]}）：{reason_txt}'
+                            note = f'不改，原因：Gemini 仲裁放行（head {expected[:12]}）：{reason_txt}'
                             fill_pr_review_ledger(number, note)
                             cmd([GH, 'api', f'repos/{REPO}/statuses/{expected}', '-X', 'POST',
                                  '-f', 'state=success', '-f', f'context=delivery-owner/{number}', '-f', f'description={note[:135]}'])
-                            receipt(f'PR #{number} 修复未改动，经 Gemini 仲裁确认误报/非阻断，已自动放行推进合并：{reason_txt}')
+                            receipt(f'PR #{number} 修复未改动，经 Gemini 仲裁确认误报/非阻断，已自动放行推进合并：{reason_txt}', {'events': [{
+                                'id': f'arbiter-override-{number}-{expected}', 'type': 'pull_request.synchronize', 'subject': f'{REPO}#{number}',
+                                'summary': f'Gemini 仲裁已写入 delivery-owner/{number} 放行状态，重交交付流水线',
+                                'detail': json.dumps({'head': expected, 'ownerOverride': True}),
+                                'link': f'https://github.com/{REPO}/pull/{number}'}]})
                             return
                     except Exception:
                         pass

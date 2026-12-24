@@ -5,7 +5,19 @@ import { join } from "node:path";
 import { createIO } from "../app/plugins/delivery/github.ts";
 import { deliver, DeliveryRefusal, DeliverySuperseded, disableAuto, status, type DeliveryIO } from "../app/plugins/delivery/delivery.ts";
 import { deliveryReceipt, question, receiptBlock, subjectNumber } from "../app/plugins/delivery/input.ts";
-import { ledger, OWNER } from "../app/plugins/delivery/review-ledger.ts";
+import { ledger } from "../app/plugins/delivery/review-ledger.ts";
+
+export const KEPT_OVERRIDE_PREFIX = "不改，原因：";
+const UNHANDLED_PREFIXES = ["审查清单第", "审查清单已出", "连续两轮审查"] as const;
+
+export function isUnhandledChecklistRefusal(message: string): boolean {
+  return UNHANDLED_PREFIXES.some((prefix) => message.startsWith(prefix));
+}
+
+export function formatKeptOverrideNote(label: string, head: string, detail?: string): string {
+  const suffix = detail ? `：${detail}` : "";
+  return `${KEPT_OVERRIDE_PREFIX}${label}（head ${head.slice(0, 12)}）${suffix}`;
+}
 
 function loadHubConfig(): any {
   const root = process.env.AUTOLOOP_HUB_HOME || join(homedir(), ".agent-autoloop");
@@ -16,7 +28,7 @@ function loadHubConfig(): any {
   return {};
 }
 const hubCfg = loadHubConfig();
-const repo: string = process.env.AUTOLOOP_DEFAULT_REPO || hubCfg.default_repo || "<your-github>/<your-repo>";
+const repo: string = process.argv[2] || process.env.AUTOLOOP_DEFAULT_REPO || hubCfg.default_repo || "<your-github>/<your-repo>";
 const repoOwner: string = process.env.AUTOLOOP_GITHUB_OWNER || hubCfg.owner || repo.split("/")[0] || "<your-github>";
 const trustedOwnerId: number = Number(process.env.AUTOLOOP_OWNER_ID || hubCfg.owner_id || 0);
 const repoPolicy: any = (hubCfg.repos && hubCfg.repos[repo]) || {};
@@ -213,7 +225,7 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
           return repaired ?? "当前 PR 未开启 autofix 授权标签，无法自动退回修复；请手动处理。";
         }
         if (lastAnswer.choice === 0) {
-          const ownerNote = `本人通过中台决定卡确认放行（head ${currentPr.head.sha.slice(0, 12)}）`;
+          const ownerNote = formatKeptOverrideNote("本人通过中台决定卡确认放行", currentPr.head.sha);
           const filledBody = fillUnhandledLedger(currentPr.body, ownerNote);
           if (filledBody !== (currentPr.body ?? "").replaceAll("\r\n", "\n")) {
             await guarded.api(`pulls/${number}`, { body: filledBody }, "PATCH");
@@ -243,19 +255,30 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
         title: "隔离 VM CPU 合同检查失败", text: "根据本提交的隔离 VM 检查日志修复。保留既有测试与合同。",
       }], "vm-cpu", error.head, error.run);
       if (output) return output;
-    } else if (error instanceof DeliveryRefusal && message.startsWith(OWNER)) {
+    } else if (error instanceof DeliveryRefusal && isUnhandledChecklistRefusal(message)) {
       if (!affected || affected !== pr.head.sha) {
         return "审查拒绝后 PR 已更新为新提交，旧结论未触发仲裁或放行；等待当前提交重新审查。";
       }
-      const items = extractUnhandledTitles(pr.body, 5);
-      // 自动请 Gemini 仲裁：没必要继续纠缠就直接放行合并；有必要就继续退回自动修审，尽量少打扰本人。
-      const arb = askGeminiArbiter(number, pr.title ?? `PR #${number}`, pr.head.sha, items);
+      const items = extractUnhandledTitles(pr.body, 10);
+      const rounds = ledger(pr.body).rounds.length;
+      if (rounds <= 1 && !message.startsWith("连续两轮审查")) {
+        const repaired = repair(
+          number,
+          pr,
+          items.length ? items : [{ title: "按 PR 正文「Codex 审查」未处理高/中风险条目修复", text: "修复 PR 正文「Codex 审查」中未闭环的高/中风险问题。" }],
+          "review",
+          pr.head.sha,
+        );
+        if (repaired) return repaired;
+      }
+      // 超过首轮或未开启 autofix：自动请 Gemini 仲裁，减少不必要的死锁与人工打扰。
+      const arb = askGeminiArbiter(number, pr.title ?? `PR #${number}`, pr.head.sha, items.slice(0, 5));
       if (arb.verdict === "OVERRIDE_OK") {
         const latestPr = await guarded.api(`pulls/${number}`);
         if (latestPr.head?.sha !== affected) {
           return "仲裁期间 PR 已更新为新提交，放弃放行旧裁决；等待新提交重新审查。";
         }
-        const note = `Gemini 仲裁放行（head ${affected.slice(0, 12)}）：${arb.reason}`;
+        const note = formatKeptOverrideNote("Gemini 仲裁放行", affected, arb.reason);
         const filledBody = fillUnhandledLedger(latestPr.body, note);
         if (filledBody !== (latestPr.body ?? "").replaceAll("\r\n", "\n")) {
           await guarded.api(`pulls/${number}`, { body: filledBody }, "PATCH");
@@ -269,13 +292,13 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
         if (repaired) return `Gemini 仲裁确有必要继续修复（${arb.reason}），已自动退回开发 Agent 续修。\n` + repaired;
       }
       const summaryLines = items.length
-        ? "\n\n当前未闭环挡上线项：\n" + items.map((item) => `- ${item.title}`).join("\n")
+        ? "\n\n当前未闭环高/中风险项：\n" + items.map((item) => `- ${item.title}`).join("\n")
         : "";
       const cardText = `${message}\n\nhead: ${pr.head.sha.slice(0, 12)}\nGemini 仲裁状态：${arb.verdict} (${arb.reason})${summaryLines}`;
-      return `PR #${number} 连续两轮审查仍有挡上线，交由本人拍板\n` + receiptBlock({
+      return `PR #${number} 审查清单未闭环，交由本人拍板\n` + receiptBlock({
         ask: [{
           key: `delivery-stalled-${number}-${pr.head.sha.slice(0, 12)}`,
-          title: `PR #${number} 两轮审查仍有挡上线，请你拍板`,
+          title: `PR #${number} 审查清单未闭环，请你拍板`,
           text: cardText,
           options: [
             "人工放行（回填处理说明并写入 delivery-owner 状态）",
