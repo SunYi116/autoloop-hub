@@ -23,7 +23,25 @@ import hub_config  # noqa: E402
 import shared_memory  # noqa: E402
 
 ROOT = hub_config.ROOT
-REPO = hub_config.get_default_repo()
+
+
+def resolve_target_repo(argv=None, environ=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    env = os.environ if environ is None else environ
+    explicit = (
+        (args[0].strip() if args and not args[0].startswith('-') else '')
+        or env.get('AUTOFIX_REPO', '').strip()
+        or env.get('AUTOLOOP_REPO', '').strip()
+    )
+    if explicit:
+        allowed = set(hub_config.get_all_repos())
+        if allowed and explicit not in allowed:
+            raise ValueError(f'Unknown autofix repository: {explicit}')
+        return explicit
+    return hub_config.get_default_repo()
+
+
+REPO = resolve_target_repo()
 OWNER = hub_config.get_owner()
 GH = hub_config.resolve_cmd('gh', fallback='~/.local/bin/gh')
 GIT_BIN = hub_config.resolve_cmd('git')

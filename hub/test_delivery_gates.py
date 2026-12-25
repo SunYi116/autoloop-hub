@@ -160,6 +160,31 @@ class ReviewLedgerContractTests(unittest.TestCase):
         self.assertIn('process.argv[2] || process.env.AUTOLOOP_DEFAULT_REPO', ts_src)
 
 
+class AutofixMultiRepoTests(unittest.TestCase):
+    """Guard against autofix.py ignoring AUTOFIX_REPO / AUTOLOOP_REPO / CLI repo overrides."""
+
+    def test_resolve_target_repo_honors_env_and_cli_for_enabled_repos(self):
+        autofix = load('autofix_under_test', 'autofix.py')
+        enabled = ['a/one', 'example-org/second-repo']
+        with patch.object(hub_config, 'get_all_repos', return_value=enabled), \
+             patch.object(hub_config, 'get_default_repo', return_value='a/one'):
+            self.assertEqual(autofix.resolve_target_repo([], {}), 'a/one')
+            self.assertEqual(
+                autofix.resolve_target_repo([], {'AUTOFIX_REPO': 'example-org/second-repo'}),
+                'example-org/second-repo',
+            )
+            self.assertEqual(
+                autofix.resolve_target_repo([], {'AUTOLOOP_REPO': 'example-org/second-repo'}),
+                'example-org/second-repo',
+            )
+            self.assertEqual(
+                autofix.resolve_target_repo(['example-org/second-repo'], {}),
+                'example-org/second-repo',
+            )
+            with self.assertRaises(ValueError):
+                autofix.resolve_target_repo([], {'AUTOFIX_REPO': 'someone/unconfigured'})
+
+
 if __name__ == '__main__':
     unittest.main()
 
