@@ -14,8 +14,13 @@ import time
 import urllib.request
 import uuid
 
-import hub_config
-import shared_memory
+_SELF_DIR = Path(__file__).resolve().parent
+for _candidate in (_SELF_DIR, _SELF_DIR.parent / 'memory'):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+import hub_config  # noqa: E402
+import shared_memory  # noqa: E402
 
 ROOT = hub_config.ROOT
 REPO = hub_config.get_default_repo()

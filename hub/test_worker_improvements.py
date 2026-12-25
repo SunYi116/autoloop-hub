@@ -106,5 +106,30 @@ class TestWorkerImprovements(unittest.TestCase):
                 worker.checkout("o/r", "https://github.com/o/r.git", Path("repo"))
             self.assertEqual(once.call_count, 1)
 
+    def test_autofix_imports_standalone_without_pythonpath(self) -> None:
+        import os
+        import subprocess as sp
+        repo_root = Path(__file__).resolve().parent.parent
+        autofix_path = repo_root / "hub" / "autofix.py"
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        res = sp.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import importlib.util; "
+                    f"s=importlib.util.spec_from_file_location('autofix_standalone', {str(autofix_path)!r}); "
+                    "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                    "assert hasattr(m, 'repair_folder') and hasattr(m, 'AUTOFIX_MODEL')"
+                ),
+            ],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"standalone autofix import failed: {res.stderr}")
+        setup_src = (repo_root / "scripts" / "setup.py").read_text(encoding="utf-8")
+        self.assertIn("hub_config.py", setup_src)
+
 if __name__ == "__main__":
     unittest.main()
