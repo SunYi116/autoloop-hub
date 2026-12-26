@@ -177,6 +177,29 @@ def repair_folder(root: Path, repo: str, number: int) -> Path:
     return namespaced
 
 
+def recover_dirty_checkout(checkout, folder, expected):
+    """Archive uncommitted diff and reset when an earlier autofix attempt crashed on the same head."""
+    if not cmd(GIT + ['status', '--porcelain'], checkout):
+        return False
+    cur_head = cmd(GIT + ['rev-parse', 'HEAD'], checkout)
+    if cur_head != expected:
+        return None
+    diff_text = ''
+    try:
+        diff_text = cmd(GIT + ['diff', 'HEAD'], checkout)
+    except Exception:
+        pass
+    if diff_text:
+        backup = folder / f'abandoned-{expected[:12]}-{int(time.time())}.patch'
+        try:
+            backup.write_text(diff_text, encoding='utf-8')
+        except Exception:
+            pass
+    cmd(GIT + ['reset', '--hard', expected], checkout)
+    cmd(GIT + ['clean', '-fd'], checkout)
+    return True
+
+
 def wait_owner(number,why,allow_extra=False):
     pending=json.loads((repair_folder(ROOT, REPO, number)/'request.json').read_text(encoding='utf-8'))
     if pending.get('ownerComment'):
@@ -271,7 +294,9 @@ def main():
             cmd(GIT+['fetch','--no-tags','origin',expected,'main'],checkout)
             cmd(GIT+['checkout','--detach',expected],checkout)
         elif cmd(GIT+['status','--porcelain'],checkout):
-            wait_owner(number,'上一次修复目录有未提交改动，已保留现场，未自动覆盖。');return
+            recovered = recover_dirty_checkout(checkout, folder, expected)
+            if recovered is None:
+                wait_owner(number,'上一次修复目录处于非预期提交且有未提交改动，已保留现场，未自动覆盖。');return
         owner_comment=request.get('ownerComment') if request.get('kind')=='owner-review' else None
         if owner_comment:
             import reviews
