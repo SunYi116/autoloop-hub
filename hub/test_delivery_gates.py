@@ -184,6 +184,39 @@ class AutofixMultiRepoTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 autofix.resolve_target_repo([], {'AUTOFIX_REPO': 'someone/unconfigured'})
 
+    def test_get_git_author_falls_back_to_owner_noreply_when_unconfigured(self):
+        cfg = {'owner': 'example-user', 'owner_id': 424242}
+        fake_missing = type('R', (), {'returncode': 1, 'stdout': ''})()
+        with patch.object(hub_config, 'load_hub_config', return_value=cfg), \
+             patch.dict('os.environ', {}, clear=True), \
+             patch.object(hub_config.subprocess, 'run', return_value=fake_missing):
+            name, email = hub_config.get_git_author()
+            self.assertEqual(name, 'example-user')
+            self.assertEqual(email, '424242+example-user@users.noreply.github.com')
+
+    def test_recover_dirty_checkout_archives_patch_and_resets_same_head(self):
+        import subprocess as sp
+        autofix = load('autofix_dirty_test', 'autofix.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            checkout = folder / 'head-abc'
+            checkout.mkdir()
+            env_git = ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
+            sp.run(env_git + ['init'], cwd=checkout, check=True, capture_output=True)
+            (checkout / 'a.txt').write_text('v1\n', encoding='utf-8')
+            sp.run(env_git + ['add', 'a.txt'], cwd=checkout, check=True, capture_output=True)
+            sp.run(env_git + ['commit', '-m', 'init'], cwd=checkout, check=True, capture_output=True)
+            expected = sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
+            (checkout / 'a.txt').write_text('v2 dirty\n', encoding='utf-8')
+            (checkout / 'untracked.tmp').write_text('junk\n', encoding='utf-8')
+
+            self.assertTrue(autofix.recover_dirty_checkout(checkout, folder, expected))
+            self.assertEqual((checkout / 'a.txt').read_text(encoding='utf-8'), 'v1\n')
+            self.assertFalse((checkout / 'untracked.tmp').exists())
+            patches = list(folder.glob('abandoned-*.patch'))
+            self.assertEqual(len(patches), 1)
+            self.assertIn('v2 dirty', patches[0].read_text(encoding='utf-8'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -144,8 +144,28 @@ def path_allowed(repo: str, path: str) -> bool:
 def get_git_author() -> tuple[str, str]:
     cfg = load_hub_config()
     author = cfg.get("git_author") or {}
-    name = os.environ.get("AUTOLOOP_GIT_NAME") or author.get("name") or ""
-    email = os.environ.get("AUTOLOOP_GIT_EMAIL") or author.get("email") or ""
+    name = (os.environ.get("AUTOLOOP_GIT_NAME") or author.get("name") or "").strip()
+    email = (os.environ.get("AUTOLOOP_GIT_EMAIL") or author.get("email") or "").strip()
+    if not name or not email:
+        try:
+            if not name:
+                r = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True, timeout=5)
+                if r.returncode == 0 and r.stdout.strip():
+                    name = r.stdout.strip()
+            if not email:
+                r = subprocess.run(["git", "config", "--global", "user.email"], capture_output=True, text=True, timeout=5)
+                if r.returncode == 0 and r.stdout.strip():
+                    email = r.stdout.strip()
+        except Exception:
+            pass
+    if not name or not email:
+        owner = get_owner()
+        owner_id = get_owner_id()
+        if owner and not owner.startswith("<"):
+            if not name:
+                name = owner
+            if not email:
+                email = f"{owner_id}+{owner}@users.noreply.github.com" if owner_id > 0 else f"{owner}@users.noreply.github.com"
     return name, email
 
 
