@@ -87,15 +87,24 @@ def sanitize_attachment_name(raw_name: str, fallback: str = "attachment.bin") ->
 
 
 def parse_feishu_message_event(event: dict) -> dict | None:
-    """Normalize a Feishu `im.message.receive_v1` event payload into a clean internal dict."""
+    """Normalize a Feishu `im.message.receive_v1` event payload (raw webhook OR flat `lark-cli` schema)."""
     if not isinstance(event, dict):
         return None
     body = event.get("event") if isinstance(event.get("event"), dict) else event
     sender = body.get("sender") if isinstance(body.get("sender"), dict) else {}
+    sender_type = str(body.get("sender_type") or sender.get("sender_type") or "").strip().lower()
+    if sender_type == "bot":
+        return None
     sender_id_obj = sender.get("sender_id") if isinstance(sender.get("sender_id"), dict) else {}
-    sender_open_id = str(sender_id_obj.get("open_id") or body.get("sender_open_id") or "").strip()
+    flat_sender_id = body.get("sender_id") if isinstance(body.get("sender_id"), str) else ""
+    sender_open_id = str(
+        sender_id_obj.get("open_id")
+        or body.get("sender_open_id")
+        or flat_sender_id
+        or ""
+    ).strip()
     msg = body.get("message") if isinstance(body.get("message"), dict) else body
-    message_id = str(msg.get("message_id") or "").strip()
+    message_id = str(msg.get("message_id") or msg.get("id") or "").strip()
     chat_id = str(msg.get("chat_id") or sender_open_id or "default").strip()
     msg_type = str(msg.get("message_type") or msg.get("msg_type") or "text").strip().lower()
     raw_content = msg.get("content")
@@ -222,16 +231,17 @@ def save_inbound_attachment(
     if download_fn is not None:
         download_fn(message_id, attachment["file_key"], attachment["kind"], dest_path)
     else:
-        lark_bin = os.path.expanduser(str(cfg.get("lark_bin") or "~/.local/bin/lark-cli-ops"))
+        lark_bin = os.path.expanduser(str(cfg.get("lark_bin") or "~/.local/bin/lark-cli"))
         subprocess.run(
             [
-                lark_bin, "im", "message", "resource", "get",
+                lark_bin, "im", "+messages-resources-download",
                 "--message-id", message_id,
                 "--file-key", str(attachment["file_key"]),
                 "--type", str(attachment["kind"]),
-                "--output", str(dest_path),
+                "--output", dest_path.name,
                 "--as", "bot",
             ],
+            cwd=str(dest_dir),
             capture_output=True, text=True, timeout=60, check=True,
             **hub_config.subprocess_kwargs(),
         )
@@ -488,20 +498,38 @@ def handle_inbound_event(
     }
 
 
-def _send_feishu_reply(message_id: str, chat_id: str, reply_text: str, cfg: dict) -> None:
-    lark_bin = os.path.expanduser(str(cfg.get("lark_bin") or "~/.local/bin/lark-cli-ops"))
-    payload = json.dumps({"text": reply_text}, ensure_ascii=False)
-    subprocess.run(
+def _send_feishu_reply(message_id: str, chat_id: str, reply_text: str, cfg: dict, *, runner=None) -> bool:
+    lark_bin = os.path.expanduser(str(cfg.get("lark_bin") or "~/.local/bin/lark-cli"))
+    run_fn = runner or subprocess.run
+    res = run_fn(
         [
-            lark_bin, "im", "message", "reply",
+            lark_bin, "im", "+messages-reply",
             "--message-id", message_id,
-            "--msg-type", "text",
-            "--content", payload,
+            "--text", reply_text,
             "--as", "bot",
         ],
         capture_output=True, text=True, timeout=30, check=False,
         **hub_config.subprocess_kwargs(),
     )
+    if res.returncode == 0:
+        return True
+    if chat_id and chat_id.startswith("oc_"):
+        res2 = run_fn(
+            [
+                lark_bin, "im", "+messages-send",
+                "--chat-id", chat_id,
+                "--text", reply_text,
+                "--as", "bot",
+            ],
+            capture_output=True, text=True, timeout=30, check=False,
+            **hub_config.subprocess_kwargs(),
+        )
+        if res2.returncode == 0:
+            return True
+        print(f"[feishu_ops_chat] reply+send failed: {(res2.stderr or res2.stdout).strip()[:200]}", flush=True)
+        return False
+    print(f"[feishu_ops_chat] reply failed: {(res.stderr or res.stdout).strip()[:200]}", flush=True)
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -519,17 +547,18 @@ def main(argv: list[str] | None = None) -> int:
             ev = json.loads(Path(args.once_json).read_text(encoding="utf-8"))
             with closing(tasks.connect()) as db:
                 res = handle_inbound_event(db, target_root, ev, cfg=fcfg)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
             return 0
         if not fcfg.get("enabled"):
-            print("[feishu_ops_chat] disabled in hub-config.json (set feishu_chat.enabled=true)")
+            print("[feishu_ops_chat] disabled in hub-config.json (set feishu_chat.enabled=true)", flush=True)
             return 0
-        lark_bin = os.path.expanduser(str(fcfg.get("lark_bin") or "~/.local/bin/lark-cli-ops"))
+        lark_bin = os.path.expanduser(str(fcfg.get("lark_bin") or "~/.local/bin/lark-cli"))
+        print(f"[feishu_ops_chat] starting listener via {lark_bin}", flush=True)
         proc = subprocess.Popen(
             [lark_bin, "event", "consume", "im.message.receive_v1", "--as", "bot"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=sys.stderr,
             text=True,
             encoding="utf-8",
             **hub_config.subprocess_kwargs(),
@@ -543,11 +572,18 @@ def main(argv: list[str] | None = None) -> int:
                 ev = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            with closing(tasks.connect()) as db:
-                res = handle_inbound_event(db, target_root, ev, cfg=fcfg)
-            parsed = parse_feishu_message_event(ev)
-            if parsed and res.get("reply"):
-                _send_feishu_reply(parsed["message_id"], parsed["chat_id"], res["reply"], fcfg)
+            try:
+                with closing(tasks.connect()) as db:
+                    res = handle_inbound_event(db, target_root, ev, cfg=fcfg)
+                parsed = parse_feishu_message_event(ev)
+                print(
+                    f"[feishu_ops_chat] event status={res.get('status')} msg={(parsed or {}).get('message_id', '')}",
+                    flush=True,
+                )
+                if parsed and res.get("reply"):
+                    _send_feishu_reply(parsed["message_id"], parsed["chat_id"], res["reply"], fcfg)
+            except Exception as exc:
+                print(f"[feishu_ops_chat] error handling event: {exc}", flush=True)
     finally:
         tasks.ROOT = old_tasks_root
     return 0
