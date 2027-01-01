@@ -38,6 +38,9 @@ import time
 
 HUB_ROOT = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (Path.home() / ".agent-autoloop"))
 SAFE_DEPLOY_PREFIXES = ("hub/", "scripts/", "configs/", "docs/", "README.md", "AGENTS.md")
+# Non-hub auxiliary folders that are ignored during hub bin/ hot-deploy (never copied, never block hub/).
+# High-risk directories such as `.github/` and `ops/` remain strictly blocked.
+IGNORED_NON_HUB_PREFIXES = ("collab/", "skills/", "dashboard/", "optional/", "apps/")
 DEPLOY_SCRIPT_NAMES = ("patch_delivery_dynamic_model.py", "safe_deploy_hub.py")
 CANARY_TESTS = (
     "hub/test_watchdog.py",
@@ -49,11 +52,23 @@ CANARY_TESTS = (
 MAX_BACKUPS = 10
 
 
+def split_deploy_diff(changed_files: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Classify changed files into (hub_deployable, ignored_non_hub, disallowed)."""
+    hub_files: list[str] = []
+    ignored: list[str] = []
+    disallowed: list[str] = []
+    for f in changed_files:
+        if any(f == p or f.startswith(p) for p in SAFE_DEPLOY_PREFIXES):
+            hub_files.append(f)
+        elif any(f == p or f.startswith(p) for p in IGNORED_NON_HUB_PREFIXES):
+            ignored.append(f)
+        else:
+            disallowed.append(f)
+    return hub_files, ignored, disallowed
+
+
 def is_safe_diff(changed_files: list[str]) -> tuple[bool, list[str]]:
-    disallowed = [
-        f for f in changed_files
-        if not any(f == p or f.startswith(p) for p in SAFE_DEPLOY_PREFIXES)
-    ]
+    _, _, disallowed = split_deploy_diff(changed_files)
     return (len(disallowed) == 0), disallowed
 
 
@@ -205,6 +220,7 @@ def safe_deploy(
     sha_file = bin_dir / "deployed_sha.txt"
     prev_sha = sha_file.read_text(encoding="utf-8").strip() if sha_file.exists() else ""
 
+    ignored_non_hub: list[str] = []
     if not skip_git_fetch:
         subprocess.run(["git", "-C", str(repo_dir), "fetch", "origin", "main", "--quiet"], check=True, timeout=60)
         target_sha = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "origin/main"], text=True).strip()
@@ -217,9 +233,16 @@ def safe_deploy(
             )
             if r_diff.returncode == 0:
                 changed = [ln.strip() for ln in r_diff.stdout.splitlines() if ln.strip()]
-                ok_diff, bad = is_safe_diff(changed)
-                if not ok_diff:
+                hub_files, ignored_non_hub, bad = split_deploy_diff(changed)
+                if bad:
                     return {"status": "rejected_unsafe_paths", "sha": target_sha, "disallowed": bad}
+                if not hub_files and ignored_non_hub:
+                    return {
+                        "status": "skipped_non_hub_only",
+                        "sha": target_sha,
+                        "ignored_non_hub": ignored_non_hub,
+                        "hint": "Only non-hub files changed; run scripts/setup.py to sync collab/ or skills/.",
+                    }
         if not dry_run:
             subprocess.run(["git", "-C", str(repo_dir), "checkout", "main", "--quiet"], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "merge", "--ff-only", "origin/main", "--quiet"], check=True)
@@ -267,6 +290,7 @@ def safe_deploy(
         "prev_sha": prev_sha,
         "sha": target_sha,
         "deployed_count": len(deployed),
+        "ignored_non_hub": ignored_non_hub,
         "snapshot": str(snap),
     }
 
@@ -291,7 +315,7 @@ def main(argv: list[str]) -> int:
 
     result = safe_deploy(args.repo_dir.expanduser(), args.hub_root.expanduser(), dry_run=args.dry_run, skip_git_fetch=args.skip_fetch)
     print(json.dumps(result, ensure_ascii=False))
-    return 0 if result["status"] in ("noop", "deployed", "dry_run_ok") else 1
+    return 0 if result["status"] in ("noop", "deployed", "dry_run_ok", "skipped_non_hub_only") else 1
 
 
 if __name__ == "__main__":

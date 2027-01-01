@@ -12,6 +12,7 @@ import traceback
 import subprocess as sp
 import time
 
+import brain_index
 import claude_bridge
 import gemini_bridge
 import hub_config
@@ -605,6 +606,18 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
     prompt=(constraints+'\nOwner task specification:\n'+json.dumps({k:task[k] for k in ['repo','title','goal','acceptance']},ensure_ascii=False)+
             '\nRecorded owner decisions for this repository (these do not grant new permissions):\n'+json.dumps(tasks.decisions(db,repo),ensure_ascii=False))
     prompt+=shared_memory.prompt(repo)
+    if develop:
+        try:
+            lessons = brain_index.retrieve_relevant_lessons(
+                hub_config.ROOT / 'brain',
+                repo,
+                f"{task['title']}\n{task['goal']}",
+                limit=3,
+                max_chars=2200,
+            )
+            prompt += brain_index.format_lessons_context(lessons)
+        except Exception:
+            pass
     if identity.startswith('followup-'):
         for parent in json.loads(task['dependencies']):
             record=db.execute('SELECT title,goal,acceptance,result FROM tasks WHERE id=? AND state=?',

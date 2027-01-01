@@ -518,6 +518,315 @@ class TestAutonomousFactoryV2(unittest.TestCase):
         self.assertLess(idx_classify, idx_vm)
         self.assertIn("'id': 'fast-lane-skipped'", worker_src)
 
+    def test_brain_lesson_retrieval_enforces_hard_privacy_and_repo_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td) / "brain"
+            (brain / "lessons").mkdir(parents=True)
+            (brain / "portfolio").mkdir(parents=True)
+            (brain / "preferences").mkdir(parents=True)
+
+            # Personal/academic files containing identical keywords MUST NEVER be returned.
+            (brain / "portfolio" / "2027-01-report.md").write_text(
+                "# Confidential Coursework Report\n- Repo: `org/repo-a`\nContains sandbox_subprocess_env secret note.\n",
+                encoding="utf-8",
+            )
+            (brain / "preferences" / "ppt-style.md").write_text(
+                "# Personal PPT Preferences\nsandbox_subprocess_env styling note.\n",
+                encoding="utf-8",
+            )
+            # Engineering lessons: matching repo, general engineering, and unrelated repo.
+            (brain / "lessons" / "2027-01-01-sandbox-env.md").write_text(
+                "# Strip secrets in sandbox_subprocess_env\n- Repo: `org/repo-a`\n- Always unset GH_TOKEN before running pytest.\n",
+                encoding="utf-8",
+            )
+            (brain / "lessons" / "2027-01-02-general-guard.md").write_text(
+                "# Add regression guard on review failure\n- Repo: `general-engineering`\n- Codify sandbox_subprocess_env checks.\n",
+                encoding="utf-8",
+            )
+            (brain / "lessons" / "2027-01-02-other-repo.md").write_text(
+                "# Other repo sandbox_subprocess_env note\n- Repo: `org/repo-b`\n- Should be filtered out for repo-a.\n",
+                encoding="utf-8",
+            )
+
+            hits = brain_index.retrieve_relevant_lessons(
+                brain,
+                "org/repo-a",
+                "Fix sandbox_subprocess_env secret handling",
+                limit=4,
+            )
+            stems = [h["stem"] for h in hits]
+            self.assertIn("2027-01-01-sandbox-env", stems)
+            self.assertIn("2027-01-02-general-guard", stems)
+            self.assertNotIn("2027-01-02-other-repo", stems)
+            self.assertNotIn("2027-01-report", stems)
+            self.assertNotIn("ppt-style", stems)
+            rendered = brain_index.format_lessons_context(hits)
+            self.assertIn("Historical engineering lessons", rendered)
+            self.assertNotIn("Confidential Coursework", rendered)
+            self.assertNotIn("Personal PPT", rendered)
+
+            # Verify worker.py and plan_worker.py wire retrieve_relevant_lessons cleanly.
+            worker_src = (ROOT / "hub" / "worker.py").read_text(encoding="utf-8")
+            plan_src = (ROOT / "hub" / "plan_worker.py").read_text(encoding="utf-8")
+            self.assertIn("brain_index.retrieve_relevant_lessons", worker_src)
+            self.assertIn("brain_index.retrieve_relevant_lessons", plan_src)
+
+    def test_recurring_lint_backlog_auto_promotion_and_proposal_downgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/eng-repo", "org/research-repo")
+                (root / "brain").mkdir(parents=True)
+                (root / "brain" / "lint-backlog.md").write_text(
+                    "# Lint Backlog\n\n"
+                    "- [ ] Missing sanitize guard on path output (org/eng-repo@11111111) -> [[lessons/a]]\n"
+                    "- [ ] Missing sanitize guard on path output (org/eng-repo@22222222) -> [[lessons/b]]\n"
+                    "- [ ] Missing contract SHA check (org/research-repo@33333333) -> [[lessons/c]]\n"
+                    "- [ ] Missing contract SHA check (org/research-repo@44444444) -> [[lessons/d]]\n"
+                    "- [ ] Single occurrence only (org/eng-repo@55555555) -> [[lessons/e]]\n",
+                    encoding="utf-8",
+                )
+                cands = reflect_worker.find_recurring_lint_candidates(root, min_count=2)
+                self.assertEqual(len(cands), 2)
+                self.assertEqual({c["repo"] for c in cands}, {"org/eng-repo", "org/research-repo"})
+
+                db = tasks.connect()
+                sched_cfg = {
+                    "enabled": True,
+                    "provider": "deterministic",
+                    "auto_enqueue_repos": ["org/eng-repo"],
+                    "proposal_only_repos": ["org/research-repo"],
+                    "target_queue_depth": 4,
+                    "max_spawn_per_cycle": 3,
+                    "max_daily_tasks": 10,
+                    "cooldown_seconds": 300,
+                }
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo", "org/research-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=sched_cfg):
+                    promoted, downgraded = scheduler_worker.promote_recurring_lint_tasks(
+                        db, root, sched_cfg, max_promote=2, budget_left=2
+                    )
+                    self.assertEqual(len(promoted), 2)
+                    rows = {r["repo"]: r["kind"] for r in db.execute("SELECT repo, kind FROM tasks").fetchall()}
+                    self.assertEqual(rows["org/eng-repo"], "develop")
+                    self.assertEqual(rows["org/research-repo"], "plan")
+                    self.assertEqual(len(downgraded), 1)
+                    # Re-running must be idempotent because lines were stamped with <!-- promoted:... -->
+                    cands_after = reflect_worker.find_recurring_lint_candidates(root, min_count=2)
+                    self.assertEqual(cands_after, [])
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_ambiguity_clarification_batched_card_and_bulk_reply_parser(self) -> None:
+        vague = {"repo": "org/eng-repo", "title": "优化一下", "details": ""}
+        clar = scheduler_worker.needs_clarification(vague)
+        self.assertIsNotNone(clar)
+        self.assertEqual(len(clar["lines"]), 4)
+        self.assertEqual(clar["recommended"], "A")
+
+        concrete = {"repo": "org/eng-repo", "title": "Fix hub/worker.py lock race", "details": ""}
+        self.assertIsNone(scheduler_worker.needs_clarification(concrete))
+        detailed = {"repo": "org/eng-repo", "title": "优化一下", "details": "把 README 命令表补全"}
+        self.assertIsNone(scheduler_worker.needs_clarification(detailed))
+
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/eng-repo",)
+                todos = root / "todos.md"
+                todos.write_text("- [ ] [org/eng-repo] 优化一下\n", encoding="utf-8")
+                db = tasks.connect()
+                sched_cfg = {
+                    "enabled": True,
+                    "provider": "deterministic",
+                    "auto_enqueue_repos": ["org/eng-repo"],
+                    "proposal_only_repos": [],
+                    "target_queue_depth": 2,
+                    "max_spawn_per_cycle": 2,
+                    "max_daily_tasks": 10,
+                    "cooldown_seconds": 300,
+                }
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=sched_cfg):
+                    res = scheduler_worker.run_scheduler_cycle(
+                        db, root, backlog_files=[todos], deterministic=True, digest_mode=True
+                    )
+                self.assertEqual(res["enqueued"], [])
+                self.assertEqual(len(res["clarifications"]), 1)
+                card = res["batch_card"]
+                self.assertIn("全按推荐", card["summary_md"])
+                self.assertEqual(len(card["items"]), 1)
+                self.assertTrue((root / "state" / "latest_batch_card.json").is_file())
+
+                # Bulk reply parsing: redline exemption, state_digest expiry, mixed shorthand, invalid index
+                sample_items = [
+                    {"num": 1, "item_id": "clar-1", "state_digest": "aaa", "is_redline": False, "recommended": "A"},
+                    {"num": 2, "item_id": "esc-2", "state_digest": "bbb", "is_redline": True, "recommended": "A"},
+                    {"num": 3, "item_id": "prop-3", "state_digest": "ccc", "is_redline": False, "recommended": "A"},
+                ]
+                all_dec = scheduler_worker.parse_batch_owner_reply(
+                    "全按推荐",
+                    sample_items,
+                    current_digests={"clar-1": "aaa", "esc-2": "bbb", "prop-3": "DRIFTED"},
+                )
+                self.assertEqual(
+                    [(d["num"], d["action"], d["choice"]) for d in all_dec],
+                    [
+                        (1, "select", "A"),
+                        (2, "blocked_redline", "hold"),
+                        (3, "skipped_stale", "skip"),
+                    ],
+                )
+                mixed = scheduler_worker.parse_batch_owner_reply(
+                    "1A 2A 3跳过 99A",
+                    sample_items,
+                    current_digests={"clar-1": "aaa", "esc-2": "bbb", "prop-3": "ccc"},
+                )
+                self.assertEqual(
+                    [(d["num"], d["action"], d["choice"]) for d in mixed],
+                    [(1, "select", "A"), (2, "select", "A"), (3, "skip", "skip")],
+                )
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_v21_lesson_path_hard_filter_zero_match_pruning_and_safe_deploy_non_hub(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td) / "brain"
+            (brain / "lessons").mkdir(parents=True)
+            (brain / "lessons" / "2027-01-01-hub-worker.md").write_text(
+                "# Worker lock race\n- Repo: `org/repo-a`\n- Paths: `hub/`\n- Guard PR: `none`\n- Lock contention detail.\n",
+                encoding="utf-8",
+            )
+            (brain / "lessons" / "2027-01-01-hub-resolved.md").write_text(
+                "# Worker lock resolved\n- Repo: `org/repo-a`\n- Paths: `hub/`\n- Guard PR: `merged #38`\n- Already fixed.\n",
+                encoding="utf-8",
+            )
+            # Zero match on unrelated path prefix -> 0 injected (never pad irrelevant notes)
+            none_hits = brain_index.retrieve_relevant_lessons(
+                brain, "org/repo-a", "worker lock", target_paths=["scripts/"], limit=3
+            )
+            self.assertEqual(none_hits, [])
+            # Exact path match returns only active (non-merged) lesson
+            matched = brain_index.retrieve_relevant_lessons(
+                brain, "org/repo-a", "worker lock", target_paths=["hub/worker.py"], limit=3
+            )
+            self.assertEqual([m["stem"] for m in matched], ["2027-01-01-hub-worker"])
+
+            # Pruning archives merged guard_pr lessons cleanly
+            pruned = reflect_worker.prune_stale_lessons(brain, max_age_days=60)
+            self.assertEqual(len(pruned["pruned"]), 1)
+            self.assertEqual(pruned["pruned"][0]["file"], "2027-01-01-hub-resolved.md")
+            self.assertTrue((brain / "archive" / "lessons" / "2027-01-01-hub-resolved.md").is_file())
+
+        # safe_deploy_hub ignores non-hub dirs (collab/, skills/) while still blocking .github/ and ops/
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import safe_deploy_hub
+        ok_non_hub, bad_non_hub = safe_deploy_hub.is_safe_diff(["hub/worker.py", "collab/codex-worker", "skills/arch-how/SKILL.md"])
+        self.assertTrue(ok_non_hub)
+        self.assertEqual(bad_non_hub, [])
+        hub_f, ign_f, bad_f = safe_deploy_hub.split_deploy_diff(["collab/codex-worker", "skills/arch-how/SKILL.md"])
+        self.assertEqual(hub_f, [])
+        self.assertEqual(ign_f, ["collab/codex-worker", "skills/arch-how/SKILL.md"])
+        self.assertEqual(bad_f, [])
+        ok_ops, bad_ops = safe_deploy_hub.is_safe_diff(["hub/worker.py", "ops/delivery.json"])
+        self.assertFalse(ok_ops)
+        self.assertEqual(bad_ops, ["ops/delivery.json"])
+
+    def test_pr39_codex_review_regression_guards(self) -> None:
+        # Guard 1 + Low-risk: missing Repo header and cross-org same-basename repo are rejected; newer mtime wins ties.
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td) / "brain"
+            (brain / "lessons").mkdir(parents=True)
+            (brain / "lessons" / "a-no-repo.md").write_text("# Missing repo\nfoo_token detail\n", encoding="utf-8")
+            (brain / "lessons" / "b-other-org.md").write_text("# Other org\n- Repo: `other-org/service`\nfoo_token detail\n", encoding="utf-8")
+            older = brain / "lessons" / "z-older.md"
+            newer = brain / "lessons" / "a-newer.md"
+            older.write_text("# Older note\n- Repo: `my-org/service`\nfoo_token detail\n", encoding="utf-8")
+            newer.write_text("# Newer note\n- Repo: `my-org/service`\nfoo_token detail\n", encoding="utf-8")
+            os.utime(older, (1_700_000_000, 1_700_000_000))
+            os.utime(newer, (1_700_010_000, 1_700_010_000))
+            hits = brain_index.retrieve_relevant_lessons(brain, "my-org/service", "foo_token", limit=4)
+            self.assertEqual([h["stem"] for h in hits], ["a-newer", "z-older"])
+
+        # Guard 2: promoted backlog lines are skipped by parse_backlog_markdown (never re-scheduled).
+        with tempfile.TemporaryDirectory() as td:
+            bl = Path(td) / "lint-backlog.md"
+            bl.write_text(
+                "- [ ] Missing guard (org/r@111111) <!-- promoted:auto-guard-abc -->\n"
+                "- [ ] Fresh todo item | with details\n",
+                encoding="utf-8",
+            )
+            parsed = scheduler_worker.parse_backlog_markdown(bl, "org/r")
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0]["title"], "Fresh todo item")
+
+        # Guard 3 + Guard 4: ambiguity gate cannot be bypassed by omitting todo_index; apply_batch_owner_reply closes loop.
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/eng-repo",)
+                todos = root / "todos.md"
+                todos.write_text("- [ ] [org/eng-repo] 优化一下\n", encoding="utf-8")
+                db = tasks.connect()
+                sched_cfg = {
+                    "enabled": True,
+                    "provider": "deterministic",
+                    "auto_enqueue_repos": ["org/eng-repo"],
+                    "proposal_only_repos": [],
+                    "target_queue_depth": 2,
+                    "max_spawn_per_cycle": 2,
+                    "max_daily_tasks": 10,
+                    "cooldown_seconds": 300,
+                }
+
+                # Model omits todo_index (or sends string index) on a vague TODO -> MUST still be intercepted!
+                def bypass_attempt_planner(mise, max_spawn):
+                    return {
+                        "actions": [
+                            {
+                                "action": "create_task",
+                                "repo": "org/eng-repo",
+                                "title": "优化一下",
+                                "goal": "优化一下",
+                                "acceptance": "tests pass",
+                                "kind": "develop",
+                            }
+                        ]
+                    }
+
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=sched_cfg):
+                    res = scheduler_worker.run_scheduler_cycle(
+                        db, root, backlog_files=[todos], planner=bypass_attempt_planner, digest_mode=True
+                    )
+                    self.assertEqual(res["enqueued"], [])
+                    self.assertEqual(len(res["clarifications"]), 1)
+                    # Production consumer applies owner reply `全按推荐` -> enqueues clarified task & stamps todos.md
+                    applied = scheduler_worker.apply_batch_owner_reply(db, root, "全按推荐")
+                    self.assertEqual(applied["status"], "applied")
+                    self.assertEqual(len(applied["enqueued"]), 1)
+                    self.assertIn("<!-- scheduled:", todos.read_text(encoding="utf-8"))
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
 
 if __name__ == "__main__":
     unittest.main()
