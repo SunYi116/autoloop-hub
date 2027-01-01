@@ -96,6 +96,162 @@ def rebuild_brain_index(brain_dir: Path, *, check_only: bool = False) -> dict:
     }
 
 
+_REPO_LINE_RE = re.compile(r"^\s*-\s*Repo:\s*`([^`]+)`", re.I | re.M)
+_PATHS_LINE_RE = re.compile(r"^\s*-\s*Paths:\s*(.+)$", re.I | re.M)
+_GUARD_PR_LINE_RE = re.compile(r"^\s*-\s*Guard\s*PR:\s*`?([^`\n]+)`?", re.I | re.M)
+_TOKEN_RE = re.compile(r"[a-z0-9_./-]{3,}|[\u4e00-\u9fff]{2,}", re.I)
+
+
+def _extract_tokens(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for tok in _TOKEN_RE.findall(str(text or "").lower()):
+        tokens.add(tok)
+        if re.fullmatch(r"[\u4e00-\u9fff]{3,}", tok):
+            for i in range(len(tok) - 1):
+                tokens.add(tok[i : i + 2])
+    return tokens
+
+
+def _lesson_matches_repo(note_repo: str, target_repo: str) -> bool:
+    """Strict repo scope guard: only exact `owner/repo` match or explicit `general-engineering`."""
+    nr = str(note_repo or "").strip().lower()
+    tr = str(target_repo or "").strip().lower()
+    if not nr:
+        return False
+    if nr == "general-engineering":
+        return True
+    return bool(tr and nr == tr)
+
+
+def _parse_paths_header(raw: str) -> list[str]:
+    m = _PATHS_LINE_RE.search(raw)
+    if not m:
+        return []
+    out: list[str] = []
+    for part in re.split(r"[,;]", m.group(1)):
+        cleaned = part.strip().strip("`").replace("\\", "/").lstrip("./")
+        if cleaned and cleaned.lower() not in ("none", "n/a", "-"):
+            out.append(cleaned)
+    return out
+
+
+def _paths_overlap(note_paths: list[str], target_paths: list[str]) -> bool:
+    if not note_paths or not target_paths:
+        return True
+    norm_targets = [p.replace("\\", "/").lstrip("./") for p in target_paths if str(p).strip()]
+    if not norm_targets:
+        return True
+    for np in note_paths:
+        np_norm = np.rstrip("/")
+        for tp in norm_targets:
+            tp_norm = tp.rstrip("/")
+            if tp_norm == np_norm or tp_norm.startswith(np_norm + "/") or np_norm.startswith(tp_norm + "/"):
+                return True
+    return False
+
+
+def _guard_pr_resolved(raw: str) -> bool:
+    m = _GUARD_PR_LINE_RE.search(raw)
+    if not m:
+        return False
+    val = m.group(1).strip().lower()
+    return any(tok in val for tok in ("merged", "resolved", "closed"))
+
+
+def retrieve_relevant_lessons(
+    brain_dir: Path,
+    repo: str,
+    query_text: str,
+    *,
+    target_paths: list[str] | None = None,
+    limit: int = 3,
+    max_chars: int = 2200,
+) -> list[dict]:
+    """Retrieve relevant historical engineering lessons ONLY from `<brain_dir>/lessons/*.md`.
+
+    Hard privacy & noise boundaries (v2.1):
+      - Never reads `portfolio/`, `preferences/`, `inbox-candidates/`, or other subdirectories.
+      - Hard-filters by `repo` AND `paths` directory prefixes (when present), skipping resolved `guard_pr` notes.
+      - Zero-match means zero injection (never pads irrelevant lessons).
+    """
+    lessons_dir = Path(brain_dir) / "lessons"
+    if not lessons_dir.is_dir() or limit <= 0 or max_chars <= 0:
+        return []
+
+    query_tokens = _extract_tokens(query_text)
+    t_paths = list(target_paths or [])
+    scored: list[tuple[int, float, str, dict]] = []
+    for md in sorted(lessons_dir.glob("*.md")):
+        if md.name.startswith(".") or md.is_symlink():
+            continue
+        try:
+            raw = md.read_text(encoding="utf-8", errors="replace")
+            mtime = float(md.stat().st_mtime)
+        except OSError:
+            continue
+        if _guard_pr_resolved(raw):
+            continue
+        m_repo = _REPO_LINE_RE.search(raw)
+        note_repo = m_repo.group(1).strip() if m_repo else ""
+        if not _lesson_matches_repo(note_repo, repo):
+            continue
+        note_paths = _parse_paths_header(raw)
+        if t_paths and note_paths and not _paths_overlap(note_paths, t_paths):
+            continue
+        lines = [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        title = lines[0].lstrip("#").strip()[:100]
+        clean_body = sanitize_brain_text("\n".join(lines[:18]))
+        note_tokens = _extract_tokens(title + "\n" + clean_body)
+        overlap = len(query_tokens & note_tokens) if query_tokens else 0
+        path_bonus = 2 if (t_paths and note_paths and _paths_overlap(note_paths, t_paths)) else 0
+        # Strict zero-noise rule: when query_text is given, require real token or path overlap.
+        if query_tokens and overlap == 0 and path_bonus == 0:
+            continue
+        repo_bonus = 1 if note_repo and note_repo.lower() == str(repo or "").strip().lower() else 0
+        score = overlap * 2 + path_bonus + repo_bonus
+        scored.append((
+            score,
+            mtime,
+            md.stem,
+            {
+                "stem": md.stem,
+                "title": sanitize_brain_text(title),
+                "repo": note_repo,
+                "paths": note_paths,
+                "score": score,
+                "excerpt": clean_body[:550],
+            },
+        ))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    selected: list[dict] = []
+    used = 0
+    for _, _, _, item in scored:
+        if len(selected) >= limit:
+            break
+        remaining = max_chars - used
+        if remaining < 80:
+            break
+        excerpt = item["excerpt"][:remaining]
+        selected.append({**item, "excerpt": excerpt})
+        used += len(excerpt)
+    return selected
+
+
+def format_lessons_context(lessons: list[dict]) -> str:
+    """Format retrieved engineering lessons into a compact prompt block."""
+    if not lessons:
+        return ""
+    blocks = [
+        "\nHistorical engineering lessons for this repository (reference only; verify against current code):"
+    ]
+    for item in lessons:
+        blocks.append(f"- [{item.get('stem', 'lesson')}] {item.get('title', '')}\n  {item.get('excerpt', '').replace(chr(10), ' | ')}")
+    return "\n".join(blocks)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build or check bare wikilink index for Autoloop brain vault.")
     ap.add_argument("--dir", default=str(DEFAULT_BRAIN_DIR), help="Brain vault directory")

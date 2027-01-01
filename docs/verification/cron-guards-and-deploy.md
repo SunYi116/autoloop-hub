@@ -20,5 +20,5 @@ python3 scripts/sanitize_check.py
 - 必须确认的副作用：记忆审计在 `< 3` 条可操作漂移时早退不误报、遇到 0 字节/损坏文件立即告警；`ruminate_reviews.py` 输出严格脱敏无 IP/本机路径；金丝雀失败时按快照恢复并清理新增文件。
 
 ## Gotchas
-- `safe_deploy_hub.py` 的 `SAFE_DEPLOY_PREFIXES` 仅放行 `hub/`、`scripts/`、`configs/`、`docs/`、`README.md`、`AGENTS.md`；改动 `collab/` 或 `skills/` 需通过本机 `scripts/setup.py` 更新。
+- `safe_deploy_hub.py` 仅将 `hub/`、`scripts/`、`configs/`、`docs/`、`README.md`、`AGENTS.md` 纳入热部署范围；辅助目录（`collab/`、`skills/`、`dashboard/`、`optional/`、`apps/`）在混合提交中会被显式忽略并记录，若整次提交仅改辅助目录则返回 `skipped_non_hub_only`（不改 `deployed_sha.txt`，提示通过 `scripts/setup.py` 同步），而 `.github/`、`ops/` 等高危目录仍严格阻断。
 - `cron_neat_freak_check.py` 和 `ruminate_reviews.py` 均须保持 Python 3.9 兼容（顶部 `from __future__ import annotations`）。
