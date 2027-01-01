@@ -190,6 +190,15 @@ class TestWorkerImprovements(unittest.TestCase):
         delivery_src = (ROOT / "hub" / "delivery-autofix.ts").read_text(encoding="utf-8")
         self.assertIn("[未实跑推断]", delivery_src)
 
+    def test_codex_worker_review_and_debug_contracts_distinguish_unverified_inference(self) -> None:
+        codex_worker_src = (ROOT / "collab" / "codex-worker").read_text(encoding="utf-8")
+        self.assertIn("[UNVERIFIED_INFERENCE]", codex_worker_src)
+        self.assertIn("deterministic trigger path", codex_worker_src)
+        self.assertIn("falsify the shared premise", codex_worker_src)
+        arch_skill = ROOT / "skills" / "arch-how" / "SKILL.md"
+        self.assertTrue(arch_skill.is_file())
+        self.assertIn("Open Questions", arch_skill.read_text(encoding="utf-8"))
+
 
 from test_autonomous_loop import TestAutonomousFactoryV2  # noqa: E402, F401
 

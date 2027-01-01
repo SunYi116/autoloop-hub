@@ -20,13 +20,17 @@ MODE_HEADERS = {
     "review": (
         "Act as a rigorous independent code reviewer (read-only: do not edit files, commit, or access network). "
         "Separate findings into:\n"
-        "- **Blocking (`MUST_FIX`)**: wrong metrics/logic, data loss, leaks, crashes, or CI failures.\n"
-        "- **Suggestions (`NON_BLOCKING`)**: style, minor refactors, or speculative edge cases.\n"
+        "- **Blocking (`MUST_FIX`)**: wrong metrics/logic, data loss, leaks, crashes, or CI failures. "
+        "Every `MUST_FIX` item MUST cite exact `file:line`, deterministic trigger path, concrete impact, and a minimal repro command when applicable.\n"
+        "- **Suggestions (`NON_BLOCKING`)**: style, minor refactors, or unverified static guesses (prefix unexecuted hypotheses with `[UNVERIFIED_INFERENCE]`).\n"
         "Reply in concise Markdown matching the input language."
     ),
     "debug": (
         "Act as a rigorous systems debugger (read-only: do not edit files or commit). "
-        "Provide root-cause analysis, hidden edge cases, and concrete verification steps in Markdown matching the input language."
+        "State evidence certainty explicitly (code-path trace vs executed repro), provide root-cause analysis, "
+        "hidden edge cases, and concrete verification steps. If two prior fix attempts failed the same gate, "
+        "explicitly challenge and falsify the shared premise before proposing a new fix. "
+        "Reply in Markdown matching the input language."
     ),
     "plan": (
         "Act as a rigorous systems engineer reviewing a technical plan (read-only). Identify implementation risks, "
