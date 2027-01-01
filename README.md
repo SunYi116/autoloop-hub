@@ -316,7 +316,7 @@ autoloop-hub/
 │   ├── cron_quota_resume.py / cron_neat_freak_check.py / ruminate_reviews.py
 │   ├── cron_pr_batch_claude_digest.py / cron_experiment_archive_guard.py / cron_watchdog.py
 │   ├── gpu_worker.py / ai_router.py / quotas.py / telemetry.py / monitor_data.py / receipt_triage.py
-│   └── test_tasks.py / test_cron_guards.py / test_autonomous_loop.py / test_gpu_worker.py / test_watchdog.py / test_selfheal.py
+│   └── test_tasks.py / test_cron_guards.py / test_autonomous_loop.py / test_phase2_personal_hub.py / test_gpu_worker.py / test_watchdog.py / test_selfheal.py
 ├── configs/                     # 脱敏配置模板（复制后按本机环境与项目填写）
 │   ├── collab-config.example.json
 │   ├── hub-config.example.json  # 个人仓库、白名单、高危审查路径、合入核实命令
