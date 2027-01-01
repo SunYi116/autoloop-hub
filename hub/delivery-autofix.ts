@@ -87,9 +87,17 @@ const hubCfg = loadHubConfig();
 const repo: string = process.argv[2] || process.env.AUTOLOOP_DEFAULT_REPO || hubCfg.default_repo || "<your-github>/<your-repo>";
 const repoOwner: string = process.env.AUTOLOOP_GITHUB_OWNER || hubCfg.owner || repo.split("/")[0] || "<your-github>";
 const trustedOwnerId: number = Number(process.env.AUTOLOOP_OWNER_ID || hubCfg.owner_id || 0);
-const attentionOnlyFeishu: boolean =
-  /^(?:1|true|yes)$/i.test(String(process.env.AUTOLOOP_ATTENTION_ONLY_FEISHU ?? "").trim()) ||
-  Boolean(hubCfg?.notifications?.attention_only);
+function resolveAttentionOnlyFeishu(envVal: unknown, cfg: any): boolean {
+  const normalized = String(envVal ?? "").trim().toLowerCase();
+  if (/^(?:1|true|yes)$/.test(normalized)) return true;
+  if (/^(?:0|false|no)$/.test(normalized)) return false;
+  return Boolean(cfg?.notifications?.attention_only);
+}
+
+const attentionOnlyFeishu: boolean = resolveAttentionOnlyFeishu(
+  process.env.AUTOLOOP_ATTENTION_ONLY_FEISHU,
+  hubCfg,
+);
 const repoPolicy: any = (hubCfg.repos && hubCfg.repos[repo]) || {};
 const pythonCmd: string = process.env.AUTOLOOP_PYTHON || (process.platform === "win32" ? "python" : "python3");
 type Context = Parameters<typeof subjectNumber>[1] & { answers?: unknown[] };
