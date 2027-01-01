@@ -2,13 +2,20 @@
 """Unified runner for agy-ask and codex-worker (works locally or via SSH on a remote host)."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    tomllib = None
 
 DENY_TOOLS = [
     "read_file(*)",
@@ -64,6 +71,217 @@ def build_gemini_cmd(req: dict, agy_bin: str) -> list[str]:
     return cmd
 
 
+def _strip_toml_comment(line: str) -> str:
+    in_dq = False
+    in_sq = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_dq = False
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            continue
+        if ch == '"':
+            in_dq = True
+        elif ch == "'":
+            in_sq = True
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _split_toml_path(raw: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    in_dq = False
+    in_sq = False
+    escaped = False
+    for ch in raw:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_dq = False
+            else:
+                cur.append(ch)
+            continue
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            else:
+                cur.append(ch)
+            continue
+        if ch == '"':
+            in_dq = True
+        elif ch == "'":
+            in_sq = True
+        elif ch == ".":
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur or parts:
+        parts.append("".join(cur).strip())
+    return [p for p in parts if p]
+
+
+def _parse_toml_scalar(raw: str):
+    val = raw.strip()
+    if not val:
+        return None
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    if val.startswith('"') and val.endswith('"'):
+        try:
+            return json.loads(val)
+        except ValueError:
+            return val[1:-1]
+    if val.startswith("'") and val.endswith("'"):
+        return val[1:-1]
+    if val.startswith("[") and val.endswith("]"):
+        try:
+            return json.loads(val)
+        except ValueError:
+            try:
+                return ast.literal_eval(val)
+            except (SyntaxError, ValueError):
+                return None
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return {}
+        out = {}
+        for item in inner.split(","):
+            if "=" not in item:
+                continue
+            k, v = item.split("=", 1)
+            k_parts = _split_toml_path(k.strip())
+            parsed_v = _parse_toml_scalar(v)
+            if k_parts and parsed_v is not None:
+                out[k_parts[-1]] = parsed_v
+        return out
+    try:
+        return int(val)
+    except ValueError:
+        pass
+    try:
+        return float(val)
+    except ValueError:
+        return None
+
+
+def _parse_codex_provider_config(text: str) -> tuple[str | None, dict]:
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+            provider = data.get("model_provider")
+            providers = data.get("model_providers")
+            return (
+                provider if isinstance(provider, str) else None,
+                providers if isinstance(providers, dict) else {},
+            )
+        except Exception:
+            pass
+
+    provider: str | None = None
+    providers: dict = {}
+    section: list[str] = []
+    for raw_line in text.splitlines():
+        line = _strip_toml_comment(raw_line).strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]") and not line.startswith("[["):
+            section = _split_toml_path(line[1:-1].strip())
+            continue
+        if "=" not in line:
+            continue
+        key_raw, val_raw = line.split("=", 1)
+        key_parts = _split_toml_path(key_raw.strip())
+        if not key_parts:
+            continue
+        parsed = _parse_toml_scalar(val_raw)
+        if parsed is None:
+            continue
+        if not section and key_parts == ["model_provider"] and isinstance(parsed, str):
+            provider = parsed
+        elif len(section) >= 2 and section[0] == "model_providers":
+            target = providers
+            for seg in section[1:] + key_parts[:-1]:
+                nxt = target.get(seg)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    target[seg] = nxt
+                target = nxt
+            target[key_parts[-1]] = parsed
+    return provider, providers
+
+
+def _toml_key(seg: str) -> str:
+    return seg if re.fullmatch(r"[A-Za-z0-9_-]+", seg) else json.dumps(seg, ensure_ascii=False)
+
+
+def _toml_value(val) -> str | None:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, str):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, list):
+        items = [_toml_value(x) for x in val]
+        if any(x is None for x in items):
+            return None
+        return "[" + ", ".join(items) + "]"  # type: ignore[arg-type]
+    return None
+
+
+def _flatten_toml_overrides(prefix: list[str], mapping: dict, out: list[str]) -> None:
+    for key, val in mapping.items():
+        path = prefix + [_toml_key(str(key))]
+        if isinstance(val, dict):
+            _flatten_toml_overrides(path, val, out)
+        else:
+            rendered = _toml_value(val)
+            if rendered is not None:
+                out.extend(["-c", f"{'.'.join(path)}={rendered}"])
+
+
+def codex_provider_overrides() -> list[str]:
+    """Forward custom model_provider settings from $CODEX_HOME/config.toml when using --ignore-user-config."""
+    codex_home = Path(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"))
+    cfg_path = codex_home / "config.toml"
+    if not cfg_path.is_file():
+        return []
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    provider, providers = _parse_codex_provider_config(text)
+    if not provider:
+        return []
+    provider_cfg = providers.get(provider)
+    if provider == "openai" and not isinstance(provider_cfg, dict):
+        return []
+    flags = ["-c", f"model_provider={json.dumps(provider, ensure_ascii=False)}"]
+    if isinstance(provider_cfg, dict):
+        _flatten_toml_overrides(["model_providers", _toml_key(provider)], provider_cfg, flags)
+    return flags
+
+
 def build_codex_cmd(req: dict, codex_bin: str, out_path: Path) -> list[str]:
     mode = req.get("mode", "review")
     model = req.get("model") or os.environ.get("AUTOLOOP_CODEX_MODEL") or "gpt-6.2-sol"
@@ -73,6 +291,7 @@ def build_codex_cmd(req: dict, codex_bin: str, out_path: Path) -> list[str]:
         codex_bin,
         "exec",
         "--ignore-user-config",
+        *codex_provider_overrides(),
         "--disable", "memories",
         "--skip-git-repo-check",
         "--sandbox", sandbox,

@@ -199,6 +199,35 @@ class TestWorkerImprovements(unittest.TestCase):
         self.assertTrue(arch_skill.is_file())
         self.assertIn("Open Questions", arch_skill.read_text(encoding="utf-8"))
 
+    def test_remote_ask_forwards_custom_model_provider_past_ignore_user_config(self) -> None:
+        import importlib.util
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location("collab_remote_ask_under_test", ROOT / "collab" / "remote_ask.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            codex_home = Path(td)
+            (codex_home / "config.toml").write_text(
+                'model_provider = "custom_gw"\n\n'
+                "[model_providers.custom_gw]\n"
+                'name = "gw"\n'
+                'base_url = "https://example.invalid/v1"\n'
+                'wire_api = "responses"\n'
+                'env_key = "CUSTOM_GW_KEY"\n',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False):
+                cmd = mod.build_codex_cmd({"mode": "review", "model": "gpt-test"}, "codex", Path(td) / "out.md")
+            self.assertIn("--ignore-user-config", cmd)
+            self.assertIn('model_provider="custom_gw"', cmd)
+            self.assertIn('model_providers.custom_gw.base_url="https://example.invalid/v1"', cmd)
+            self.assertIn('model_providers.custom_gw.env_key="CUSTOM_GW_KEY"', cmd)
+
 
 from test_autonomous_loop import TestAutonomousFactoryV2  # noqa: E402, F401
 
