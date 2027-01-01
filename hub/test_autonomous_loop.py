@@ -848,7 +848,10 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                 ]:
                     tasks.add(db, {"id": tid, "repo": repo, "title": title, "goal": "g", "acceptance": "a", "kind": kind})
                     with db:
-                        db.execute("UPDATE tasks SET state='blocked', error='isolated check failed' WHERE id=?", (tid,))
+                        db.execute(
+                            "UPDATE tasks SET state='blocked', error='isolated check failed', not_before='2099-01-01T00:00:00+00:00' WHERE id=?",
+                            (tid,),
+                        )
                 tasks.add(
                     db,
                     {
@@ -969,15 +972,40 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                     )
                     self.assertEqual(r_exec["status"], "batch_replied")
                     self.assertIn("已执行：", r_exec["reply"])
-                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='blk-fix-1'").fetchone()["state"], "ready")
+                    row1 = db.execute("SELECT state, not_before FROM tasks WHERE id='blk-fix-1'").fetchone()
+                    self.assertEqual(row1["state"], "ready")
+                    self.assertIsNone(row1["not_before"])
                     self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='blk-cancel-3'").fetchone()["state"], "cancelled")
                     # Item 2 created a new plan task
                     plan_rows = db.execute("SELECT id, kind, repo FROM tasks WHERE id LIKE 'plan-esc-%'").fetchall()
                     self.assertEqual(len(plan_rows), 1)
                     self.assertEqual(plan_rows[0]["kind"], "plan")
                     self.assertEqual(plan_rows[0]["repo"], "org/research-repo")
-                    # Experiment task MUST NOT be auto-requeued by escalation requeue_fix
+                    # Experiment task MUST NOT be auto-requeued or cancelled by escalation actions
                     self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='exp-blk-4'").fetchone()["state"], "blocked")
+                    r_exp_cancel = scheduler_worker.apply_batch_owner_reply(db, root, "4C")
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='exp-blk-4'").fetchone()["state"], "blocked")
+                    self.assertEqual(r_exp_cancel["cancelled"], [])
+
+                    # 3. Replay guard: sending `1C` after `1A` was already applied MUST NOT cancel `blk-fix-1`
+                    r_replay = scheduler_worker.apply_batch_owner_reply(db, root, "1C")
+                    self.assertIn(1, r_replay["skipped_applied"])
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='blk-fix-1'").fetchone()["state"], "ready")
+
+                    # 4. Normal prose containing `1C` MUST NOT be hijacked by batch card (routes cleanly to chat LLM)
+                    r_prose = feishu_ops_chat.handle_inbound_event(
+                        db,
+                        root,
+                        {
+                            "sender": {"sender_id": {"open_id": "ou_owner_1"}},
+                            "message": {"message_id": "m_prose", "chat_id": "c1", "message_type": "text", "content": '{"text":"帮我看下 1C 那个报错"}'},
+                        },
+                        cfg=fcfg,
+                        llm_fn=lambda *a, **kw: {"reply": "好的，正在查看 1C 报错。", "actions": []},
+                    )
+                    self.assertEqual(r_prose["status"], "replied")
+                    self.assertIn("查看 1C", r_prose["reply"])
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='blk-fix-1'").fetchone()["state"], "ready")
                 db.close()
             finally:
                 tasks.ROOT = old_root

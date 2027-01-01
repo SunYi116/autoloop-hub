@@ -73,6 +73,17 @@ CONCRETE_ANCHOR_RE = re.compile(
 )
 BATCH_ALL_RE = re.compile(r"^\s*(?:全按推荐|全部推荐|全选推荐|all\s+recommended|ok\s+all)\s*$", re.I)
 BATCH_ITEM_RE = re.compile(r"(\d+)\s*[:：\-]?\s*([ABCabc]|跳过|skip)", re.I)
+BATCH_STRICT_ITEMS_RE = re.compile(
+    r"^\s*(?:\d+\s*[:：\-]?\s*(?:[ABCabc]|跳过|skip))(?:\s*[,，;；、\s]\s*\d+\s*[:：\-]?\s*(?:[ABCabc]|跳过|skip))*\s*$",
+    re.I,
+)
+
+
+def is_strict_batch_reply(reply_text: str) -> bool:
+    """True only when the entire message is a bulk approval reply (never hijacks normal prose)."""
+    if not isinstance(reply_text, str) or not reply_text.strip():
+        return False
+    return bool(BATCH_ALL_RE.match(reply_text) or BATCH_STRICT_ITEMS_RE.match(reply_text))
 
 
 def parse_backlog_markdown(path: Path, default_repo: str) -> list[dict]:
@@ -1029,6 +1040,7 @@ def apply_batch_owner_reply(
         return {"status": "no_matching_decisions", "decisions": [], "enqueued": [], "cancelled": []}
 
     item_by_num = {int(it["num"]): it for it in items if isinstance(it, dict) and "num" in it}
+    applied_items = dict(card.get("applied_items") or {}) if isinstance(card.get("applied_items"), dict) else {}
     cfg = hub_config.scheduler_config()
     enabled_repos = set(hub_config.get_all_repos())
     enqueued: list[str] = []
@@ -1038,6 +1050,7 @@ def apply_batch_owner_reply(
     action_summaries: list[str] = []
     held_redline: list[int] = []
     skipped_stale: list[int] = []
+    skipped_applied: list[int] = []
 
     for dec in decisions:
         num = int(dec["num"])
@@ -1049,10 +1062,22 @@ def apply_batch_owner_reply(
             skipped_stale.append(num)
             continue
         it = item_by_num.get(num)
-        if not it or act != "select":
+        if not it:
+            continue
+        ikey = str(it.get("item_id") or num)
+        if ikey in applied_items:
+            skipped_applied.append(num)
+            action_summaries.append(f"#{num} 已批复过，自动跳过")
             continue
         choice = str(dec.get("choice") or "").upper()
+        if act == "skip":
+            applied_items[ikey] = {"choice": "skip", "action": "skip", "at": tasks.now()}
+            action_summaries.append(f"#{num} 已跳过")
+            continue
+        if act != "select":
+            continue
         meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
+        item_executed = False
         if it.get("kind") == "clarification" and choice == "A":
             repo = str(it.get("repo") or hub_config.get_default_repo())
             if repo not in enabled_repos:
@@ -1082,6 +1107,7 @@ def apply_batch_owner_reply(
                     )
                     enqueued.append(created)
                     action_summaries.append(f"#{num} 已按确认范围入队 `{created}`")
+                    item_executed = True
                     tfile = str(meta.get("todo_file") or "")
                     tline = meta.get("todo_line")
                     if tfile and isinstance(tline, int):
@@ -1090,12 +1116,13 @@ def apply_batch_owner_reply(
                     pass
             else:
                 enqueued.append(tid)
+                item_executed = True
         elif it.get("kind") == "proposal" and choice == "C":
             tid = str(meta.get("task_id") or "").strip()
             if tid and not dry_run:
                 with db:
                     changed = db.execute(
-                        "UPDATE tasks SET state='cancelled', updated=? WHERE id=? AND state IN ('ready','blocked')",
+                        "UPDATE tasks SET state='cancelled', updated=? WHERE id=? AND state IN ('ready','blocked') AND kind!='experiment'",
                         (tasks.now(), tid),
                     ).rowcount
                     if changed == 1:
@@ -1105,9 +1132,11 @@ def apply_batch_owner_reply(
                         )
                         cancelled.append(tid)
                         action_summaries.append(f"#{num} 已取消草案 `{tid}`")
+                        item_executed = True
             elif tid:
                 cancelled.append(tid)
                 action_summaries.append(f"#{num} 预览取消草案 `{tid}`")
+                item_executed = True
         elif it.get("kind") == "escalation":
             opt_actions = meta.get("option_actions") if isinstance(meta.get("option_actions"), dict) else {}
             verb = str(opt_actions.get(choice) or "").strip()
@@ -1130,7 +1159,8 @@ def apply_batch_owner_reply(
                     res_obj["owner_override"] = {"at": tasks.now(), "action": "requeue_fix", "item_id": it.get("item_id", "")}
                     with db:
                         changed = db.execute(
-                            "UPDATE tasks SET state='ready', result=?, error='', updated=? WHERE id=? AND state='blocked'",
+                            "UPDATE tasks SET state='ready', result=?, error='', not_before=NULL, updated=? "
+                            "WHERE id=? AND state='blocked' AND kind!='experiment'",
                             (json.dumps(res_obj, ensure_ascii=False), tasks.now(), tid),
                         ).rowcount
                         if changed == 1:
@@ -1140,9 +1170,11 @@ def apply_batch_owner_reply(
                             )
                             requeued.append(tid)
                             action_summaries.append(f"#{num} 已重排派 Codex 修复 `{tid}`")
+                            item_executed = True
                 else:
                     requeued.append(tid)
                     action_summaries.append(f"#{num} 预览重排修复 `{tid}`")
+                    item_executed = True
             elif verb == "create_plan":
                 repo = str(it.get("repo") or hub_config.get_default_repo())
                 if repo not in enabled_repos:
@@ -1173,16 +1205,24 @@ def apply_batch_owner_reply(
                         )
                         enqueued.append(created)
                         action_summaries.append(f"#{num} 已新建复审 plan `{created}`")
+                        item_executed = True
                     except ValueError:
                         action_summaries.append(f"#{num} 复审 plan `{pid}` 已存在")
+                        item_executed = True
                 else:
                     enqueued.append(pid)
                     action_summaries.append(f"#{num} 预览新建 plan `{pid}`")
+                    item_executed = True
             elif verb == "cancel_task" and tid:
+                row = db.execute("SELECT id, kind, state FROM tasks WHERE id=?", (tid,)).fetchone()
+                if not row or row["kind"] == "experiment" or row["state"] not in ("ready", "blocked"):
+                    action_summaries.append(f"#{num} 跳过关闭 `{tid}`（实验车道或非可关闭状态）")
+                    continue
                 if not dry_run:
                     with db:
                         changed = db.execute(
-                            "UPDATE tasks SET state='cancelled', updated=? WHERE id=? AND state IN ('ready','blocked')",
+                            "UPDATE tasks SET state='cancelled', updated=? "
+                            "WHERE id=? AND state IN ('ready','blocked') AND kind!='experiment'",
                             (tasks.now(), tid),
                         ).rowcount
                         if changed == 1:
@@ -1192,9 +1232,11 @@ def apply_batch_owner_reply(
                             )
                             cancelled.append(tid)
                             action_summaries.append(f"#{num} 已关闭阻塞任务 `{tid}`")
+                            item_executed = True
                 else:
                     cancelled.append(tid)
                     action_summaries.append(f"#{num} 预览关闭任务 `{tid}`")
+                    item_executed = True
             elif verb == "hold_manual":
                 tag = tid or str(it.get("item_id") or num)
                 if tid and not dry_run:
@@ -1207,10 +1249,17 @@ def apply_batch_owner_reply(
                             )
                 held_manual.append(tag)
                 action_summaries.append(f"#{num} 已保留现场待手动处理（`{tag}`）")
+                item_executed = True
+        else:
+            item_executed = True
+
+        if item_executed:
+            applied_items[ikey] = {"choice": choice, "action": act, "at": tasks.now()}
 
     if not dry_run:
         card["applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         card["applied_decisions"] = decisions
+        card["applied_items"] = applied_items
         tmp_c = card_path.with_suffix(".json.tmp")
         tmp_c.write_text(json.dumps(card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp_c.replace(card_path)
@@ -1225,6 +1274,7 @@ def apply_batch_owner_reply(
         "action_summaries": action_summaries,
         "held_redline": held_redline,
         "skipped_stale": skipped_stale,
+        "skipped_applied": skipped_applied,
     }
 
 
