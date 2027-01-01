@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -274,7 +275,13 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
     # - `share` / `voice` / `idea` -> routed directly into `brain/inbox-candidates/` for auto-refresh.
     mobile_dir = hdir / "mobile"
     if mobile_dir.is_dir():
-        for mfp in sorted(mobile_dir.glob("*.md")):
+        def _mobile_sort_key(p: Path) -> tuple[float, str]:
+            try:
+                return (float(p.stat().st_mtime), p.name)
+            except OSError:
+                return (0.0, p.name)
+
+        for mfp in sorted(mobile_dir.glob("*.md"), key=_mobile_sort_key):
             if mfp.is_symlink() or mfp.name.startswith("."):
                 continue
             msig = f"mobile:{mfp.name}"
@@ -289,30 +296,39 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
                 seen_ids.add(msig)
                 continue
             header = mlines[0].lower()
-            is_health = "(health_full)" in header or "(health_summary)" in header
+            is_health_full = "(health_full)" in header
+            is_health_summary = "(health_summary)" in header
+            is_health = is_health_full or is_health_summary
             body_lines = [
                 harvest_collector.sanitize_private_text(ln)
                 for ln in mlines[1:]
-                if not ln.startswith("- Date:")
+                if not (ln.startswith("- Date:") and "| App:" in ln)
             ]
             explicit_date_m = re.search(r"(?im)^-\s*date\s*:\s*`?(20\d{2}-\d{2}-\d{2})`?", "\n".join(body_lines))
             date_m = explicit_date_m or DATE_ISO_RE.search(mfp.name) or DATE_ISO_RE.search(mraw[:200])
             rec_date = date_m.group(1) if date_m else date_str
+            file_hash = hashlib.sha256(mfp.name.encode("utf-8")).hexdigest()[:8]
             if is_health:
                 health_dir = harvest_collector.mkdir_private(bdir / "self" / "health")
                 h_out = (health_dir / f"{rec_date}.md").resolve()
                 if h_out.parent != health_dir.resolve():
                     raise ValueError(f"Unsafe health output path for date: {rec_date!r}")
                 clipped = body_lines[:44]
-                h_doc = f"# Apple Health ({rec_date})\n\n" + "\n".join(clipped) + "\n"
-                harvest_collector.write_private_text(h_out, h_doc)
-                written.append(h_out.relative_to(bdir.resolve()).as_posix())
+                # Never allow a sparse `health_summary` to clobber an existing `health_full` archive for the same date.
+                existing_is_full = (
+                    h_out.is_file()
+                    and "<!-- kind: health_full -->" in h_out.read_text(encoding="utf-8", errors="replace")[:160]
+                )
+                if not (is_health_summary and existing_is_full):
+                    kind_marker = "<!-- kind: health_full -->" if is_health_full else "<!-- kind: health_summary -->"
+                    h_doc = f"# Apple Health ({rec_date})\n{kind_marker}\n\n" + "\n".join(clipped) + "\n"
+                    harvest_collector.write_private_text(h_out, h_doc)
+                    written.append(h_out.relative_to(bdir.resolve()).as_posix())
                 # Compact 1-line summary candidate for `now.md`
                 compact_parts = [ln.lstrip("- ").strip()[:48] for ln in clipped[:6] if ln.lstrip("- ").strip()]
                 summary_line = f"健康数据同步({rec_date})：" + " | ".join(compact_parts)
                 cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
-                safe_stem = harvest_collector._slug(mfp.stem, fallback="health")[:24]
-                c_out = (cdir / f"{rec_date}-ios-{safe_stem}.md").resolve()
+                c_out = (cdir / f"{rec_date}-ios-health-{file_hash}.md").resolve()
                 if c_out.parent != cdir.resolve():
                     raise ValueError(f"Unsafe candidate output path for mobile file: {mfp.name!r}")
                 harvest_collector.write_private_text(
@@ -325,8 +341,7 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
                 compact_lines = [ln.lstrip("- ").strip()[:220] for ln in body_lines if ln.lstrip("- ").strip()][:4]
                 if compact_lines:
                     cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
-                    safe_stem = harvest_collector._slug(mfp.stem, fallback="mobile")[:24]
-                    c_out = (cdir / f"{rec_date}-ios-{safe_stem}.md").resolve()
+                    c_out = (cdir / f"{rec_date}-ios-mobile-{file_hash}.md").resolve()
                     if c_out.parent != cdir.resolve():
                         raise ValueError(f"Unsafe candidate output path for mobile file: {mfp.name!r}")
                     snippet_m = "\n".join(f"- {u}" for u in compact_lines)

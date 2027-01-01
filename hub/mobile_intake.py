@@ -116,8 +116,10 @@ def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | N
         if not rendered:
             raise ValueError("health_full requires at least one non-empty health metric")
         for k, v in rendered:
-            lines.append(f"- {k}: {v}")
-        fingerprint_src = json.dumps(rendered, ensure_ascii=False)
+            # Sanitize combined `key: value` line so key-value secret patterns (api_key, password, etc.) are redacted.
+            safe_line = harvest_collector.sanitize_private_text(f"- {k}: {v}")
+            lines.append(safe_line)
+        fingerprint_src = json.dumps(lines[2:], ensure_ascii=False)
     else:
         title = " ".join(harvest_collector.sanitize_private_text(str(payload.get("title") or "")).split())[:120]
         url = harvest_collector.sanitize_private_text(str(payload.get("url") or "")).strip()[:300]

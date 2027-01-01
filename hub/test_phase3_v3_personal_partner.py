@@ -553,6 +553,8 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
                     "active_energy": "480 kcal",
                     "exercise_minutes": "42 min",
                     "workouts": "Running 5km",
+                    "api_key": "kv_secret_123456",
+                    "password": "pw_secret_abcdef",
                     "notes": "Bearer secret_health_tok_999",
                 },
             )
@@ -563,14 +565,24 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             self.assertIn("blood_oxygen: 99%", txt)
             self.assertIn("workouts: Running 5km", txt)
             self.assertNotIn("secret_health_tok_999", txt)
+            self.assertNotIn("kv_secret_123456", txt)
+            self.assertNotIn("pw_secret_abcdef", txt)
 
-            # 2. Mobile share drop + health_full drop flow through triage -> brain/self/health + now.md
+            # 2. Two same-day share drops + health_summary MUST NOT collide or clobber health_full
             mobile_intake.ingest_mobile_payload(
                 hdir,
-                {"kind": "share", "source_app": "ios-share", "title": "好文章", "text": "周末想试一下新的端侧推理框架"},
+                {"kind": "share", "source_app": "ios-share", "title": "好文章1", "text": "周末想试一下新的端侧推理框架"},
+            )
+            mobile_intake.ingest_mobile_payload(
+                hdir,
+                {"kind": "share", "source_app": "ios-share", "title": "好文章2", "text": "晚上想买一本新的哲学书"},
+            )
+            mobile_intake.ingest_mobile_payload(
+                hdir,
+                {"kind": "health_summary", "date": "2027-01-02", "sleep_hours": 7.0, "steps": 8000},
             )
             tri = self_profile.run_harvest_triage(hdir, bdir, state_path=root / "tri_state.json")
-            self.assertEqual(tri["counts"]["self_or_preference_candidate"], 2)
+            self.assertEqual(tri["counts"]["self_or_preference_candidate"], 4)
             health_file = bdir / "self" / "health" / "2027-01-02.md"
             self.assertTrue(health_file.is_file())
             self.assertIn("blood_oxygen: 99%", health_file.read_text(encoding="utf-8"))
@@ -581,10 +593,11 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
 
             ref = self_profile.auto_refresh_self_files(bdir, today_str="2027-01-02")
             self.assertTrue(ref["ok"])
-            self.assertGreaterEqual(ref["applied_count"], 2)
+            self.assertGreaterEqual(ref["applied_count"], 3)
             now_txt = (bdir / "self" / "now.md").read_text(encoding="utf-8")
             self.assertIn("健康数据同步(2027-01-02)", now_txt)
             self.assertIn("端侧推理框架", now_txt)
+            self.assertIn("哲学书", now_txt)
 
 
 if __name__ == "__main__":
