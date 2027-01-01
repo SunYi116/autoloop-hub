@@ -241,7 +241,7 @@ remember list
   - `cron_pr_batch_claude_digest.py`：每合入 N 个 PR（默认 3 个）自动向当前开放的 `agent-handoff` Issue 发布脱敏英文批量审计摘要（配置路径 `~/.agent-autoloop/pr_batch_digest.json`，模板见 `configs/pr-batch-digest.example.json`，亦支持环境变量 `AUTOLOOP_DIGEST_REPOS` / `AUTOLOOP_DIGEST_BATCH_SIZE`）；
   - `cron_experiment_archive_guard.py`：每 15 分钟扫描已完赛实验目录（`*DONE*`，支持 JSONL 及纯 JSON），原子校验生成只读快照备份并在超期未归档时发一次性提醒（支持 `AUTOLOOP_WORK_DIR` / `AUTOLOOP_ARCHIVE_GRACE_SECONDS` / `AUTOLOOP_BIN`）；
   - `cron_watchdog.py`（**三级自愈闭环**）：每 10 分钟零 Token 巡检——① 自动同步最新 Codex 可用模型并重试 `delivery` / 任务台账中的瞬时网络与超时故障（Tier 1）；② 提取日志中命中中台代码的 Python `Traceback`，自动脱敏路径/内网 IP/Token 后按指纹 24h 去重排队自愈修复 PR（Tier 2，走三平台 CI + 独立审查）；③ 监控部署后 30 分钟运行期健康与各仓 `main` CI 回归，异常时自动回滚或自动排入 `git revert` 修复单（Tier 3）；
-  - `scripts/safe_deploy_hub.py`（**金丝雀热更新与一键回滚**）：定时拉取 `main`，核验改动路径白名单并跑通 5 点金丝雀自检（语法、防泄露、隔离单测、`cron_watchdog.py --dry-run`）后才原子更新线上脚本；失败或超时自动回滚并清理新增文件，亦支持 `--rollback` 秒级回退。
+  - `scripts/safe_deploy_hub.py`（**金丝雀热更新与一键回滚**）：定时拉取 `main`，核验改动路径白名单并跑通 5 点金丝雀自检（语法、防泄露、隔离单测、`cron_watchdog.py --dry-run`）后逐文件覆盖更新线上脚本；失败或超时自动按部署前快照恢复回滚并清理新增文件，亦支持 `--rollback` 一键回退。
 - **Antigravity 侧边栏一体控制台（`apps/mcp-app/` v3.2）**：MCP App 插件，一屏整合「总览 & 路线图 / 三机拓扑 / 任务台账 / 飞书卡片实况与 0 Token 自动分析 / GitHub PR 进程与 `agent-handoff` 交接板 / 实验指标对比」；兼容 `agent-autoloop v1.13.1`（支持 `ops/delivery.json` 中 `check.follow_main: false` 防多 PR 互相作废、高/中/低三级风险清单、多仓并发轮询与限额修复），同时保留本仓库独有的 Gemini 跨模型仲裁与三级重规划闸门。
 
 ---
@@ -261,8 +261,8 @@ remember list
 | `python3 hub/tasks.py resume-downstream <task-id>` | Delta Re-plan 确认原计划仍成立后，把因该上游 `major` 结果暂停的下游任务一次性放回队列 |
 | `python3 hub/delivery-entry.py poll\|deliver [owner/repo]` | 同一入口服务 `hub-config.json` 里启用的任意仓库（每个仓库各配一条 poll/deliver 规则，无需复制包装脚本）；任务 PR 是否自动挂 `deliver`/`autofix` 由该仓库的 `auto_deliver_labels` 决定，PR 合入后台账自动转 `done` 并放行下游 |
 | `python3 hub/gpu_worker.py` | GPU 实验车道：每 2 分钟一轮，持有 GPU 租约（`gpu_lease`，默认 `locks/gpu.lock`）时一次只跑一个 `kind: experiment` 任务；支持启动前磁盘/依赖预检（`run_preflight()`）、按 `experiment_runners` 执行，常规批次可按策略自动验收（`should_auto_accept()`），终测进台账 `review` 等本人拍板；与规划/开发运行位互不阻塞 |
-| `python3 hub/cron_watchdog.py [--dry-run]` | 零 Token 停摆看门狗与三级自愈入口：动态模型同步、Tier-1 瞬时自动重试、Tier-2 脱敏 Traceback 自愈排队、Tier-3 部署后 30 分钟自动回滚及合入后 `main` CI 回归自动 Revert |
-| `python3 scripts/safe_deploy_hub.py --repo-dir <dir> [--rollback]` | 5 点金丝雀安全部署与原子回滚（白名单 diff 校验 + 隔离单测 + 看门狗干跑 + `deployed_files.json` 新增文件追踪清理） |
+| `python3 hub/cron_watchdog.py [--dry-run]` | 零 Token 停摆看门狗与三级自愈入口：动态模型同步、Tier-1 瞬时自动重试、Tier-2 脱敏 Traceback 自愈排队、Tier-3 部署后 30 分钟自动回滚及合入后 `main` CI 回归自动排入 `git revert` 修复任务单 |
+| `python3 scripts/safe_deploy_hub.py --repo-dir <dir> [--rollback]` | 5 点金丝雀安全部署与快照恢复回滚（白名单 diff 校验 + 隔离单测 + 看门狗干跑 + `deployed_files.json` 新增文件追踪清理） |
 | `python3 hub/reviews.py [--repo owner/repo]` | 轮询本人在 PR 上的 `/autoloop revise <40 位 head SHA>` 指令并发出修复事件；每个仓库各配一条定时规则（不带 `--repo` 时为默认仓库，并负责全部仓库的合入后台账结算）。`reviews` 表按 `repo` 区分，不同仓库的同号 PR 互不串线；老数据升级时按评论链接回填 `repo` |
 | `python3 hub/tasks.py not-before <task-id> <ISO时间\|none>` | 给排队中（ready/blocked）的任务加日期门禁（如代码封板日），到点前不会被领取；任务 JSON 也可直接写 `"not_before": "2027-01-03T00:00:00+08:00"`（必须带时区） |
 | `remember [list\|profile\|project\|update\|delete]` | 维护共享记忆（自动适配单机本机模式 / 多机中台模式） |
