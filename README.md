@@ -162,6 +162,7 @@ collab-dispatch status            # 核对本机已点亮的模型、路径与�
 - `pinned_files`：已获批准的红线文件按 SHA-256 锁定——文件存在本身不算违例，只有内容偏离批准哈希或被删除才告警，避免已批准文件在之后每个提交上反复误报。
 - `vm_profile`：隔离 VM CPU 检查用哪套命令（`vm-ci.py --profile`），默认取仓库名；`vm-ci-poll.py --repo owner/repo` 每个仓库各配一条定时规则。
 - `codex_provider` / `selfheal_repo`（可选）：支持为所有中台 Codex worker 与 `delivery` 审查统一透传自定义 OpenAI 兼容网关（仅通过环境变量名引用 API Key，不落盘明文密钥），以及指定 Tier-2 异常自愈 PR 的目标仓库。
+- `notifications.attention_only`（可选，环境变量 `AUTOLOOP_ATTENTION_ONLY_FEISHU=1|0` 优先级高于配置）：设为 `true` 后，常规 PR 提交、审查建议与合入汇报（`worker.py` / `delivery-autofix.ts`）静默留档供修复 AI 与值班主管处理，飞书仅推送真正需要主人投入注意力的 `ask` 决策卡与告警。
 
 ### 3. 多端共享规则与「先问清单」：`~/.agent-autoloop/shared-rules.md`
 

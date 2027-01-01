@@ -12,6 +12,9 @@
   "max_parallel_workers": 2,
   "separate_plan_lane": true,
   "vm_repair_rounds": 2,
+  "notifications": {
+    "attention_only": false
+  },
   "scheduler": {
     "enabled": false,
     "provider": "deepseek",
