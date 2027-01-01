@@ -38,6 +38,23 @@ class TestWorkerImprovements(unittest.TestCase):
             self.assertEqual(hub_config.resolve_codex_model("gpt-retired", codex_home=ch), "gpt-live-top")
             self.assertEqual(hub_config.resolve_codex_model("gpt-live-alt", codex_home=ch), "gpt-live-alt")
 
+            # Custom codex_provider bypasses ChatGPT-account cache and emits -c override flags
+            from unittest.mock import patch
+            prov = {
+                "name": "gw",
+                "display_name": "gateway",
+                "base_url": "https://example.invalid/v1",
+                "wire_api": "responses",
+                "env_key": "GW_API_KEY",
+                "model": "gpt-custom-pro",
+            }
+            with patch.object(hub_config, "load_hub_config", return_value={"codex_provider": prov}):
+                self.assertEqual(hub_config.resolve_codex_model(codex_home=ch), "gpt-custom-pro")
+                args = hub_config.codex_provider_args()
+                self.assertIn('model_provider="gw"', args)
+                self.assertIn('model_providers.gw.base_url="https://example.invalid/v1"', args)
+                self.assertIn('model_providers.gw.env_key="GW_API_KEY"', args)
+
     def test_transient_error_regex_matches_timeout_and_transport_closed(self) -> None:
         samples = [
             "ERROR codex_models_manager::manager: failed to refresh available models: request timed out",

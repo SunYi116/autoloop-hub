@@ -112,9 +112,14 @@ def discover_active_codex_models(codex_home: Path | None = None) -> list[str]:
 
 
 def sync_codex_models(*, codex_home: Path | None = None, rules_path: Path | None = None) -> list[str]:
-    """Auto-heal stale Codex model names in config.toml and rules.json using live models_cache.json."""
+    """Auto-heal stale Codex model names in config.toml and rules.json using live models_cache.json or codex_provider."""
     home = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    active = discover_active_codex_models(home)
+    provider = hub_config.get_codex_provider()
+    prov_model = str(provider.get("model") or "").strip() if isinstance(provider, dict) else ""
+    if prov_model:
+        active = [prov_model]
+    else:
+        active = discover_active_codex_models(home)
     if not active:
         return []
     preferred = active[0]

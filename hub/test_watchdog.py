@@ -198,7 +198,11 @@ class WatchdogTests(unittest.TestCase):
             'export function codexCommand(output: string, effort: string,\n'
             '  model = "gpt-6.2-sol",\n'
             '  options: { ephemeral?: boolean; resume?: string } = {},\n'
-            ') {}\n'
+            ') {\n'
+            '  const common = [\n'
+            '    "--ignore-user-config",\n'
+            '  ];\n'
+            '}\n'
             'const SESSION_GONE_RE = /session/i;\n'
             '  const { command, model = "gpt-6.2-sol" } = reviewer;\n'
             '  const makeArgv = (resume?: string) =>\n'
@@ -217,6 +221,7 @@ class WatchdogTests(unittest.TestCase):
         )
         r1 = pdm.patch_review_text(sample_review)
         self.assertIn("MODEL_UNSUPPORTED_RE", r1)
+        self.assertIn("...codexProviderArgs(),", r1)
         self.assertIn("resolveDefaultCodexModel(reviewer.model)", r1)
         self.assertEqual(pdm.patch_review_text(r1), r1)
 

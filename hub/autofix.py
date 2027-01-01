@@ -76,11 +76,11 @@ def run_codex(checkout, before, folder, turn, prompt):
         cmd(GIT+['checkout','--detach',before],work)
         with log.open('w') as out, errors.open('w') as stderr:
             try:
-                result=sp.run([str(CODEX),'exec','--ephemeral','--ignore-user-config','--disable','memories',
+                result=sp.run([str(CODEX),'exec','--ephemeral','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories',
                                '--json','--sandbox','workspace-write','-m',AUTOFIX_MODEL,
                                '-c',f'model_reasoning_effort="{AUTOFIX_EFFORT}"','-c','approval_policy="never"',
                                '-o',str(report),'-'],
-                              cwd=work,env=env,input=prompt,text=True,stdout=out,stderr=stderr,timeout=600)
+                              cwd=work,env=hub_config.codex_provider_env(env),input=prompt,text=True,stdout=out,stderr=stderr,timeout=600)
             except (OSError,sp.TimeoutExpired):
                 return report,'Linux Codex 启动失败或超时。可在中台查看本轮日志。'
         if result.returncode:

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Idempotently patch bundled agent-autoloop delivery plugin to resolve Codex models dynamically.
+"""Idempotently patch bundled agent-autoloop delivery plugin for dynamic Codex model & provider resolution.
 
-Instead of hardcoding a retiring Codex model slug (which breaks PR delivery whenever OpenAI
-rotates ChatGPT-account Codex models), this patch makes `review-policy.ts` and `review.ts`:
-  1. Read the live supported model catalog from `$CODEX_HOME/models_cache.json`
-     (`visibility === "list"`, ordered by ascending `priority`).
-  2. Auto-upgrade/fallback any unset, `"auto"`, or retired model slug to the top supported model.
-  3. Catch runtime `model is not supported` errors inside `runReviewer()`, re-read the freshly
-     updated `models_cache.json` (which Codex itself refreshes on failure), and retry once cleanly.
+Supports two modes cleanly from `$AUTOLOOP_HUB_HOME/hub-config.json` (default `~/.agent-autoloop/hub-config.json`):
+  1. Custom OpenAI-compatible gateway (`codex_provider` in `hub-config.json`):
+     passes `-c model_provider=...` overrides into `codex exec --ignore-user-config` and resolves
+     the model from `codex_provider.model` (ignoring expired ChatGPT-account caches).
+  2. Standard ChatGPT-account Codex (no `codex_provider`):
+     reads the live supported model catalog from `$CODEX_HOME/models_cache.json`
+     (`visibility === "list"`, ordered by ascending `priority`), auto-migrates retired slugs,
+     and retries once at runtime on `model is not supported` after Codex refreshes its cache.
 
 Usage:
   python3 scripts/patch_delivery_dynamic_model.py [--delivery-dir ~/.agent-autoloop/app/plugins/delivery] [--check]
@@ -20,9 +21,50 @@ import re
 import shutil
 import sys
 
-POLICY_HELPER = '''import { readFileSync } from "node:fs";
+PATCH_MARKER = "codexProviderArgs"
+
+POLICY_HELPER = '''import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+
+export type HubCodexProvider = {
+  name: string;
+  display_name?: string;
+  base_url: string;
+  wire_api?: string;
+  env_key?: string;
+  model?: string;
+};
+
+export function loadHubCodexProvider(): HubCodexProvider | null {
+  try {
+    const root = process.env.AUTOLOOP_HUB_HOME || join(homedir(), ".agent-autoloop");
+    const cfgPath = join(root, "hub-config.json");
+    if (!existsSync(cfgPath)) return null;
+    const raw = JSON.parse(readFileSync(cfgPath, "utf8"))?.codex_provider;
+    if (raw && typeof raw === "object" && typeof raw.name === "string" && raw.name.trim() && typeof raw.base_url === "string" && raw.base_url.trim()) {
+      return raw as HubCodexProvider;
+    }
+  } catch {}
+  return null;
+}
+
+export function codexProviderArgs(provider = loadHubCodexProvider()): string[] {
+  if (!provider) return [];
+  const name = provider.name.trim();
+  const display = (provider.display_name || name).trim();
+  const baseUrl = provider.base_url.trim();
+  const wireApi = (provider.wire_api || "responses").trim();
+  const envKey = (provider.env_key || "").trim();
+  const args = [
+    "-c", `model_provider="${name}"`,
+    "-c", `model_providers.${name}.name="${display}"`,
+    "-c", `model_providers.${name}.base_url="${baseUrl}"`,
+    "-c", `model_providers.${name}.wire_api="${wireApi}"`,
+  ];
+  if (envKey) args.push("-c", `model_providers.${name}.env_key="${envKey}"`);
+  return args;
+}
 
 export function listCachedCodexModels(codexHome = process.env.CODEX_HOME || join(homedir(), ".codex")): string[] {
   try {
@@ -44,8 +86,13 @@ export function listCachedCodexModels(codexHome = process.env.CODEX_HOME || join
 
 export function resolveDefaultCodexModel(requested?: string, codexHome?: string): string {
   const envModel = (process.env.AUTOLOOP_CODEX_MODEL || "").trim();
+  const provider = loadHubCodexProvider();
+  const provModel = (provider?.model || "").trim();
+  const candidate = (requested && requested !== "auto" ? requested : "") || envModel || provModel;
+  if (provider) {
+    return candidate || "gpt-6.3-astra";
+  }
   const cached = listCachedCodexModels(codexHome);
-  const candidate = (requested && requested !== "auto" ? requested : "") || envModel;
   if (candidate) {
     if (cached.length > 0 && !cached.includes(candidate)) {
       return cached[0];
@@ -58,7 +105,7 @@ export function resolveDefaultCodexModel(requested?: string, codexHome?: string)
 
 
 def patch_review_policy_text(text: str) -> str:
-    if "export function resolveDefaultCodexModel(" in text:
+    if f"export function {PATCH_MARKER}(" in text:
         return text
     if 'import { createHash } from "node:crypto";' not in text:
         raise ValueError("Unexpected review-policy.ts header")
@@ -81,12 +128,12 @@ def patch_review_policy_text(text: str) -> str:
 
 
 def patch_review_text(text: str) -> str:
-    if "MODEL_UNSUPPORTED_RE" in text and "resolveDefaultCodexModel" in text:
+    if "MODEL_UNSUPPORTED_RE" in text and PATCH_MARKER in text:
         return text
     out = text
     out, n_imp = re.subn(
         r'import \{ reviewCovers, reviewSignature, selectReview, type SharedPolicy \} from "\./review-policy\.ts";',
-        'import { listCachedCodexModels, resolveDefaultCodexModel, reviewCovers, reviewSignature, selectReview, type SharedPolicy } from "./review-policy.ts";',
+        'import { codexProviderArgs, listCachedCodexModels, resolveDefaultCodexModel, reviewCovers, reviewSignature, selectReview, type SharedPolicy } from "./review-policy.ts";',
         out,
         count=1,
     )
@@ -101,6 +148,15 @@ def patch_review_text(text: str) -> str:
     )
     if n_cmd != 1:
         raise ValueError("Could not locate codexCommand default model in review.ts")
+
+    out, n_ign = re.subn(
+        r'(\s*"--ignore-user-config",\n)',
+        r'\1    ...codexProviderArgs(),\n',
+        out,
+        count=1,
+    )
+    if n_ign != 1:
+        raise ValueError("Could not locate --ignore-user-config in review.ts")
 
     out, n_re = re.subn(
         r'(const SESSION_GONE_RE = [^\n]+;\n)',
@@ -191,23 +247,32 @@ def apply_patch(delivery_dir: Path, *, check_only: bool = False) -> tuple[bool, 
     if not policy_path.exists() or not review_path.exists():
         raise FileNotFoundError(f"Delivery plugin files not found under {delivery_dir}")
 
-    policy_orig = policy_path.read_text(encoding="utf-8")
-    review_orig = review_path.read_text(encoding="utf-8")
-    policy_new = patch_review_policy_text(policy_orig)
-    review_new = patch_review_text(review_orig)
+    policy_cur = policy_path.read_text(encoding="utf-8")
+    review_cur = review_path.read_text(encoding="utf-8")
+    policy_bak = policy_path.with_suffix(policy_path.suffix + ".bak-pre-dynamic-model")
+    review_bak = review_path.with_suffix(review_path.suffix + ".bak-pre-dynamic-model")
+
+    # If upgrading from an earlier patch revision, derive cleanly from the preserved upstream backup.
+    policy_base = policy_bak.read_text(encoding="utf-8") if (policy_bak.exists() and PATCH_MARKER not in policy_cur) else policy_cur
+    review_base = review_bak.read_text(encoding="utf-8") if (review_bak.exists() and PATCH_MARKER not in review_cur) else review_cur
+
+    policy_new = patch_review_policy_text(policy_base)
+    review_new = patch_review_text(review_base)
 
     changed: list[str] = []
-    if policy_new != policy_orig:
+    if policy_new != policy_cur:
         changed.append(str(policy_path))
-    if review_new != review_orig:
+    if review_new != review_cur:
         changed.append(str(review_path))
 
     if check_only:
         return (len(changed) == 0), changed
 
-    for path, orig, new in ((policy_path, policy_orig, policy_new), (review_path, review_orig, review_new)):
-        if new != orig:
-            bak = path.with_suffix(path.suffix + ".bak-pre-dynamic-model")
+    for path, cur, bak, new in (
+        (policy_path, policy_cur, policy_bak, policy_new),
+        (review_path, review_cur, review_bak, review_new),
+    ):
+        if new != cur:
             if not bak.exists():
                 shutil.copy2(path, bak)
             path.write_text(new, encoding="utf-8")
@@ -215,7 +280,7 @@ def apply_patch(delivery_dir: Path, *, check_only: bool = False) -> tuple[bool, 
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Patch delivery plugin for dynamic Codex model resolution.")
+    parser = argparse.ArgumentParser(description="Patch delivery plugin for dynamic Codex model & provider resolution.")
     parser.add_argument(
         "--delivery-dir",
         type=Path,

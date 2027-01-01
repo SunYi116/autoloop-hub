@@ -59,12 +59,13 @@ def request(model, facts, task_id):
             output = folder/'answer.json'
             schema_path.write_text(json.dumps(schema), encoding='utf-8')
             subprocess.run([
-                str(Path.home()/'.local/bin/codex'), 'exec', '--ignore-user-config',
+                hub_config.resolve_cmd('codex', fallback='~/.local/bin/codex'), 'exec', '--ignore-user-config',
+                *hub_config.codex_provider_args(),
                 '--disable', 'memories', '--skip-git-repo-check', '--sandbox', 'read-only',
                 '-m', model, '-c', 'model_reasoning_effort="low"',
                 '-c', 'approval_policy="never"', '--output-schema', str(schema_path),
                 '-o', str(output), '-',
-            ], input=prompt, text=True, cwd=folder, capture_output=True,
+            ], input=prompt, text=True, cwd=folder, env=hub_config.codex_provider_env(), capture_output=True,
                 check=True, timeout=45)
             answer = output.read_text(encoding='utf-8')
             status = 200

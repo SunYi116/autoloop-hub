@@ -307,17 +307,76 @@ def discover_codex_models(codex_home: Path | None = None) -> list[str]:
     return seen
 
 
+def get_codex_provider() -> dict | None:
+    """Return optional custom OpenAI-compatible Codex provider config from hub-config.json."""
+    raw = load_hub_config().get("codex_provider")
+    if isinstance(raw, dict) and str(raw.get("name") or "").strip() and str(raw.get("base_url") or "").strip():
+        return raw
+    return None
+
+
+def codex_provider_args(provider: dict | None = None) -> list[str]:
+    """Build `-c` override flags so `codex exec --ignore-user-config` routes through a configured provider."""
+    cfg = provider if provider is not None else get_codex_provider()
+    if not isinstance(cfg, dict):
+        return []
+    name = str(cfg.get("name") or "").strip()
+    base_url = str(cfg.get("base_url") or "").strip()
+    if not name or not base_url:
+        return []
+    display = str(cfg.get("display_name") or name).strip()
+    wire_api = str(cfg.get("wire_api") or "responses").strip()
+    env_key = str(cfg.get("env_key") or "").strip()
+    args = [
+        "-c", f'model_provider="{name}"',
+        "-c", f'model_providers.{name}.name="{display}"',
+        "-c", f'model_providers.{name}.base_url="{base_url}"',
+        "-c", f'model_providers.{name}.wire_api="{wire_api}"',
+    ]
+    if env_key:
+        args += ["-c", f'model_providers.{name}.env_key="{env_key}"']
+    return args
+
+
+def codex_provider_env(base_env: dict | None = None, provider: dict | None = None) -> dict:
+    """Ensure the custom provider's env_key is present in child env (with ~/.config/environment.d fallback on Linux)."""
+    env = dict(os.environ if base_env is None else base_env)
+    cfg = provider if provider is not None else get_codex_provider()
+    if not isinstance(cfg, dict):
+        return env
+    env_key = str(cfg.get("env_key") or "").strip()
+    if env_key and not env.get(env_key):
+        env_d = HOME / ".config" / "environment.d"
+        if env_d.is_dir():
+            for conf in sorted(env_d.glob("*.conf")):
+                try:
+                    for line in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        line = line.strip()
+                        if line.startswith(f"{env_key}="):
+                            val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                            if val:
+                                env[env_key] = val
+                                return env
+                except OSError:
+                    continue
+    return env
+
+
 def resolve_codex_model(
     requested: str | None = None,
     *,
     codex_home: Path | None = None,
     fallback: str = "gpt-6-luna",
 ) -> str:
-    """Resolve an active Codex model from live models_cache.json, auto-migrating retired model names."""
+    """Resolve an active Codex model: honor custom codex_provider, else read live models_cache.json."""
     env_model = (os.environ.get("AUTOLOOP_CODEX_MODEL") or "").strip()
+    provider = get_codex_provider()
+    prov_model = str(provider.get("model") or "").strip() if isinstance(provider, dict) else ""
     cfg_model = str(load_hub_config().get("codex_model") or "").strip()
-    raw = (requested or env_model or cfg_model).strip()
+    raw = (requested or env_model or prov_model or cfg_model).strip()
     candidate = "" if raw.lower() == "auto" else raw
+    if provider is not None:
+        return candidate or fallback
     cached = discover_codex_models(codex_home)
     if candidate:
         if cached and candidate not in cached:
