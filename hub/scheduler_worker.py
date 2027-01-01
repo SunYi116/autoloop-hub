@@ -39,7 +39,6 @@ import brain_index  # noqa: E402
 import hub_config  # noqa: E402
 import ops_inbox  # noqa: E402
 import reflect_worker  # noqa: E402
-import repo_sync  # noqa: E402
 import tasks  # noqa: E402
 
 ROOT = hub_config.ROOT

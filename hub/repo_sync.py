@@ -25,7 +25,20 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
 
 import hub_config  # noqa: E402
 
-REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+OWNER_SEG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+REPO_SEG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
+
+
+def _is_safe_repo_name(name: str) -> bool:
+    parts = str(name or "").split("/")
+    if len(parts) != 2:
+        return False
+    owner, repo = parts
+    if not OWNER_SEG_RE.match(owner) or not REPO_SEG_RE.match(repo):
+        return False
+    if repo in (".", "..") or ".." in repo:
+        return False
+    return True
 
 
 def _chmod_0600(path: Path) -> None:
@@ -49,10 +62,11 @@ def _write_json_atomic(path: Path, data: dict) -> None:
 def discover_github_repos(owner: str, *, limit: int = 200, runner=None) -> list[dict]:
     """List repositories under `owner` using `gh repo list`."""
     owner = str(owner or "").strip()
-    if not owner or owner.startswith("<"):
-        raise ValueError("hub-config.json owner must be configured before running repo_sync")
+    if not owner or owner.startswith("<") or not OWNER_SEG_RE.match(owner):
+        raise ValueError("hub-config.json owner must be a valid GitHub login before running repo_sync")
+    gh_bin = hub_config.resolve_cmd("gh")
     cmd = [
-        "gh",
+        gh_bin,
         "repo",
         "list",
         owner,
@@ -62,7 +76,16 @@ def discover_github_repos(owner: str, *, limit: int = 200, runner=None) -> list[
         "nameWithOwner,isArchived,isFork,isPrivate,defaultBranchRef,pushedAt,description",
     ]
     run_fn = runner or subprocess.run
-    proc = run_fn(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45, check=False)
+    proc = run_fn(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=45,
+        check=False,
+        **hub_config.subprocess_kwargs(),
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"gh repo list failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:240]}")
     raw = json.loads(proc.stdout or "[]")
@@ -73,7 +96,7 @@ def discover_github_repos(owner: str, *, limit: int = 200, runner=None) -> list[
 
 def _normalize_repo_meta(item: dict) -> dict | None:
     name = str(item.get("nameWithOwner") or "").strip()
-    if not REPO_NAME_RE.match(name):
+    if not _is_safe_repo_name(name):
         return None
     branch_ref = item.get("defaultBranchRef")
     default_branch = str(branch_ref.get("name") if isinstance(branch_ref, dict) else (branch_ref or "main")).strip() or "main"
@@ -192,7 +215,12 @@ def sync_repos_into_config(
         missing_remote = bool(discovered) and (meta is None)
         if is_archived or missing_remote:
             archived_or_missing.append(repo_name)
-        tier = "proposal_only" if (low in prop_lower or entry.get("managed_tier") == "proposal_only") else "active"
+        if low in auto_lower:
+            tier = "active"
+        elif low in prop_lower or entry.get("managed_tier") == "proposal_only":
+            tier = "proposal_only"
+        else:
+            tier = "active"
         if tier == "proposal_only":
             proposal_count += 1
         else:
@@ -270,21 +298,33 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args(argv)
 
-    rs_cfg = hub_config.repo_sync_config()
+    cfg_path = Path(args.config).expanduser().resolve() if args.config else hub_config.HUB_CONFIG_PATH
+    file_cfg = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                file_cfg = loaded
+        except (OSError, json.JSONDecodeError):
+            file_cfg = {}
+
+    rs_cfg = dict(hub_config.repo_sync_config())
+    if isinstance(file_cfg.get("repo_sync"), dict):
+        rs_cfg.update(file_cfg["repo_sync"])
+
     if not args.force and not rs_cfg.get("enabled", False):
         out = {"ok": True, "status": "disabled", "hint": "set repo_sync.enabled=true or pass --force"}
         print(json.dumps(out, ensure_ascii=True, indent=2) if args.as_json else "[repo_sync] disabled (set repo_sync.enabled=true or --force)")
         return 0
 
-    owner = (args.owner or hub_config.get_owner()).strip()
-    cfg_path = Path(args.config).expanduser().resolve() if args.config else hub_config.HUB_CONFIG_PATH
+    owner = (args.owner or str(file_cfg.get("owner") or "") or hub_config.get_owner()).strip()
     inv_rel = str(rs_cfg.get("inventory_path") or "state/repos-inventory.json")
     inv_path = Path(os.path.expanduser(inv_rel))
     if not inv_path.is_absolute():
-        inv_path = hub_config.ROOT / inv_path
+        inv_path = (cfg_path.parent if args.config else hub_config.ROOT) / inv_path
 
     discovered = discover_github_repos(owner, limit=args.limit)
-    res = sync_repos_into_config(cfg_path, discovered, policy=rs_cfg, inventory_path=inv_path, dry_run=args.dry_run)
+    res = sync_repos_into_config(cfg_path, discovered, policy=None, inventory_path=inv_path, dry_run=args.dry_run)
     if args.as_json:
         text = json.dumps(res, ensure_ascii=False, indent=2)
     else:

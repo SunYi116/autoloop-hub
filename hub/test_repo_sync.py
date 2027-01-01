@@ -64,6 +64,9 @@ class TestRepoSync(unittest.TestCase):
                 {"nameWithOwner": "example-user/old-archive", "isArchived": True, "isFork": False, "isPrivate": False},
                 {"nameWithOwner": "example-user/ignore-me", "isArchived": False, "isFork": False, "isPrivate": False},
                 {"nameWithOwner": "../evil/traversal", "isArchived": False, "isFork": False, "isPrivate": False},
+                {"nameWithOwner": "../evil", "isArchived": False, "isFork": False, "isPrivate": False},
+                {"nameWithOwner": "owner/..", "isArchived": False, "isFork": False, "isPrivate": False},
+                {"nameWithOwner": "-evil/-repo", "isArchived": False, "isFork": False, "isPrivate": False},
             ]
 
             res1 = repo_sync.sync_repos_into_config(cfg_path, discovered, inventory_path=inv_path)
@@ -118,6 +121,36 @@ class TestRepoSync(unittest.TestCase):
                 with patch.object(sys, "stdout", cp1252):
                     rc = repo_sync.main(["--json"])
                 self.assertEqual(rc, 0)
+
+    def test_cli_custom_config_preserves_target_repo_sync_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            custom_cfg = Path(td) / "custom-hub.json"
+            custom_cfg.write_text(
+                json.dumps(
+                    {
+                        "owner": "custom-owner",
+                        "repo_sync": {
+                            "enabled": True,
+                            "exclude_repos": ["custom-owner/skip-this"],
+                            "inventory_path": "inv.json",
+                        },
+                        "repos": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_repos = [
+                {"nameWithOwner": "custom-owner/keep-this", "isArchived": False, "isFork": False, "isPrivate": True},
+                {"nameWithOwner": "custom-owner/skip-this", "isArchived": False, "isFork": False, "isPrivate": False},
+            ]
+            with patch.object(repo_sync, "discover_github_repos", return_value=fake_repos) as mock_disc:
+                rc = repo_sync.main(["--config", str(custom_cfg), "--json"])
+            self.assertEqual(rc, 0)
+            mock_disc.assert_called_once_with("custom-owner", limit=200)
+            saved = json.loads(custom_cfg.read_text(encoding="utf-8"))
+            self.assertIn("custom-owner/keep-this", saved["repos"])
+            self.assertNotIn("custom-owner/skip-this", saved["repos"])
+            self.assertTrue((Path(td) / "inv.json").is_file())
 
 
 if __name__ == "__main__":
