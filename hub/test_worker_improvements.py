@@ -228,6 +228,123 @@ class TestWorkerImprovements(unittest.TestCase):
             self.assertIn('model_providers.custom_gw.base_url="https://example.invalid/v1"', cmd)
             self.assertIn('model_providers.custom_gw.env_key="CUSTOM_GW_KEY"', cmd)
 
+    def test_attention_only_feishu_suppresses_routine_pr_and_delivery_notices(self) -> None:
+        import json
+        import os
+        import subprocess
+        import shutil
+        import tempfile
+        from unittest.mock import patch
+        import hub_config
+        import tasks
+        import worker
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "hub-config.json"
+            cfg_path.write_text(json.dumps({"notifications": {"attention_only": True}}), encoding="utf-8")
+            with patch.object(hub_config, "HUB_CONFIG_PATH", cfg_path), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AUTOLOOP_ATTENTION_ONLY_FEISHU", None)
+                self.assertTrue(hub_config.attention_only_feishu())
+                # Explicit env false must override hub-config.json true.
+                with patch.dict(os.environ, {"AUTOLOOP_ATTENTION_ONLY_FEISHU": "0"}, clear=False):
+                    self.assertFalse(hub_config.attention_only_feishu())
+                with patch.dict(os.environ, {"AUTOLOOP_ATTENTION_ONLY_FEISHU": "false"}, clear=False):
+                    self.assertFalse(hub_config.attention_only_feishu())
+
+            cfg_path.write_text(json.dumps({"notifications": {"attention_only": False}}), encoding="utf-8")
+            with patch.object(hub_config, "HUB_CONFIG_PATH", cfg_path):
+                with patch.dict(os.environ, {"AUTOLOOP_ATTENTION_ONLY_FEISHU": "1"}, clear=False):
+                    self.assertTrue(hub_config.attention_only_feishu())
+
+            # Exercise worker.run_queue() notice suppression vs ask preservation vs normal receipt.
+            with patch.object(tasks, "ROOT", Path(td)), \
+                 patch.object(worker.telemetry, "ROOT", Path(td)), \
+                 patch.dict(os.environ, {"AGENT_AUTOLOOP_CONTEXT": ""}, clear=False):
+                db = tasks.connect()
+                tasks.add(db, {
+                    "id": "t-attn-1",
+                    "title": "Routine PR task",
+                    "kind": "develop",
+                    "repo": "<your-github>/<your-repo>",
+                    "goal": "test notice suppression",
+                    "acceptance": "tests pass",
+                    "allowed_paths": ["docs/**"],
+                })
+                receipt_calls = []
+                with patch.object(worker, "execute", return_value=("review", {"pr": "https://github.com/example/repo/pull/1"})), \
+                     patch.object(worker, "receipt", side_effect=lambda *a, **kw: receipt_calls.append((a, kw))), \
+                     patch.object(hub_config, "attention_only_feishu", return_value=True):
+                    worker.run_queue(db, develop_only=True)
+                self.assertEqual(receipt_calls, [])
+
+                # When attention IS required (paused_downstream ask card), receipt still fires even under attention_only=True.
+                tasks.add(db, {
+                    "id": "t-attn-ask",
+                    "title": "Major impact PR task",
+                    "kind": "develop",
+                    "repo": "<your-github>/<your-repo>",
+                    "goal": "test ask preservation",
+                    "acceptance": "tests pass",
+                    "allowed_paths": ["docs/**"],
+                })
+                with patch.object(worker, "execute", return_value=("review", {
+                         "pr": "https://github.com/example/repo/pull/2",
+                         "paused_downstream": ["t-down-1"],
+                         "plan_impact": {"reason": "major delta"},
+                     })), \
+                     patch.object(worker, "receipt", side_effect=lambda *a, **kw: receipt_calls.append((a, kw))), \
+                     patch.object(hub_config, "attention_only_feishu", return_value=True):
+                    worker.run_queue(db, develop_only=True)
+                self.assertEqual(len(receipt_calls), 1)
+                self.assertIn("执行结果影响后续计划", receipt_calls[0][0][0])
+
+                receipt_calls.clear()
+                tasks.add(db, {
+                    "id": "t-attn-2",
+                    "title": "Normal PR task",
+                    "kind": "develop",
+                    "repo": "<your-github>/<your-repo>",
+                    "goal": "test normal receipt",
+                    "acceptance": "tests pass",
+                    "allowed_paths": ["docs/**"],
+                })
+                with patch.object(worker, "execute", return_value=("review", {"pr": "https://github.com/example/repo/pull/3"})), \
+                     patch.object(worker, "receipt", side_effect=lambda *a, **kw: receipt_calls.append((a, kw))), \
+                     patch.object(hub_config, "attention_only_feishu", return_value=False):
+                    worker.run_queue(db, develop_only=True)
+                self.assertEqual(len(receipt_calls), 1)
+                self.assertIn("PR 已提交", receipt_calls[0][0][0])
+                db.close()
+
+        # Verify delivery-autofix.ts env-first override logic & template sync.
+        delivery_src = (ROOT / "hub" / "delivery-autofix.ts").read_text(encoding="utf-8")
+        self.assertIn("function resolveAttentionOnlyFeishu(", delivery_src)
+        self.assertIn("has(issue, \"deliver-attended\") || attentionOnlyFeishu", delivery_src)
+        if shutil.which("node"):
+            m_idx = delivery_src.index("function resolveAttentionOnlyFeishu(")
+            fn_end = delivery_src.index("\nconst attentionOnlyFeishu", m_idx)
+            js_fn = (
+                delivery_src[m_idx:fn_end]
+                .replace(": unknown", "")
+                .replace(": any", "")
+                .replace(": boolean", "")
+            )
+            probe = (
+                js_fn
+                + "\nconst assert = require('assert');"
+                + "\nassert.strictEqual(resolveAttentionOnlyFeishu('', {notifications:{attention_only:true}}), true);"
+                + "\nassert.strictEqual(resolveAttentionOnlyFeishu('0', {notifications:{attention_only:true}}), false);"
+                + "\nassert.strictEqual(resolveAttentionOnlyFeishu('false', {notifications:{attention_only:true}}), false);"
+                + "\nassert.strictEqual(resolveAttentionOnlyFeishu('yes', {notifications:{attention_only:false}}), true);"
+                + "\nassert.strictEqual(resolveAttentionOnlyFeishu(undefined, {}), false);"
+            )
+            res = subprocess.run(["node", "-e", probe], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        example_cfg = json.loads((ROOT / "configs" / "hub-config.example.json").read_text(encoding="utf-8"))
+        self.assertIn("notifications", example_cfg)
+        self.assertIn("attention_only", example_cfg["notifications"])
+
 
 from test_autonomous_loop import TestAutonomousFactoryV2  # noqa: E402, F401
 
