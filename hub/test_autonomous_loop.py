@@ -668,27 +668,77 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                 self.assertEqual(len(card["items"]), 1)
                 self.assertTrue((root / "state" / "latest_batch_card.json").is_file())
 
-                # Bulk reply parsing: all recommended + mixed shorthand + invalid index safety
+                # Bulk reply parsing: redline exemption, state_digest expiry, mixed shorthand, invalid index
                 sample_items = [
-                    {"num": 1, "recommended": "A"},
-                    {"num": 2, "recommended": "A"},
-                    {"num": 3, "recommended": "A"},
+                    {"num": 1, "item_id": "clar-1", "state_digest": "aaa", "is_redline": False, "recommended": "A"},
+                    {"num": 2, "item_id": "esc-2", "state_digest": "bbb", "is_redline": True, "recommended": "A"},
+                    {"num": 3, "item_id": "prop-3", "state_digest": "ccc", "is_redline": False, "recommended": "A"},
                 ]
-                all_dec = scheduler_worker.parse_batch_owner_reply("全按推荐", sample_items)
-                self.assertEqual([d["choice"] for d in all_dec], ["A", "A", "A"])
-                mixed = scheduler_worker.parse_batch_owner_reply("1A 2b 3跳过 99A", sample_items)
+                all_dec = scheduler_worker.parse_batch_owner_reply(
+                    "全按推荐",
+                    sample_items,
+                    current_digests={"clar-1": "aaa", "esc-2": "bbb", "prop-3": "DRIFTED"},
+                )
                 self.assertEqual(
-                    mixed,
+                    [(d["num"], d["action"], d["choice"]) for d in all_dec],
                     [
-                        {"num": 1, "choice": "A", "action": "select"},
-                        {"num": 2, "choice": "B", "action": "select"},
-                        {"num": 3, "choice": "skip", "action": "skip"},
+                        (1, "select", "A"),
+                        (2, "blocked_redline", "hold"),
+                        (3, "skipped_stale", "skip"),
                     ],
+                )
+                mixed = scheduler_worker.parse_batch_owner_reply(
+                    "1A 2A 3跳过 99A",
+                    sample_items,
+                    current_digests={"clar-1": "aaa", "esc-2": "bbb", "prop-3": "ccc"},
+                )
+                self.assertEqual(
+                    [(d["num"], d["action"], d["choice"]) for d in mixed],
+                    [(1, "select", "A"), (2, "select", "A"), (3, "skip", "skip")],
                 )
                 db.close()
             finally:
                 tasks.ROOT = old_root
                 tasks.REPOSITORIES = old_repos
+
+    def test_v21_lesson_path_hard_filter_zero_match_pruning_and_safe_deploy_non_hub(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td) / "brain"
+            (brain / "lessons").mkdir(parents=True)
+            (brain / "lessons" / "2027-01-01-hub-worker.md").write_text(
+                "# Worker lock race\n- Repo: `org/repo-a`\n- Paths: `hub/`\n- Guard PR: `none`\n- Lock contention detail.\n",
+                encoding="utf-8",
+            )
+            (brain / "lessons" / "2027-01-01-hub-resolved.md").write_text(
+                "# Worker lock resolved\n- Repo: `org/repo-a`\n- Paths: `hub/`\n- Guard PR: `merged #38`\n- Already fixed.\n",
+                encoding="utf-8",
+            )
+            # Zero match on unrelated path prefix -> 0 injected (never pad irrelevant notes)
+            none_hits = brain_index.retrieve_relevant_lessons(
+                brain, "org/repo-a", "worker lock", target_paths=["scripts/"], limit=3
+            )
+            self.assertEqual(none_hits, [])
+            # Exact path match returns only active (non-merged) lesson
+            matched = brain_index.retrieve_relevant_lessons(
+                brain, "org/repo-a", "worker lock", target_paths=["hub/worker.py"], limit=3
+            )
+            self.assertEqual([m["stem"] for m in matched], ["2027-01-01-hub-worker"])
+
+            # Pruning archives merged guard_pr lessons cleanly
+            pruned = reflect_worker.prune_stale_lessons(brain, max_age_days=60)
+            self.assertEqual(len(pruned["pruned"]), 1)
+            self.assertEqual(pruned["pruned"][0]["file"], "2027-01-01-hub-resolved.md")
+            self.assertTrue((brain / "archive" / "lessons" / "2027-01-01-hub-resolved.md").is_file())
+
+        # safe_deploy_hub ignores non-hub dirs (collab/, skills/) while still blocking .github/ and ops/
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import safe_deploy_hub
+        ok_non_hub, bad_non_hub = safe_deploy_hub.is_safe_diff(["hub/worker.py", "collab/codex-worker", "skills/arch-how/SKILL.md"])
+        self.assertTrue(ok_non_hub)
+        self.assertEqual(bad_non_hub, [])
+        ok_ops, bad_ops = safe_deploy_hub.is_safe_diff(["hub/worker.py", "ops/delivery.json"])
+        self.assertFalse(ok_ops)
+        self.assertEqual(bad_ops, ["ops/delivery.json"])
 
 
 if __name__ == "__main__":

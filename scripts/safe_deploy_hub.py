@@ -38,6 +38,9 @@ import time
 
 HUB_ROOT = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (Path.home() / ".agent-autoloop"))
 SAFE_DEPLOY_PREFIXES = ("hub/", "scripts/", "configs/", "docs/", "README.md", "AGENTS.md")
+# Non-hub auxiliary folders that are ignored during hub bin/ hot-deploy (never copied, never block hub/).
+# High-risk directories such as `.github/` and `ops/` remain strictly blocked.
+IGNORED_NON_HUB_PREFIXES = ("collab/", "skills/", "dashboard/", "optional/", "apps/")
 DEPLOY_SCRIPT_NAMES = ("patch_delivery_dynamic_model.py", "safe_deploy_hub.py")
 CANARY_TESTS = (
     "hub/test_watchdog.py",
@@ -50,9 +53,10 @@ MAX_BACKUPS = 10
 
 
 def is_safe_diff(changed_files: list[str]) -> tuple[bool, list[str]]:
+    allowed = SAFE_DEPLOY_PREFIXES + IGNORED_NON_HUB_PREFIXES
     disallowed = [
         f for f in changed_files
-        if not any(f == p or f.startswith(p) for p in SAFE_DEPLOY_PREFIXES)
+        if not any(f == p or f.startswith(p) for p in allowed)
     ]
     return (len(disallowed) == 0), disallowed
 

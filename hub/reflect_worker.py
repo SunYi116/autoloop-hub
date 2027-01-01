@@ -97,14 +97,22 @@ def reflect_merged_commit(
     lessons_dir.mkdir(parents=True, exist_ok=True)
     date_str = time.strftime("%Y-%m-%d", time.gmtime())
     short_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:6]
+    host_tag = _slugify(os.environ.get("AUTOLOOP_NODE_TAG") or "hub", fallback="hub")[:12]
     slug = _slugify(clean_subject, fallback="merge-lesson")
-    note_path = lessons_dir / f"{date_str}-{slug}-{short_hash}.md"
+    note_path = lessons_dir / f"{date_str}-{host_tag}-{slug}-{short_hash}.md"
 
     structural = _is_structural_candidate(clean_findings, clean_files)
+    path_prefixes: list[str] = []
+    for cf in clean_files:
+        prefix = cf.split("/", 1)[0] + "/" if "/" in cf else cf
+        if prefix not in path_prefixes:
+            path_prefixes.append(prefix)
     lines = [
         f"# {clean_subject[:80]}",
         "",
         f"- Repo: `{repo}` (`{sha[:12]}`)",
+        f"- Paths: {', '.join(f'`{p}`' for p in path_prefixes[:6]) if path_prefixes else 'none'}",
+        "- Guard PR: `none`",
         f"- Repair turns: `{int(repair_turns)}`",
         f"- Structural enforcement candidate: `{'yes' if structural else 'review'}`",
     ]
@@ -264,6 +272,52 @@ def mark_lint_promoted(backlog_path: Path, line_numbers: list[int], task_id: str
         tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
         tmp.replace(backlog_path)
     return stamped
+
+
+def prune_stale_lessons(
+    brain_dir: Path,
+    *,
+    max_age_days: int = 60,
+    merged_guard_prs: set[str] | None = None,
+    now_ts: float | None = None,
+) -> dict:
+    """Archive lessons whose guard PR is merged or that exceeded `max_age_days` without hits."""
+    brain_dir = Path(brain_dir)
+    lessons_dir = brain_dir / "lessons"
+    archive_dir = brain_dir / "archive" / "lessons"
+    if not lessons_dir.is_dir():
+        return {"pruned": [], "kept": 0}
+    now_val = time.time() if now_ts is None else float(now_ts)
+    merged_set = {str(x).strip().lower() for x in (merged_guard_prs or set()) if str(x).strip()}
+    pruned: list[dict] = []
+    kept = 0
+    for md in sorted(lessons_dir.glob("*.md")):
+        if md.name.startswith(".") or md.is_symlink():
+            continue
+        try:
+            raw = md.read_text(encoding="utf-8", errors="replace")
+            age_days = (now_val - md.stat().st_mtime) / 86400.0
+        except OSError:
+            continue
+        reason = ""
+        if brain_index._guard_pr_resolved(raw):
+            reason = "guard_pr_resolved"
+        else:
+            m_pr = brain_index._GUARD_PR_LINE_RE.search(raw)
+            pr_val = m_pr.group(1).strip().lower() if m_pr else ""
+            if pr_val and pr_val in merged_set:
+                reason = "guard_pr_merged"
+            elif max_age_days > 0 and age_days >= max_age_days:
+                reason = f"stale_{int(age_days)}d"
+        if reason:
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            md.replace(archive_dir / md.name)
+            pruned.append({"file": md.name, "reason": reason})
+        else:
+            kept += 1
+    if pruned:
+        brain_index.rebuild_brain_index(brain_dir)
+    return {"pruned": pruned, "kept": kept}
 
 
 def main(argv: list[str] | None = None) -> int:

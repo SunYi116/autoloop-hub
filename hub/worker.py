@@ -612,7 +612,7 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
                 hub_config.ROOT / 'brain',
                 repo,
                 f"{task['title']}\n{task['goal']}",
-                limit=4,
+                limit=3,
                 max_chars=2200,
             )
             prompt += brain_index.format_lessons_context(lessons)

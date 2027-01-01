@@ -542,19 +542,36 @@ def promote_recurring_lint_tasks(
 
 
 def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
-    """Build one consolidated Chinese digest + numbered batch-approval card supporting `全按推荐`."""
+    """Build one consolidated Chinese digest + numbered batch-approval card with state digests & redline protection."""
     qc = mise.get("queue_counts") or {}
     exp_c = (mise.get("experiment_lane") or {}).get("counts") or {}
     items: list[dict] = []
 
-    def _add_item(kind: str, repo: str, title: str, detail: str, options: list[str] | None = None) -> None:
+    def _add_item(
+        kind: str,
+        repo: str,
+        title: str,
+        detail: str,
+        options: list[str] | None = None,
+        *,
+        is_redline: bool = False,
+        state_anchor: str = "",
+    ) -> None:
         num = len(items) + 1
+        clean_title = brain_index.sanitize_brain_text(title)[:120]
+        clean_detail = brain_index.sanitize_brain_text(detail)[:240]
+        redline_flag = bool(is_redline or REDLINE_KEYWORD_RE.search(f"{clean_title}\n{clean_detail}"))
+        raw_key = f"{kind}|{repo}|{clean_title}|{state_anchor or mise.get('mise_hash', '')}"
+        digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
         items.append({
             "num": num,
+            "item_id": f"{kind}-{digest[:8]}",
+            "state_digest": digest,
+            "is_redline": redline_flag,
             "kind": kind,
             "repo": repo,
-            "title": brain_index.sanitize_brain_text(title)[:120],
-            "detail": brain_index.sanitize_brain_text(detail)[:240],
+            "title": clean_title,
+            "detail": clean_detail,
             "recommended": "A",
             "options": options or ["A: 采纳推荐方案 (推荐)", "B: 稍后手动处理", "C: 跳过"],
         })
@@ -568,7 +585,13 @@ def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
             options=list(clar.get("options") or []),
         )
     for esc in cycle_result.get("escalations") or []:
-        _add_item("escalation", str(esc.get("repo") or ""), str(esc.get("title") or "升级确认"), str(esc.get("reason") or ""))
+        _add_item(
+            "escalation",
+            str(esc.get("repo") or ""),
+            str(esc.get("title") or "升级确认"),
+            str(esc.get("reason") or ""),
+            is_redline=True,
+        )
     for dg in cycle_result.get("downgraded") or []:
         _add_item(
             "proposal",
@@ -576,9 +599,10 @@ def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
             str(dg.get("title") or "草案任务"),
             f"已降级为 {dg.get('kind', 'plan')}（{dg.get('reason', '')}）",
             options=["A: 保留 plan 草案执行 (推荐)", "B: 调整范围后重排", "C: 取消此项"],
+            is_redline=(dg.get("reason") == "downgraded_redline_to_plan"),
         )
     for gid in cycle_result.get("promoted_guards") or []:
-        _add_item("lint_promotion", "", f"高频教训升格守卫 `{gid}`", "同类问题复现 >= 2 次，已自动建低优守卫任务。")
+        _add_item("lint_promotion", "", f"高频教训升格守卫 `{gid}`", "同类问题复现 >= 2 次，已自动建低优守卫任务。", state_anchor=gid)
 
     lines = [
         "### Autoloop 值班主管聚合简报",
@@ -592,35 +616,61 @@ def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
         lines.append(f"- 开放 PR（{len(open_prs)}）：{pr_bits}")
     if items:
         lines.append("")
-        lines.append("#### 待你一次批复（括号内为推荐项）")
+        lines.append("#### 待你一次批复（括号内为推荐项；标 [红线] 项不参与全按推荐）")
         for it in items:
-            lines.append(f"{it['num']}. [{it['kind']}] **{it['title']}** — {it['detail']}")
+            badge = "[红线] " if it["is_redline"] else ""
+            lines.append(f"{it['num']}. {badge}[{it['kind']}] **{it['title']}** — {it['detail']}")
             lines.append("   " + " | ".join(it["options"]))
         lines.append("")
-        lines.append("回复「全按推荐」或「1A 2B 3跳过」即可一次批复。")
+        lines.append("回复「全按推荐」或「1A 2B 3跳过」即可一次批复（红线项须显式指定序号确认）。")
     return {"summary_md": "\n".join(lines), "items": items}
 
 
-def parse_batch_owner_reply(reply_text: str, items: list[dict]) -> list[dict]:
-    """Parse bulk owner reply (`全按推荐` or `1A 2B 3跳过`) into structured per-item decisions."""
+def parse_batch_owner_reply(
+    reply_text: str,
+    items: list[dict],
+    *,
+    current_digests: dict[str, str] | None = None,
+) -> list[dict]:
+    """Parse bulk owner reply (`全按推荐` or `1A 2B 3跳过`) with state-digest expiry and redline protection."""
     if not items or not isinstance(reply_text, str) or not reply_text.strip():
         return []
     valid_nums = {int(it["num"]): it for it in items if isinstance(it, dict) and "num" in it}
+
+    def _is_stale(it: dict) -> bool:
+        if current_digests is None:
+            return False
+        iid = str(it.get("item_id") or "")
+        expected = str(it.get("state_digest") or "")
+        if not iid or not expected:
+            return False
+        return current_digests.get(iid) != expected
+
     if BATCH_ALL_RE.match(reply_text):
-        return [
-            {"num": num, "choice": str(it.get("recommended") or "A").upper(), "action": "select"}
-            for num, it in sorted(valid_nums.items())
-        ]
+        out: list[dict] = []
+        for num, it in sorted(valid_nums.items()):
+            if _is_stale(it):
+                out.append({"num": num, "item_id": it.get("item_id", ""), "choice": "skip", "action": "skipped_stale"})
+            elif it.get("is_redline"):
+                out.append({"num": num, "item_id": it.get("item_id", ""), "choice": "hold", "action": "blocked_redline"})
+            else:
+                out.append({"num": num, "item_id": it.get("item_id", ""), "choice": str(it.get("recommended") or "A").upper(), "action": "select"})
+        return out
+
     decisions: dict[int, dict] = {}
     for m in BATCH_ITEM_RE.finditer(reply_text):
         num = int(m.group(1))
         if num not in valid_nums:
             continue
+        it = valid_nums[num]
+        if _is_stale(it):
+            decisions[num] = {"num": num, "item_id": it.get("item_id", ""), "choice": "skip", "action": "skipped_stale"}
+            continue
         raw_choice = m.group(2).strip().lower()
         if raw_choice in ("跳过", "skip"):
-            decisions[num] = {"num": num, "choice": "skip", "action": "skip"}
+            decisions[num] = {"num": num, "item_id": it.get("item_id", ""), "choice": "skip", "action": "skip"}
         else:
-            decisions[num] = {"num": num, "choice": raw_choice.upper(), "action": "select"}
+            decisions[num] = {"num": num, "item_id": it.get("item_id", ""), "choice": raw_choice.upper(), "action": "select"}
     return [decisions[n] for n in sorted(decisions)]
 
 
