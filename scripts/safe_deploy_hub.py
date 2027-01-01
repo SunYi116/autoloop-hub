@@ -114,8 +114,10 @@ def deploy_files_from_repo(repo_dir: Path, bin_dir: Path) -> list[str]:
 
 
 def run_canary_checks(repo_dir: Path, bin_dir: Path, *, skip_tasks_list: bool = False) -> tuple[bool, str]:
-    # 1. Bytecode compile every deployed .py file
+    # 1. Bytecode compile every deployed .py file (ignore hidden metadata dotfiles like macOS ._*.py)
     for py_file in sorted(bin_dir.glob("*.py")):
+        if py_file.name.startswith("."):
+            continue
         try:
             py_compile.compile(str(py_file), doraise=True)
         except py_compile.PyCompileError as exc:
@@ -144,16 +146,21 @@ def run_canary_checks(repo_dir: Path, bin_dir: Path, *, skip_tasks_list: bool = 
         if r_wd.returncode != 0:
             return False, f"cron_watchdog --dry-run failed: {(r_wd.stderr or r_wd.stdout).strip()[:240]}"
 
-    # 5. Core repo unit tests
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(repo_dir / "hub")
-    for test_rel in CANARY_TESTS:
-        tpath = repo_dir / test_rel
-        if not tpath.exists():
-            continue
-        r_test = subprocess.run([sys.executable, str(tpath)], cwd=str(repo_dir), env=env, capture_output=True, text=True, timeout=60)
-        if r_test.returncode != 0:
-            return False, f"canary test {test_rel} failed: {(r_test.stderr or r_test.stdout).strip()[-240:]}"
+    # 5. Core repo unit tests (isolated from host-local hub-config.json)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="canary-hub-") as iso_home:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{repo_dir / 'hub'}{os.pathsep}{repo_dir / 'memory'}"
+        env["AUTOLOOP_HUB_HOME"] = iso_home
+        env["AUTOLOOP_GITHUB_OWNER"] = "<your-github>"
+        env["AUTOLOOP_DEFAULT_REPO"] = "<your-github>/<your-repo>"
+        for test_rel in CANARY_TESTS:
+            tpath = repo_dir / test_rel
+            if not tpath.exists():
+                continue
+            r_test = subprocess.run([sys.executable, str(tpath)], cwd=str(repo_dir), env=env, capture_output=True, text=True, timeout=60)
+            if r_test.returncode != 0:
+                return False, f"canary test {test_rel} failed: {(r_test.stderr or r_test.stdout).strip()[-240:]}"
 
     return True, "ALL_CANARY_CHECKS_PASSED"
 

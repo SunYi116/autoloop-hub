@@ -73,7 +73,8 @@ class WatchdogTests(unittest.TestCase):
                     "claude": {"use": "claude", "model": "claude-opus-5-5"},
                 }
             }), encoding="utf-8")
-            changes = cron_watchdog.sync_codex_models(codex_home=codex_home, rules_path=rules)
+            with patch.object(cron_watchdog.hub_config, "get_codex_provider", return_value=None):
+                changes = cron_watchdog.sync_codex_models(codex_home=codex_home, rules_path=rules)
             self.assertEqual(changes, [
                 "config.toml:gpt-retired->gpt-next-gen",
                 "rules.json:codex:gpt-retired->gpt-next-gen",
