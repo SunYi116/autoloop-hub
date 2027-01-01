@@ -164,5 +164,31 @@ class TestWorkerImprovements(unittest.TestCase):
         setup_src = (repo_root / "scripts" / "setup.py").read_text(encoding="utf-8")
         self.assertIn("hub_config.py", setup_src)
 
+    def test_autofix_discipline_injects_premise_attack_on_turn_two_and_bad_example_cleanup(self) -> None:
+        t1 = autofix.build_autofix_discipline(1, "review")
+        self.assertIn("守卫测试铁律", t1)
+        self.assertIn("反面范例同波次清除", t1)
+        self.assertIn("执行举证段", t1)
+        self.assertNotIn("Attack-the-Premise", t1)
+
+        t2 = autofix.build_autofix_discipline(2, "vm-cpu")
+        self.assertIn("Attack-the-Premise", t2)
+        self.assertIn("第 2 轮前提证伪", t2)
+        self.assertIn("vm-cpu", t2)
+
+    def test_worker_develop_discipline_and_review_static_inference_contract(self) -> None:
+        d1 = worker.build_develop_discipline(is_repair=False, attempt=1)
+        self.assertIn("legacy/dead examples", d1)
+        self.assertIn("verification evidence", d1)
+        self.assertNotIn("Attack-the-Premise", d1)
+
+        d2 = worker.build_develop_discipline(is_repair=True, attempt=2)
+        self.assertIn("Attack-the-Premise", d2)
+
+        worker_src = (ROOT / "hub" / "worker.py").read_text(encoding="utf-8")
+        self.assertIn("[未实跑推断]", worker_src)
+        delivery_src = (ROOT / "hub" / "delivery-autofix.ts").read_text(encoding="utf-8")
+        self.assertIn("[未实跑推断]", delivery_src)
+
 if __name__ == "__main__":
     unittest.main()

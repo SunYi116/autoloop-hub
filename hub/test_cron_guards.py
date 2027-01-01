@@ -17,7 +17,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cron_experiment_archive_guard as exp_guard
+import cron_neat_freak_check as neat_freak
 import cron_pr_batch_claude_digest as pr_digest
+import ruminate_reviews
 
 
 class TestPrBatchDigestGuard(unittest.TestCase):
@@ -175,6 +177,111 @@ class TestExperimentArchiveGuard(unittest.TestCase):
             # Restore write bit before TemporaryDirectory cleanup on Windows/POSIX
             for p in (backup_root / "exp-01__EXP_DONE").iterdir():
                 os.chmod(p, stat.S_IRUSR | stat.S_IWUSR)
+
+
+class TestReviewRumination(unittest.TestCase):
+    def test_clusters_recurring_rejections_and_redacts_private_values(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lan_ip = ".".join(["192", "168", "10", "5"])
+            home_path = "/" + "Users/" + "alice/secret.py"
+            r1 = root / "repairs" / "org__repo-a" / "11"
+            r2 = root / "repairs" / "org__repo-a" / "12"
+            r1.mkdir(parents=True)
+            r2.mkdir(parents=True)
+            (r1 / "request.json").write_text(json.dumps({
+                "repo": "org/repo-a",
+                "number": 11,
+                "kind": "review",
+                "findings": [
+                    {"title": f"1. Missing unit test for leak at {home_path}:42 ({lan_ip})"},
+                    {"title": "2. One-off typo in README"},
+                ],
+            }), encoding="utf-8")
+            (r2 / "request.json").write_text(json.dumps({
+                "repo": "org/repo-a",
+                "number": 12,
+                "kind": "review",
+                "findings": [
+                    {"title": f"3. Missing unit test for leak at {home_path}:99 ({lan_ip})"},
+                ],
+            }), encoding="utf-8")
+
+            tasks_dir = root / "tasks"
+            tasks_dir.mkdir(parents=True)
+            conn = sqlite3.connect(str(tasks_dir / "tasks.db"))
+            conn.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY, repo TEXT)")
+            conn.execute("CREATE TABLE history(seq INTEGER PRIMARY KEY, task TEXT, at TEXT, state TEXT, detail TEXT)")
+            conn.execute("INSERT INTO tasks(id, repo) VALUES('t-1', 'org/repo-b'), ('t-2', 'org/repo-b')")
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            conn.execute("INSERT INTO history(task, at, state, detail) VALUES('t-1', ?, 'blocked', '审查退回：缺少回归单测 #101')", (now_iso,))
+            conn.execute("INSERT INTO history(task, at, state, detail) VALUES('t-2', ?, 'blocked', '审查退回：缺少回归单测 #205')", (now_iso,))
+            conn.execute(
+                "INSERT INTO history(task, at, state, detail) VALUES('t-1', ?, 'running', ?)",
+                (now_iso, "Codex 正在修复提交 3e55d8222338c8b252dfdc30d38569d69b1ac337 的独立审查意见。"),
+            )
+            diag_json = json.dumps({"result": {"diagnosis": {"kind": "checkout", "summary": "GitHub 连接超时"}}}, ensure_ascii=False)
+            conn.execute("INSERT INTO history(task, at, state, detail) VALUES('t-1', ?, 'blocked', ?)", (now_iso, diag_json))
+            conn.execute("INSERT INTO history(task, at, state, detail) VALUES('t-2', ?, 'blocked', ?)", (now_iso, diag_json))
+            conn.commit()
+            conn.close()
+
+            report = ruminate_reviews.ruminate(root, days=30, min_count=2)
+            self.assertEqual(report["scanned_repairs"], 2)
+            self.assertEqual(report["scanned_history"], 4)
+            self.assertEqual(len(report["candidates"]), 3)
+            md = ruminate_reviews.format_markdown(report)
+            self.assertNotIn(lan_ip, md)
+            self.assertNotIn("alice", md)
+            self.assertIn("<redacted>", md)
+            self.assertIn("[checkout] GitHub 连接超时", md)
+            self.assertNotIn("正在修复提交", md)
+            self.assertNotIn("One-off typo", md)
+
+
+class TestNeatFreakMemoryAudit(unittest.TestCase):
+    def test_audit_detects_stale_paths_duplicates_and_applies_meditate_threshold(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            (repo / "hub").mkdir(parents=True)
+            (repo / "hub" / "existing.py").write_text("x = 1\n", encoding="utf-8")
+
+            sm_dir = root / "shared-memory" / "source"
+            sm_dir.mkdir(parents=True)
+            (sm_dir / "profile.md").write_text("# Profile\n- Keep concise replies\n", encoding="utf-8")
+            (sm_dir / "project.md").write_text(
+                "# Project\n"
+                "- Active entry `hub/existing.py`\n"
+                "- Removed entry `hub/deleted_one.py`\n"
+                "- Repeat rule for testing audit detection\n"
+                "- Repeat rule for testing audit detection\n",
+                encoding="utf-8",
+            )
+            findings = neat_freak.audit_memory_sources(sm_dir, [repo])
+            kinds = [f["kind"] for f in findings]
+            self.assertIn("stale_path", kinds)
+            self.assertIn("duplicate_bullet", kinds)
+            self.assertNotIn("hub/existing.py", " ".join(f["detail"] for f in findings))
+            # 2 actionable findings (< threshold 3) -> early exit ok=True
+            actionable = [f for f in findings if f["severity"] == "actionable"]
+            self.assertEqual(len(actionable), 2)
+            self.assertLess(len(actionable), neat_freak.MEDITATE_MIN_FINDINGS)
+
+            # Adding a 3rd actionable finding crosses the meditate threshold
+            (sm_dir / "project.md").write_text(
+                (sm_dir / "project.md").read_text(encoding="utf-8") + "- Another ghost `scripts/gone_two.py`\n",
+                encoding="utf-8",
+            )
+            findings_3 = neat_freak.audit_memory_sources(sm_dir, [repo])
+            actionable_3 = [f for f in findings_3 if f["severity"] == "actionable"]
+            self.assertGreaterEqual(len(actionable_3), neat_freak.MEDITATE_MIN_FINDINGS)
+
+            # 0-byte memory file is always critical regardless of threshold
+            (sm_dir / "broken.md").write_text("   \n", encoding="utf-8")
+            findings_crit = neat_freak.audit_memory_sources(sm_dir, [repo])
+            self.assertTrue(any(f["kind"] == "empty_file" and f["severity"] == "critical" for f in findings_crit))
 
 
 if __name__ == "__main__":
