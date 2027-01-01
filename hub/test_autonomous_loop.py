@@ -141,23 +141,25 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                     fp.close()
 
                 db = tasks.connect()
-                tasks.add(db, {"id": "live-task", "repo": "org/repo-a", "title": "Live", "goal": "g", "acceptance": "a", "kind": "develop"})
-                tasks.add(db, {"id": "dead-task", "repo": "org/repo-b", "title": "Dead", "goal": "g", "acceptance": "a", "kind": "develop"})
-                with patch.object(hub_config, "allow_same_repo_parallel", return_value=False):
-                    tasks.claim(db, kind="develop", max_running=2)
-                    tasks.claim(db, kind="develop", max_running=2)
-                with db:
-                    db.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps({"worker_pid": 999991}), "live-task"))
-                    db.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps({"worker_pid": 999992}), "dead-task"))
+                try:
+                    tasks.add(db, {"id": "live-task", "repo": "org/repo-a", "title": "Live", "goal": "g", "acceptance": "a", "kind": "develop"})
+                    tasks.add(db, {"id": "dead-task", "repo": "org/repo-b", "title": "Dead", "goal": "g", "acceptance": "a", "kind": "develop"})
+                    with patch.object(hub_config, "allow_same_repo_parallel", return_value=False):
+                        tasks.claim(db, kind="develop", max_running=2)
+                        tasks.claim(db, kind="develop", max_running=2)
+                    with db:
+                        db.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps({"worker_pid": 999991}), "live-task"))
+                        db.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps({"worker_pid": 999992}), "dead-task"))
 
-                with patch.object(worker, "pid_alive", side_effect=lambda p: p == 999991):
-                    recovered = worker.recover_orphaned_running(db, develop_only=True, max_slots=2)
-                self.assertEqual(recovered, ["dead-task"])
-                live_state = db.execute("SELECT state FROM tasks WHERE id='live-task'").fetchone()["state"]
-                dead_state = db.execute("SELECT state FROM tasks WHERE id='dead-task'").fetchone()["state"]
-                self.assertEqual(live_state, "running")
-                self.assertEqual(dead_state, "ready")
-                db.close()
+                    with patch.object(worker, "pid_alive", side_effect=lambda p: p == 999991):
+                        recovered = worker.recover_orphaned_running(db, develop_only=True, max_slots=2)
+                    self.assertEqual(recovered, ["dead-task"])
+                    live_state = db.execute("SELECT state FROM tasks WHERE id='live-task'").fetchone()["state"]
+                    dead_state = db.execute("SELECT state FROM tasks WHERE id='dead-task'").fetchone()["state"]
+                    self.assertEqual(live_state, "running")
+                    self.assertEqual(dead_state, "ready")
+                finally:
+                    db.close()
             finally:
                 tasks.ROOT = old_root
                 tasks.REPOSITORIES = old_repos

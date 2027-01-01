@@ -945,14 +945,21 @@ def pid_alive(pid: int) -> bool:
     if os.name == 'nt':
         try:
             import ctypes
+            from ctypes import wintypes
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
             kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if not handle:
                 return False
             try:
-                exit_code = ctypes.c_ulong()
+                exit_code = wintypes.DWORD()
                 if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                     return False
                 return exit_code.value == STILL_ACTIVE
@@ -1021,7 +1028,7 @@ def recover_orphaned_running(db, *, develop_only: bool = False, max_slots: int =
             if isinstance(wpid, int) and wpid != os.getpid() and pid_alive(wpid):
                 continue
         if tasks.requeue(db, task['id'], 'interrupted', receipt_triage.FAILURES['interrupted']):
-            print('中断的任务已自动排回队列：' + task['id'])
+            _safe_print('中断的任务已自动排回队列：' + task['id'])
             recovered_ids.append(task['id'])
             continue
         diagnosis = receipt_triage.diagnose('interrupted', task_id=task['id'])
