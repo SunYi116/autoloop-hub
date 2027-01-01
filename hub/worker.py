@@ -45,6 +45,14 @@ GIT = [GIT_BIN, '-c', 'core.quotePath=false', '-c', f'core.hooksPath={os.devnull
        '-c', f'credential.helper=!"{GH}" auth git-credential']
 
 
+def _safe_print(text: str) -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+        print(text.encode(enc, errors='replace').decode(enc, errors='replace'))
+
+
 def _repo_rules(repo):
     policy = hub_config.get_repo_policy(repo)
     return policy['allowed_paths'], policy['blocked_paths']
@@ -1041,7 +1049,7 @@ def run_queue(db, *, develop_only=False):
                 after = tasks.requeue(db, task['id'], kind, receipt_triage.FAILURES[kind])
                 if after:
                     telemetry.step(task, 'requeued')
-                    print(f'{task["title"]}：{receipt_triage.FAILURES[kind]} 已自动排回队列，{after[:16]}Z 后续跑。')
+                    _safe_print(f'{task["title"]}：{receipt_triage.FAILURES[kind]} 已自动排回队列，{after[:16]}Z 后续跑。')
                     return
             if can_retry and kind=='review_failed' and develop_only:
                 diagnosis={'decision':'retry','summary':f'第 {attempt} 次任务范围内自动修复后复审（最多 2 次）。','source':'开发规则'}
@@ -1066,7 +1074,7 @@ def run_queue(db, *, develop_only=False):
                 after = tasks.requeue(db, task['id'], kind, receipt_triage.FAILURES[kind])
                 if after:
                     telemetry.step(task, 'requeued')
-                    print(f'{task["title"]}：{receipt_triage.FAILURES[kind]} 已自动排回队列，{after[:16]}Z 后续跑。')
+                    _safe_print(f'{task["title"]}：{receipt_triage.FAILURES[kind]} 已自动排回队列，{after[:16]}Z 后续跑。')
                     return
             if develop_only and kind=='review_failed':
                 head = candidate_head(task)
