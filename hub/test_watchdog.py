@@ -19,6 +19,16 @@ class WatchdogTests(unittest.TestCase):
         self.assertTrue(cron_watchdog.is_transient_delivery_failure("Failed to connect to github.com port 443: timed out"))
         self.assertFalse(cron_watchdog.is_transient_delivery_failure("审查清单第 1、2 条还没有写处理决定。"))
 
+    def test_build_emit_command_uses_named_flags(self):
+        cmd = cron_watchdog.build_emit_command(
+            Path("/usr/local/bin/agent-autoloop"),
+            {"type": "pull_request.synchronize", "id": "w-1", "subject": "o/r#9", "summary": "retry", "detail": "{}", "link": "https://example.com"},
+        )
+        self.assertEqual(cmd[:3], ["/usr/local/bin/agent-autoloop", "emit", "pull_request.synchronize"])
+        self.assertIn("--subject", cmd)
+        self.assertIn("o/r#9", cmd)
+        self.assertIn("--id", cmd)
+
     def test_transient_delivery_failure_retries_up_to_cap_then_alerts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

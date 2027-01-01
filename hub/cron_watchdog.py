@@ -78,12 +78,21 @@ def save_state(state: dict, path: Path = STATE_FILE) -> None:
     path.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def build_emit_command(cli: Path, payload: dict) -> list[str]:
+    cmd = [str(cli), "emit", str(payload["type"])]
+    for flag, key in (("--id", "id"), ("--subject", "subject"), ("--summary", "summary"), ("--detail", "detail"), ("--link", "link")):
+        val = payload.get(key)
+        if val:
+            cmd += [flag, str(val)]
+    return cmd
+
+
 def emit_hub_event(payload: dict) -> bool:
     cli = Path(hub_config.resolve_cmd("agent-autoloop", fallback="~/.local/bin/agent-autoloop"))
     if not cli.exists():
         return False
     res = subprocess.run(
-        [str(cli), "emit", json.dumps(payload, ensure_ascii=False)],
+        build_emit_command(cli, payload),
         capture_output=True,
         text=True,
         timeout=30,
