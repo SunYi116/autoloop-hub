@@ -113,15 +113,14 @@ def _extract_tokens(text: str) -> set[str]:
 
 
 def _lesson_matches_repo(note_repo: str, target_repo: str) -> bool:
+    """Strict repo scope guard: only exact `owner/repo` match or explicit `general-engineering`."""
     nr = str(note_repo or "").strip().lower()
     tr = str(target_repo or "").strip().lower()
-    if not nr or nr == "general-engineering":
+    if not nr:
+        return False
+    if nr == "general-engineering":
         return True
-    if not tr:
-        return True
-    if nr == tr:
-        return True
-    return nr.split("/")[-1] == tr.split("/")[-1]
+    return bool(tr and nr == tr)
 
 
 def _parse_paths_header(raw: str) -> list[str]:
@@ -181,12 +180,13 @@ def retrieve_relevant_lessons(
 
     query_tokens = _extract_tokens(query_text)
     t_paths = list(target_paths or [])
-    scored: list[tuple[int, str, dict]] = []
+    scored: list[tuple[int, float, str, dict]] = []
     for md in sorted(lessons_dir.glob("*.md")):
         if md.name.startswith(".") or md.is_symlink():
             continue
         try:
             raw = md.read_text(encoding="utf-8", errors="replace")
+            mtime = float(md.stat().st_mtime)
         except OSError:
             continue
         if _guard_pr_resolved(raw):
@@ -213,21 +213,22 @@ def retrieve_relevant_lessons(
         score = overlap * 2 + path_bonus + repo_bonus
         scored.append((
             score,
+            mtime,
             md.stem,
             {
                 "stem": md.stem,
                 "title": sanitize_brain_text(title),
-                "repo": note_repo or "general-engineering",
+                "repo": note_repo,
                 "paths": note_paths,
                 "score": score,
                 "excerpt": clean_body[:550],
             },
         ))
 
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
     selected: list[dict] = []
     used = 0
-    for _, _, item in scored:
+    for _, _, _, item in scored:
         if len(selected) >= limit:
             break
         remaining = max_chars - used

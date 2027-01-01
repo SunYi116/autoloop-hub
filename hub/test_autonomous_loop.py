@@ -736,9 +736,96 @@ class TestAutonomousFactoryV2(unittest.TestCase):
         ok_non_hub, bad_non_hub = safe_deploy_hub.is_safe_diff(["hub/worker.py", "collab/codex-worker", "skills/arch-how/SKILL.md"])
         self.assertTrue(ok_non_hub)
         self.assertEqual(bad_non_hub, [])
+        hub_f, ign_f, bad_f = safe_deploy_hub.split_deploy_diff(["collab/codex-worker", "skills/arch-how/SKILL.md"])
+        self.assertEqual(hub_f, [])
+        self.assertEqual(ign_f, ["collab/codex-worker", "skills/arch-how/SKILL.md"])
+        self.assertEqual(bad_f, [])
         ok_ops, bad_ops = safe_deploy_hub.is_safe_diff(["hub/worker.py", "ops/delivery.json"])
         self.assertFalse(ok_ops)
         self.assertEqual(bad_ops, ["ops/delivery.json"])
+
+    def test_pr39_codex_review_regression_guards(self) -> None:
+        # Guard 1 + Low-risk: missing Repo header and cross-org same-basename repo are rejected; newer mtime wins ties.
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td) / "brain"
+            (brain / "lessons").mkdir(parents=True)
+            (brain / "lessons" / "a-no-repo.md").write_text("# Missing repo\nfoo_token detail\n", encoding="utf-8")
+            (brain / "lessons" / "b-other-org.md").write_text("# Other org\n- Repo: `other-org/service`\nfoo_token detail\n", encoding="utf-8")
+            older = brain / "lessons" / "z-older.md"
+            newer = brain / "lessons" / "a-newer.md"
+            older.write_text("# Older note\n- Repo: `my-org/service`\nfoo_token detail\n", encoding="utf-8")
+            newer.write_text("# Newer note\n- Repo: `my-org/service`\nfoo_token detail\n", encoding="utf-8")
+            os.utime(older, (1_700_000_000, 1_700_000_000))
+            os.utime(newer, (1_700_010_000, 1_700_010_000))
+            hits = brain_index.retrieve_relevant_lessons(brain, "my-org/service", "foo_token", limit=4)
+            self.assertEqual([h["stem"] for h in hits], ["a-newer", "z-older"])
+
+        # Guard 2: promoted backlog lines are skipped by parse_backlog_markdown (never re-scheduled).
+        with tempfile.TemporaryDirectory() as td:
+            bl = Path(td) / "lint-backlog.md"
+            bl.write_text(
+                "- [ ] Missing guard (org/r@111111) <!-- promoted:auto-guard-abc -->\n"
+                "- [ ] Fresh todo item | with details\n",
+                encoding="utf-8",
+            )
+            parsed = scheduler_worker.parse_backlog_markdown(bl, "org/r")
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0]["title"], "Fresh todo item")
+
+        # Guard 3 + Guard 4: ambiguity gate cannot be bypassed by omitting todo_index; apply_batch_owner_reply closes loop.
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/eng-repo",)
+                todos = root / "todos.md"
+                todos.write_text("- [ ] [org/eng-repo] 优化一下\n", encoding="utf-8")
+                db = tasks.connect()
+                sched_cfg = {
+                    "enabled": True,
+                    "provider": "deterministic",
+                    "auto_enqueue_repos": ["org/eng-repo"],
+                    "proposal_only_repos": [],
+                    "target_queue_depth": 2,
+                    "max_spawn_per_cycle": 2,
+                    "max_daily_tasks": 10,
+                    "cooldown_seconds": 300,
+                }
+
+                # Model omits todo_index (or sends string index) on a vague TODO -> MUST still be intercepted!
+                def bypass_attempt_planner(mise, max_spawn):
+                    return {
+                        "actions": [
+                            {
+                                "action": "create_task",
+                                "repo": "org/eng-repo",
+                                "title": "优化一下",
+                                "goal": "优化一下",
+                                "acceptance": "tests pass",
+                                "kind": "develop",
+                            }
+                        ]
+                    }
+
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=sched_cfg):
+                    res = scheduler_worker.run_scheduler_cycle(
+                        db, root, backlog_files=[todos], planner=bypass_attempt_planner, digest_mode=True
+                    )
+                    self.assertEqual(res["enqueued"], [])
+                    self.assertEqual(len(res["clarifications"]), 1)
+                    # Production consumer applies owner reply `全按推荐` -> enqueues clarified task & stamps todos.md
+                    applied = scheduler_worker.apply_batch_owner_reply(db, root, "全按推荐")
+                    self.assertEqual(applied["status"], "applied")
+                    self.assertEqual(len(applied["enqueued"]), 1)
+                    self.assertIn("<!-- scheduled:", todos.read_text(encoding="utf-8"))
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
 
 
 if __name__ == "__main__":

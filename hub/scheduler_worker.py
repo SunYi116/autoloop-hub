@@ -83,7 +83,7 @@ def parse_backlog_markdown(path: Path, default_repo: str) -> list[dict]:
         if not m:
             continue
         body = m.group("body")
-        if SCHEDULED_MARK_RE.search(body):
+        if SCHEDULED_MARK_RE.search(body) or reflect_worker.PROMOTED_MARK_RE.search(body):
             continue
         repo = default_repo
         rest = body
@@ -469,10 +469,12 @@ def needs_clarification(todo: dict) -> dict | None:
     return {
         "repo": repo,
         "title": title[:120],
+        "todo_file": str(todo.get("file") or ""),
+        "todo_line": int(todo["line"]) if isinstance(todo.get("line"), int) else None,
         "lines": [
             f"目标：针对 `{repo}` 处理「{title[:60]}」",
             "预期交付物：明确改动文件与对应回归单测（或纯文档变更）",
-            "不碰范围：冻结实验合同、密钥/权限与红线文件保持不动",
+            "不碰范围：受保护路径与既有核心配置保持不动",
             "确认方式：回复 ok（或选 A）即按上述范围开干，否则补充 1 句具体文件/目标",
         ],
         "recommended": "A",
@@ -556,11 +558,13 @@ def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
         *,
         is_redline: bool = False,
         state_anchor: str = "",
+        meta: dict | None = None,
     ) -> None:
         num = len(items) + 1
         clean_title = brain_index.sanitize_brain_text(title)[:120]
         clean_detail = brain_index.sanitize_brain_text(detail)[:240]
-        redline_flag = bool(is_redline or REDLINE_KEYWORD_RE.search(f"{clean_title}\n{clean_detail}"))
+        redline_check_blob = clean_title if kind == "clarification" else f"{clean_title}\n{clean_detail}"
+        redline_flag = bool(is_redline or REDLINE_KEYWORD_RE.search(redline_check_blob))
         raw_key = f"{kind}|{repo}|{clean_title}|{state_anchor or mise.get('mise_hash', '')}"
         digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
         items.append({
@@ -574,6 +578,7 @@ def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
             "detail": clean_detail,
             "recommended": "A",
             "options": options or ["A: 采纳推荐方案 (推荐)", "B: 稍后手动处理", "C: 跳过"],
+            "meta": dict(meta or {}),
         })
 
     for clar in cycle_result.get("clarifications") or []:
@@ -583,6 +588,7 @@ def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
             str(clar.get("title") or "模糊需求待确认"),
             " / ".join(clar.get("lines") or []),
             options=list(clar.get("options") or []),
+            meta={"todo_file": clar.get("todo_file") or "", "todo_line": clar.get("todo_line")},
         )
     for esc in cycle_result.get("escalations") or []:
         _add_item(
@@ -600,6 +606,7 @@ def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
             f"已降级为 {dg.get('kind', 'plan')}（{dg.get('reason', '')}）",
             options=["A: 保留 plan 草案执行 (推荐)", "B: 调整范围后重排", "C: 取消此项"],
             is_redline=(dg.get("reason") == "downgraded_redline_to_plan"),
+            meta={"task_id": dg.get("task_id") or ""},
         )
     for gid in cycle_result.get("promoted_guards") or []:
         _add_item("lint_promotion", "", f"高频教训升格守卫 `{gid}`", "同类问题复现 >= 2 次，已自动建低优守卫任务。", state_anchor=gid)
@@ -672,6 +679,120 @@ def parse_batch_owner_reply(
         else:
             decisions[num] = {"num": num, "item_id": it.get("item_id", ""), "choice": raw_choice.upper(), "action": "select"}
     return [decisions[n] for n in sorted(decisions)]
+
+
+def apply_batch_owner_reply(
+    db,
+    root: Path,
+    reply_text: str,
+    *,
+    current_digests: dict[str, str] | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Production consumer for `state/latest_batch_card.json`: parses bulk owner reply and mutates tasks/backlog."""
+    root = Path(root)
+    card_path = root / "state" / "latest_batch_card.json"
+    if not card_path.is_file():
+        return {"status": "no_batch_card", "decisions": [], "enqueued": [], "cancelled": []}
+    try:
+        card = json.loads(card_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"status": "invalid_batch_card", "decisions": [], "enqueued": [], "cancelled": []}
+    items = card.get("items") if isinstance(card.get("items"), list) else []
+    decisions = parse_batch_owner_reply(reply_text, items, current_digests=current_digests)
+    if not decisions:
+        return {"status": "no_matching_decisions", "decisions": [], "enqueued": [], "cancelled": []}
+
+    item_by_num = {int(it["num"]): it for it in items if isinstance(it, dict) and "num" in it}
+    cfg = hub_config.scheduler_config()
+    enabled_repos = set(hub_config.get_all_repos())
+    enqueued: list[str] = []
+    cancelled: list[str] = []
+    held_redline: list[int] = []
+    skipped_stale: list[int] = []
+
+    for dec in decisions:
+        num = int(dec["num"])
+        act = dec["action"]
+        if act == "blocked_redline":
+            held_redline.append(num)
+            continue
+        if act == "skipped_stale":
+            skipped_stale.append(num)
+            continue
+        it = item_by_num.get(num)
+        if not it or act != "select":
+            continue
+        choice = str(dec.get("choice") or "").upper()
+        meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
+        if it.get("kind") == "clarification" and choice == "A":
+            repo = str(it.get("repo") or hub_config.get_default_repo())
+            if repo not in enabled_repos:
+                continue
+            title = str(it.get("title") or "").strip()[:120]
+            goal = f"{title}\n主人已通过聚合批复卡确认按默认范围执行（item={it.get('item_id', '')}）。"
+            acceptance = "1. 改动严格位于仓库授权路径内；2. 补齐对应单元测试与静态校验全绿；3. 零敏感信息泄露。"
+            eff_kind, _ = _enforce_repo_and_redline_guard(repo, "develop", title, goal, cfg, acceptance=acceptance)
+            if not eff_kind:
+                continue
+            tid = f"auto-clar-{str(it.get('state_digest') or num)[:8]}"
+            if not dry_run:
+                try:
+                    created = tasks.add(
+                        db,
+                        {
+                            "id": tid,
+                            "repo": repo,
+                            "title": title,
+                            "goal": goal,
+                            "acceptance": acceptance,
+                            "kind": eff_kind,
+                            "priority": 2,
+                            "dependencies": [],
+                        },
+                        source="batch-reply-confirmed",
+                    )
+                    enqueued.append(created)
+                    tfile = str(meta.get("todo_file") or "")
+                    tline = meta.get("todo_line")
+                    if tfile and isinstance(tline, int):
+                        mark_todo_scheduled(Path(tfile), tline, created)
+                except ValueError:
+                    pass
+            else:
+                enqueued.append(tid)
+        elif it.get("kind") == "proposal" and choice == "C":
+            tid = str(meta.get("task_id") or "").strip()
+            if tid and not dry_run:
+                with db:
+                    changed = db.execute(
+                        "UPDATE tasks SET state='cancelled', updated=? WHERE id=? AND state IN ('ready','blocked')",
+                        (tasks.now(), tid),
+                    ).rowcount
+                    if changed == 1:
+                        db.execute(
+                            "INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)",
+                            (tid, tasks.now(), "cancelled", "Cancelled via owner batch card reply"),
+                        )
+                        cancelled.append(tid)
+            elif tid:
+                cancelled.append(tid)
+
+    if not dry_run:
+        card["applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        card["applied_decisions"] = decisions
+        tmp_c = card_path.with_suffix(".json.tmp")
+        tmp_c.write_text(json.dumps(card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp_c.replace(card_path)
+
+    return {
+        "status": "applied",
+        "decisions": decisions,
+        "enqueued": enqueued,
+        "cancelled": cancelled,
+        "held_redline": held_redline,
+        "skipped_stale": skipped_stale,
+    }
 
 
 def _fetch_open_prs_summary(repos: list[str], limit_per_repo: int = 5) -> list[dict]:
@@ -799,6 +920,7 @@ def run_scheduler_cycle(
             if len(enqueued) >= allowed_spawn:
                 skipped.append({"title": str(act.get("title") or ""), "reason": "spawn_cap_reached"})
                 continue
+            title_raw = str(act.get("title") or "").strip()[:120]
             if act.get("needs_owner"):
                 escalations.append({
                     "repo": str(act.get("repo") or ""),
@@ -807,9 +929,35 @@ def run_scheduler_cycle(
                 })
                 skipped.append({"title": str(act.get("title") or ""), "reason": "needs_owner"})
                 continue
-            t_idx_pre = act.get("todo_index")
-            if not act.get("clarified") and type(t_idx_pre) is int and 0 <= t_idx_pre < len(todo_refs):
-                clar = needs_clarification(todo_refs[t_idx_pre])
+            t_idx_raw = act.get("todo_index")
+            t_idx_resolved: int | None = None
+            if type(t_idx_raw) is int and 0 <= t_idx_raw < len(todo_refs):
+                t_idx_resolved = t_idx_raw
+            elif isinstance(t_idx_raw, str) and t_idx_raw.strip().isdigit():
+                cand_i = int(t_idx_raw.strip())
+                if 0 <= cand_i < len(todo_refs):
+                    t_idx_resolved = cand_i
+            if t_idx_resolved is None and title_raw:
+                norm_act_title = " ".join(title_raw.lower().split())
+                for idx_ref, ref_item in enumerate(todo_refs):
+                    if " ".join(str(ref_item.get("title") or "").lower().split()) == norm_act_title:
+                        t_idx_resolved = idx_ref
+                        break
+            if not act.get("clarified"):
+                clar_target = (
+                    todo_refs[t_idx_resolved]
+                    if t_idx_resolved is not None
+                    else {
+                        "repo": str(act.get("repo") or hub_config.get_default_repo()),
+                        "title": title_raw,
+                        "details": (
+                            str(act.get("goal") or "").strip()
+                            if str(act.get("goal") or "").strip() and str(act.get("goal") or "").strip() != title_raw
+                            else ""
+                        ),
+                    }
+                )
+                clar = needs_clarification(clar_target)
                 if clar is not None:
                     clarifications.append(clar)
                     skipped.append({"title": clar["title"], "reason": "needs_clarification"})
@@ -830,11 +978,11 @@ def run_scheduler_cycle(
             if not eff_kind:
                 skipped.append({"title": title, "reason": guard_note or "disallowed_kind"})
                 continue
-            if guard_note:
-                downgraded.append({"title": title, "repo": repo, "kind": eff_kind, "reason": guard_note})
             raw_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(act.get("id") or "")).strip("-")[:72]
             if not raw_id:
                 raw_id = "auto-" + hashlib.sha256(f"{repo}:{title}".encode("utf-8")).hexdigest()[:10]
+            if guard_note:
+                downgraded.append({"title": title, "repo": repo, "kind": eff_kind, "reason": guard_note, "task_id": raw_id})
             prio = int(act.get("priority", 2)) if str(act.get("priority", 2)).isdigit() and int(act.get("priority", 2)) in range(4) else 2
             spec_obj = {
                 "id": raw_id,
@@ -855,9 +1003,8 @@ def run_scheduler_cycle(
                 skipped.append({"title": title, "reason": str(exc)})
                 continue
             enqueued.append(tid)
-            t_idx = act.get("todo_index")
-            if type(t_idx) is int and 0 <= t_idx < len(todo_refs):
-                ref = todo_refs[t_idx]
+            if t_idx_resolved is not None and 0 <= t_idx_resolved < len(todo_refs):
+                ref = todo_refs[t_idx_resolved]
                 mark_todo_scheduled(Path(ref["file"]), int(ref["line"]), tid)
 
         elif action_name == "reprioritize":
@@ -959,12 +1106,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--digest", action="store_true", help="Force a digest/ops pass even if queue is full")
     ap.add_argument("--dry-run", action="store_true", help="Compute ops-state and candidate actions without mutating tasks.db")
     ap.add_argument("--force", action="store_true", help="Ignore queue depth and cooldown early-exit gates")
+    ap.add_argument("--apply-reply", default="", help="Apply owner bulk reply (`全按推荐` or `1A 2B`) to latest_batch_card.json")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     args = ap.parse_args(argv)
 
     target_root = Path(args.root).expanduser().resolve()
     old_tasks_root = tasks.ROOT
     tasks.ROOT = target_root / "tasks"
+    if args.apply_reply:
+        try:
+            with closing(tasks.connect()) as db:
+                result = apply_batch_owner_reply(db, target_root, args.apply_reply, dry_run=args.dry_run)
+        finally:
+            tasks.ROOT = old_tasks_root
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     prs = _fetch_open_prs_summary(hub_config.get_all_repos()) if args.digest else None
     try:
         with closing(tasks.connect()) as db:
