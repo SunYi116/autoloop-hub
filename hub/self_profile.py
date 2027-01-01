@@ -245,20 +245,26 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
                 bug_records.append({"session_id": sid, "source": src, "reason": decision["reason"], "sample": user_lines[:2]})
             elif route == "portfolio":
                 pdir = harvest_collector.mkdir_private(bdir / "portfolio")
-                out = pdir / f"{date_str}-{src}-{sid[:8] or 'item'}.md"
+                safe_sid = harvest_collector._slug(sid, fallback="item")[:8]
+                out = (pdir / f"{date_str}-{src}-{safe_sid}.md").resolve()
+                if out.parent != pdir.resolve():
+                    raise ValueError(f"Unsafe portfolio output path for session_id: {sid!r}")
                 harvest_collector.write_private_text(
                     out,
-                    f"# Portfolio Index ({src})\n- Date: `{date_str}` | Session: `{sid}`\n\n{snippet}\n",
+                    f"# Portfolio Index ({src})\n- Date: `{date_str}` | Session: `{safe_sid}`\n\n{snippet}\n",
                 )
-                written.append(out.relative_to(bdir).as_posix())
+                written.append(out.relative_to(bdir.resolve()).as_posix())
             elif route == "self_or_preference_candidate":
                 cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
-                out = cdir / f"{date_str}-{src}-{sid[:8] or 'cand'}.md"
+                safe_sid = harvest_collector._slug(sid, fallback="cand")[:8]
+                out = (cdir / f"{date_str}-{src}-{safe_sid}.md").resolve()
+                if out.parent != cdir.resolve():
+                    raise ValueError(f"Unsafe candidate output path for session_id: {sid!r}")
                 harvest_collector.write_private_text(
                     out,
-                    f"# Self/Preference Candidate ({src})\n- Date: `{date_str}` | Session: `{sid}`\n\n{snippet}\n",
+                    f"# Self/Preference Candidate ({src})\n- Date: `{date_str}` | Session: `{safe_sid}`\n\n{snippet}\n",
                 )
-                written.append(out.relative_to(bdir).as_posix())
+                written.append(out.relative_to(bdir.resolve()).as_posix())
             if sid:
                 seen_ids.add(sig)
 

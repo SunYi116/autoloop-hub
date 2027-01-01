@@ -44,7 +44,7 @@ _PRIVATE_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"https?://[^\s\"']*(?:hooks\.slack\.com|discord(?:app)?\.com/api/webhooks|open\.(?:feishu|larksuite)\.com/open-apis/bot/v2/hook|webhook[^\s\"']*(?:token|key|secret)=)[^\s\"']*",
+            r"https?://[^\s\"']*(?:hooks\.slack\.com|discord(?:app)?\.com/api/webhooks|open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook|webhook[^\s\"']*(?:token|key|secret)=)[^\s\"']*",
             re.I,
         ),
         "<redacted-webhook-url>",
