@@ -96,6 +96,113 @@ def rebuild_brain_index(brain_dir: Path, *, check_only: bool = False) -> dict:
     }
 
 
+_REPO_LINE_RE = re.compile(r"^\s*-\s*Repo:\s*`([^`]+)`", re.I | re.M)
+_TOKEN_RE = re.compile(r"[a-z0-9_./-]{3,}|[\u4e00-\u9fff]{2,}", re.I)
+
+
+def _extract_tokens(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for tok in _TOKEN_RE.findall(str(text or "").lower()):
+        tokens.add(tok)
+        if re.fullmatch(r"[\u4e00-\u9fff]{3,}", tok):
+            for i in range(len(tok) - 1):
+                tokens.add(tok[i : i + 2])
+    return tokens
+
+
+def _lesson_matches_repo(note_repo: str, target_repo: str) -> bool:
+    nr = str(note_repo or "").strip().lower()
+    tr = str(target_repo or "").strip().lower()
+    if not nr or nr == "general-engineering":
+        return True
+    if not tr:
+        return True
+    if nr == tr:
+        return True
+    return nr.split("/")[-1] == tr.split("/")[-1]
+
+
+def retrieve_relevant_lessons(
+    brain_dir: Path,
+    repo: str,
+    query_text: str,
+    *,
+    limit: int = 4,
+    max_chars: int = 2400,
+) -> list[dict]:
+    """Retrieve relevant historical engineering lessons ONLY from `<brain_dir>/lessons/*.md`.
+
+    Hard privacy boundary: never reads `portfolio/`, `preferences/`, `inbox-candidates.md`,
+    or any other subdirectory under `<brain_dir>`.
+    """
+    lessons_dir = Path(brain_dir) / "lessons"
+    if not lessons_dir.is_dir() or limit <= 0 or max_chars <= 0:
+        return []
+
+    query_tokens = _extract_tokens(query_text)
+    scored: list[tuple[int, str, dict]] = []
+    for md in sorted(lessons_dir.glob("*.md")):
+        if md.name.startswith(".") or md.is_symlink():
+            continue
+        try:
+            raw = md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m_repo = _REPO_LINE_RE.search(raw)
+        note_repo = m_repo.group(1).strip() if m_repo else ""
+        if not _lesson_matches_repo(note_repo, repo):
+            continue
+        lines = [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        title = lines[0].lstrip("#").strip()[:100]
+        clean_body = sanitize_brain_text("\n".join(lines[:18]))
+        note_tokens = _extract_tokens(title + "\n" + clean_body)
+        overlap = len(query_tokens & note_tokens) if query_tokens else 0
+        # Give a small boost to exact repo matches over generic notes when query overlaps.
+        repo_bonus = 1 if note_repo and note_repo.lower() == str(repo or "").strip().lower() else 0
+        score = overlap * 2 + repo_bonus
+        if query_tokens and overlap == 0 and repo_bonus == 0:
+            continue
+        scored.append((
+            score,
+            md.stem,
+            {
+                "stem": md.stem,
+                "title": sanitize_brain_text(title),
+                "repo": note_repo or "general-engineering",
+                "score": score,
+                "excerpt": clean_body[:550],
+            },
+        ))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected: list[dict] = []
+    used = 0
+    for _, _, item in scored:
+        if len(selected) >= limit:
+            break
+        remaining = max_chars - used
+        if remaining < 80:
+            break
+        excerpt = item["excerpt"][:remaining]
+        selected.append({**item, "excerpt": excerpt})
+        used += len(excerpt)
+    return selected
+
+
+def format_lessons_context(lessons: list[dict]) -> str:
+    """Format retrieved engineering lessons into a compact prompt block."""
+    if not lessons:
+        return ""
+    blocks = [
+        "\nHistorical engineering lessons for this repository (reference only; verify against current code):"
+    ]
+    for item in lessons:
+        blocks.append(f"- [{item.get('stem', 'lesson')}] {item.get('title', '')}\n  {item.get('excerpt', '').replace(chr(10), ' | ')}")
+    return "\n".join(blocks)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build or check bare wikilink index for Autoloop brain vault.")
     ap.add_argument("--dir", default=str(DEFAULT_BRAIN_DIR), help="Brain vault directory")

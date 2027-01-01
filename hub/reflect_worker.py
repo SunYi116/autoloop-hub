@@ -28,6 +28,10 @@ import hub_config  # noqa: E402
 
 ROOT = hub_config.ROOT
 SLUG_RE = re.compile(r"[^a-z0-9]+")
+UNCHECKED_LINT_RE = re.compile(r"^\s*-\s*\[\s\]\s+(.+?)\s*$")
+PROMOTED_MARK_RE = re.compile(r"<!--\s*promoted:([A-Za-z0-9_-]+)\s*-->")
+BACKLOG_REPO_RE = re.compile(r"\(([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@[0-9a-fA-F]{6,40}\)")
+WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
 
 def _slugify(text: str, fallback: str = "lesson") -> str:
@@ -192,6 +196,74 @@ def reflect_recent_tasks(root: Path, *, limit: int = 20) -> list[dict]:
     finally:
         conn.close()
     return results
+
+
+def _normalize_lint_fingerprint(text: str) -> str:
+    cleaned = BACKLOG_REPO_RE.sub("", text)
+    cleaned = re.sub(r"->\s*\[\[[^\]]+\]\]", "", cleaned)
+    cleaned = re.sub(r"\b\d+\b", "<n>", cleaned.lower())
+    cleaned = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", cleaned).strip()
+    return " ".join(cleaned.split())[:160]
+
+
+def find_recurring_lint_candidates(root: Path, *, min_count: int = 2) -> list[dict]:
+    """Group unchecked, unpromoted `brain/lint-backlog.md` entries that recur >= `min_count` times."""
+    backlog_path = Path(root) / "brain" / "lint-backlog.md"
+    if not backlog_path.is_file():
+        return []
+    default_repo = hub_config.get_default_repo()
+    groups: dict[tuple[str, str], dict] = {}
+    for line_no, raw in enumerate(backlog_path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        m = UNCHECKED_LINT_RE.match(raw)
+        if not m or PROMOTED_MARK_RE.search(raw):
+            continue
+        body = m.group(1)
+        m_repo = BACKLOG_REPO_RE.search(body)
+        repo = m_repo.group(1) if m_repo else default_repo
+        norm = _normalize_lint_fingerprint(body)
+        if not norm:
+            continue
+        fp = hashlib.sha256(f"{repo}|{norm}".encode("utf-8")).hexdigest()[:10]
+        key = (repo, fp)
+        bucket = groups.setdefault(
+            key,
+            {
+                "repo": repo,
+                "fingerprint": fp,
+                "normalized": norm,
+                "count": 0,
+                "sample": brain_index.sanitize_brain_text(re.sub(r"\s*->\s*\[\[[^\]]+\]\]", "", body)).strip()[:160],
+                "lines": [],
+                "lessons": [],
+            },
+        )
+        bucket["count"] += 1
+        bucket["lines"].append(line_no)
+        for wl in WIKILINK_RE.findall(body):
+            if wl not in bucket["lessons"]:
+                bucket["lessons"].append(wl)
+    recurring = [g for g in groups.values() if g["count"] >= max(2, int(min_count))]
+    recurring.sort(key=lambda g: (-g["count"], g["repo"], g["fingerprint"]))
+    return recurring
+
+
+def mark_lint_promoted(backlog_path: Path, line_numbers: list[int], task_id: str) -> int:
+    """Idempotently stamp `<!-- promoted:<task_id> -->` on the given 1-indexed backlog lines."""
+    backlog_path = Path(backlog_path)
+    if not backlog_path.is_file() or not line_numbers:
+        return 0
+    lines = backlog_path.read_text(encoding="utf-8").splitlines()
+    target_set = {int(n) for n in line_numbers}
+    stamped = 0
+    for idx in range(len(lines)):
+        if (idx + 1) in target_set and UNCHECKED_LINT_RE.match(lines[idx]) and not PROMOTED_MARK_RE.search(lines[idx]):
+            lines[idx] = f"{lines[idx].rstrip()} <!-- promoted:{task_id} -->"
+            stamped += 1
+    if stamped:
+        tmp = backlog_path.with_suffix(".md.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(backlog_path)
+    return stamped
 
 
 def main(argv: list[str] | None = None) -> int:
