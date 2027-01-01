@@ -87,12 +87,33 @@ def build_emit_command(cli: Path, payload: dict) -> list[str]:
     return cmd
 
 
+def build_delivery_run_command(cli: Path, repo: str, number: int, reason: str, rule_name: str | None = None) -> list[str]:
+    short = repo.split("/")[-1]
+    rule = rule_name or f"交付 · {short}"
+    return [str(cli), "run", rule, "--subject", f"{repo}#{number}", "--reason", reason]
+
+
 def emit_hub_event(payload: dict) -> bool:
     cli = Path(hub_config.resolve_cmd("agent-autoloop", fallback="~/.local/bin/agent-autoloop"))
     if not cli.exists():
         return False
     res = subprocess.run(
         build_emit_command(cli, payload),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return res.returncode == 0
+
+
+def trigger_delivery_retry(repo: str, number: int, reason: str) -> bool:
+    cli = Path(hub_config.resolve_cmd("agent-autoloop", fallback="~/.local/bin/agent-autoloop"))
+    if not cli.exists():
+        return False
+    repo_cfg = hub_config.get_repo_config(repo)
+    rule_name = str(repo_cfg.get("delivery_rule") or "").strip() or None
+    res = subprocess.run(
+        build_delivery_run_command(cli, repo, number, reason, rule_name=rule_name),
         capture_output=True,
         text=True,
         timeout=30,
@@ -158,7 +179,7 @@ def record_alert(alert_key: str, subject: str, summary: str, state: dict, *, now
     return True
 
 
-def check_prs(repos: list[str], state: dict, *, now: float, gh_bin: str, list_prs_fn=list_open_deliver_prs, status_fn=latest_delivery_status, emitter=emit_hub_event, alert_log: Path = ALERT_LOG) -> dict:
+def check_prs(repos: list[str], state: dict, *, now: float, gh_bin: str, list_prs_fn=list_open_deliver_prs, status_fn=latest_delivery_status, retry_fn=trigger_delivery_retry, emitter=emit_hub_event, alert_log: Path = ALERT_LOG) -> dict:
     retried: list[str] = []
     alerted: list[str] = []
     for repo in repos:
@@ -176,15 +197,8 @@ def check_prs(repos: list[str], state: dict, *, now: float, gh_bin: str, list_pr
             if is_transient_delivery_failure(desc) and rec["count"] < MAX_RETRIES:
                 if now - float(rec.get("last_at", 0.0)) >= RETRY_COOLDOWN_S:
                     attempt = int(rec["count"]) + 1
-                    ok = emitter({
-                        "id": f"watchdog-retry-{repo.replace('/', '-')}-{number}-{head[:12]}-{attempt}",
-                        "source": "cron-watchdog",
-                        "type": "pull_request.synchronize",
-                        "subject": f"{repo}#{number}",
-                        "summary": f"PR #{number} delivery 瞬态失败自动重试 ({attempt}/{MAX_RETRIES})",
-                        "detail": json.dumps({"head": head, "watchdogRetry": attempt, "reason": desc[:160]}, ensure_ascii=False),
-                        "link": f"https://github.com/{repo}/pull/{number}",
-                    })
+                    reason = f"watchdog transient delivery retry ({attempt}/{MAX_RETRIES}): {desc[:120]}"
+                    ok = retry_fn(repo, number, reason)
                     if ok:
                         state["retries"][retry_key] = {"count": attempt, "last_at": now}
                         retried.append(retry_key)
