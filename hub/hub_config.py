@@ -88,9 +88,125 @@ def get_repo_policy(repo: str | None = None) -> dict:
     policy.setdefault("forbidden_files", [])
     policy.setdefault("pinned_files", {})
     policy.setdefault("verify_commands", [])
+    policy.setdefault("sandbox_test_commands", [])
+    policy.setdefault("allow_same_repo_parallel", False)
+    policy.setdefault("fast_lane", {"enabled": False})
     policy.setdefault("memory_doc", "")
     policy["auto_deliver_labels"] = auto_deliver_labels(target)
     return policy
+
+
+def max_parallel_workers() -> int:
+    """Maximum concurrent non-experiment worker slots (default 1 for backwards compatibility; cap 6)."""
+    env_val = (os.environ.get("AUTOLOOP_MAX_PARALLEL_WORKERS") or "").strip()
+    raw = env_val if env_val else load_hub_config().get("max_parallel_workers", 1)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 1
+    return max(1, min(6, val))
+
+
+def allow_same_repo_parallel(repo: str) -> bool:
+    explicit = (load_hub_config().get("repos") or {}).get(repo) or {}
+    return bool(explicit.get("allow_same_repo_parallel", False))
+
+
+def sandbox_test_commands(repo: str) -> list[str]:
+    """Allowlisted CPU/read-only test commands models may self-run inside an offline sandbox."""
+    explicit = (load_hub_config().get("repos") or {}).get(repo) or {}
+    raw = explicit.get("sandbox_test_commands")
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return []
+
+
+def scheduler_config() -> dict:
+    """Configuration for the autonomous non-coding ops-manager / scheduler_worker.py."""
+    raw = load_hub_config().get("scheduler")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    cfg.setdefault("enabled", False)
+    cfg.setdefault("provider", "deepseek")  # deepseek (unlimited) | codex | deterministic
+    cfg.setdefault("deepseek", {"base_url": "", "model": "deepseek-chat", "env_key": "DEEPSEEK_API_KEY"})
+    cfg.setdefault("backlog_files", ["todos.md"])
+    cfg.setdefault("auto_enqueue_repos", [])
+    cfg.setdefault("proposal_only_repos", [])
+    cfg.setdefault("target_queue_depth", max(2, max_parallel_workers()))
+    cfg.setdefault("max_spawn_per_cycle", 2)
+    cfg.setdefault("max_daily_tasks", 12)
+    cfg.setdefault("cooldown_seconds", 300)
+    return cfg
+
+
+def separate_plan_lane() -> bool:
+    """When True, plan_worker uses its own locks/plan.lock and independent plan lane.
+
+    Automatically enabled whenever max_parallel_workers() > 1 unless explicitly disabled,
+    so parallel worker-slot locks never diverge from plan_worker's lock file.
+    """
+    env_val = (os.environ.get("AUTOLOOP_SEPARATE_PLAN_LANE") or "").strip().lower()
+    if env_val in ("1", "true", "yes"):
+        return True
+    if env_val in ("0", "false", "no"):
+        return False
+    cfg = load_hub_config()
+    if "separate_plan_lane" in cfg:
+        return bool(cfg["separate_plan_lane"])
+    return max_parallel_workers() > 1
+
+
+def vm_repair_rounds(repo: str) -> int:
+    """Max automatic Codex repair rounds after an isolated VM failure (default 2, cap 3)."""
+    env_val = (os.environ.get("AUTOLOOP_VM_REPAIR_ROUNDS") or "").strip()
+    if env_val:
+        try:
+            return max(0, min(3, int(env_val)))
+        except ValueError:
+            pass
+    explicit = (load_hub_config().get("repos") or {}).get(repo) or {}
+    raw = explicit.get("vm_repair_rounds", load_hub_config().get("vm_repair_rounds", 2))
+    try:
+        return max(0, min(3, int(raw)))
+    except (TypeError, ValueError):
+        return 2
+
+
+_SANDBOX_SECRET_PREFIXES = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITHUB_PAT",
+    "FEISHU_",
+    "LARK_",
+    "AUTOLOOP_WEBHOOK",
+    "AWS_SECRET",
+    "AWS_SESSION",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "HF_TOKEN",
+    "WANDB_API_KEY",
+)
+
+
+def sandbox_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build hardened env for sandboxed model execution: disable GPUs and strip unrelated secrets.
+
+    Preserves OPENAI_API_KEY when no custom codex_provider is configured so standard Codex CLI
+    API-key authentication keeps working; when a custom codex_provider is active, keeps only its env_key.
+    """
+    env = codex_provider_env(base_env)
+    prov = get_codex_provider()
+    keep_keys = {prov["env_key"]} if (prov and prov.get("env_key")) else {"OPENAI_API_KEY"}
+    for key in list(env.keys()):
+        if key in keep_keys:
+            continue
+        upper = key.upper()
+        if any(upper == pref or upper.startswith(pref) for pref in _SANDBOX_SECRET_PREFIXES):
+            env.pop(key, None)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["NVIDIA_VISIBLE_DEVICES"] = "none"
+    return env
 
 
 def vm_profile(repo: str) -> str:

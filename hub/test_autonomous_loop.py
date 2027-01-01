@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Comprehensive regression tests for the 5 autonomous-factory upgrades:
+1. Autonomous non-coding scheduler_worker.py (mise, early-exit gates, safety boundaries, TODO stamping)
+2. Sandbox allowlisted self-test contracts in worker.py and autofix.py
+3. Parallel multi-worktree slot pool, cross-repo concurrent claim(), and PID-aware orphan recovery
+4. Deterministic fast-lane vs strict-lane classifier (lane_policy.py) & delivery-autofix.ts wiring
+5. Post-merge automatic reflect_worker.py + zero-token brain_index.py progressive wikilink index
+6. Isolated Bombadil mock_dashboard_server.py mutation & CSRF state machine
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "hub"))
+sys.path.insert(0, str(ROOT / "memory"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import autofix
+import brain_index
+import hub_config
+import lane_policy
+import reflect_worker
+import scheduler_worker
+import tasks
+import worker
+
+
+class TestAutonomousFactoryV2(unittest.TestCase):
+    def test_lane_policy_fast_vs_strict_boundaries(self) -> None:
+        policy = {
+            "high_risk_paths": ["src/auth/**", "configs/prod*.json"],
+            "blocked_paths": [".env"],
+            "forbidden_files": ["secrets.txt"],
+            "pinned_files": {"configs/frozen.json": "deadbeef"},
+            "auto_deliver_labels": ["deliver", "autofix"],
+            "fast_lane": {
+                "enabled": True,
+                "allowed_paths": ["docs/**", "*.md", "tests/**", "hub/test_*.py"],
+                "max_files": 4,
+                "labels": ["deliver", "autofix", "fast-lane"],
+            },
+        }
+        # Pure docs + tests within limit -> fast
+        res_fast = lane_policy.classify_lane("org/repo", ["README.md", "docs/guide.md", "hub/test_foo.py"], policy)
+        self.assertEqual(res_fast["lane"], "fast")
+        self.assertIn("fast-lane", res_fast["labels"])
+
+        # Disabled fast_lane -> strict
+        pol_off = {**policy, "fast_lane": {"enabled": False}}
+        self.assertEqual(lane_policy.classify_lane("org/repo", ["README.md"], pol_off)["lane"], "strict")
+
+        # Exceeds max_files -> strict
+        many = [f"docs/f{i}.md" for i in range(5)]
+        self.assertEqual(lane_policy.classify_lane("org/repo", many, policy)["lane"], "strict")
+
+        # Touches pinned or high-risk path -> strict
+        self.assertEqual(lane_policy.classify_lane("org/repo", ["configs/frozen.json"], policy)["lane"], "strict")
+        self.assertEqual(lane_policy.classify_lane("org/repo", ["src/auth/login.py"], policy)["lane"], "strict")
+
+        # Touches runtime code outside fast allowlist -> strict
+        self.assertEqual(lane_policy.classify_lane("org/repo", ["README.md", "hub/worker.py"], policy)["lane"], "strict")
+
+        # Ensure delivery-autofix.ts re-verifies PR changed files before allowing fast-lane VM skip
+        ts_src = (ROOT / "hub" / "delivery-autofix.ts").read_text(encoding="utf-8")
+        self.assertIn("isFastLanePr", ts_src)
+        self.assertIn("skip_vm_gate", ts_src)
+        self.assertIn("isFastLaneFilesSafe", ts_src)
+        self.assertIn("pulls/${current.number}/files?per_page=100", ts_src)
+
+    def test_sandbox_self_test_authorization_is_opt_in_and_explicit(self) -> None:
+        w_off = worker.build_develop_discipline(is_repair=False, attempt=1, sandbox_tests=[])
+        self.assertNotIn("Offline sandbox self-test", w_off)
+
+        w_on = worker.build_develop_discipline(
+            is_repair=False, attempt=1, sandbox_tests=["python3 scripts/sanitize_check.py", "pytest -q"]
+        )
+        self.assertIn("Offline sandbox self-test", w_on)
+        self.assertIn("python3 scripts/sanitize_check.py", w_on)
+
+        a_off = autofix.build_autofix_discipline(1, "review", sandbox_tests=[])
+        self.assertNotIn("沙箱白名单自测", a_off)
+
+        a_on = autofix.build_autofix_discipline(1, "review", sandbox_tests=["pytest -q"])
+        self.assertIn("沙箱白名单自测", a_on)
+        self.assertIn("pytest -q", a_on)
+
+    def test_parallel_claim_allows_cross_repo_and_blocks_same_repo_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                tasks.ROOT = Path(td)
+                tasks.REPOSITORIES = ("org/repo-a", "org/repo-b")
+                db = tasks.connect()
+                tasks.add(db, {"id": "a1", "repo": "org/repo-a", "title": "A1", "goal": "g", "acceptance": "a", "kind": "develop"})
+                tasks.add(db, {"id": "a2", "repo": "org/repo-a", "title": "A2", "goal": "g", "acceptance": "a", "kind": "develop"})
+                tasks.add(db, {"id": "b1", "repo": "org/repo-b", "title": "B1", "goal": "g", "acceptance": "a", "kind": "develop"})
+
+                with patch.object(hub_config, "allow_same_repo_parallel", return_value=False):
+                    t1 = tasks.claim(db, kind="develop", max_running=2)
+                    self.assertEqual(t1["id"], "a1")
+                    # Second parallel slot must skip a2 (same repo) and claim b1 (different repo)
+                    t2 = tasks.claim(db, kind="develop", max_running=2)
+                    self.assertEqual(t2["id"], "b1")
+                    # Slot limit 2 reached -> returns None
+                    self.assertIsNone(tasks.claim(db, kind="develop", max_running=2))
+
+                # If same-repo parallel is explicitly enabled and max_running=3, a2 can be claimed
+                with patch.object(hub_config, "allow_same_repo_parallel", return_value=True):
+                    t3 = tasks.claim(db, kind="develop", max_running=3)
+                    self.assertEqual(t3["id"], "a2")
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_parallel_slot_pool_and_pid_aware_orphan_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/repo-a", "org/repo-b")
+                s0 = worker.acquire_worker_slot(root, max_slots=2)
+                s1 = worker.acquire_worker_slot(root, max_slots=2)
+                s2 = worker.acquire_worker_slot(root, max_slots=2)
+                self.assertIsNotNone(s0)
+                self.assertIsNotNone(s1)
+                self.assertIsNone(s2)
+                self.assertEqual({s0[0], s1[0]}, {0, 1})
+                for _, fp in (s0, s1):
+                    hub_config.release_lock(fp)
+                    fp.close()
+
+                db = tasks.connect()
+                tasks.add(db, {"id": "live-task", "repo": "org/repo-a", "title": "Live", "goal": "g", "acceptance": "a", "kind": "develop"})
+                tasks.add(db, {"id": "dead-task", "repo": "org/repo-b", "title": "Dead", "goal": "g", "acceptance": "a", "kind": "develop"})
+                with patch.object(hub_config, "allow_same_repo_parallel", return_value=False):
+                    tasks.claim(db, kind="develop", max_running=2)
+                    tasks.claim(db, kind="develop", max_running=2)
+                with db:
+                    db.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps({"worker_pid": 999991}), "live-task"))
+                    db.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps({"worker_pid": 999992}), "dead-task"))
+
+                with patch.object(worker, "pid_alive", side_effect=lambda p: p == 999991):
+                    recovered = worker.recover_orphaned_running(db, develop_only=True, max_slots=2)
+                self.assertEqual(recovered, ["dead-task"])
+                live_state = db.execute("SELECT state FROM tasks WHERE id='live-task'").fetchone()["state"]
+                dead_state = db.execute("SELECT state FROM tasks WHERE id='dead-task'").fetchone()["state"]
+                self.assertEqual(live_state, "running")
+                self.assertEqual(dead_state, "ready")
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_autonomous_scheduler_mise_safety_guards_and_todo_stamping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/repo-a",)
+                todos = root / "todos.md"
+                todos.write_text(
+                    "# Backlog\n"
+                    "- [ ] [org/repo-a] Add CLI flag test | cover edge cases\n"
+                    "- [ ] [org/repo-a] Run final GPU sweep | should be blocked by kind guard\n"
+                    "- [x] Already done item\n",
+                    encoding="utf-8",
+                )
+                db = tasks.connect()
+
+                def fake_planner(mise, max_spawn):
+                    return {
+                        "tasks": [
+                            {
+                                "todo_index": 0,
+                                "id": "auto-cli-flag-test",
+                                "repo": "org/repo-a",
+                                "title": "Add CLI flag test",
+                                "goal": "Add unit test for CLI flag",
+                                "acceptance": "Unit test passes",
+                                "kind": "develop",
+                                "priority": 2,
+                                "needs_owner": False,
+                            },
+                            {
+                                "todo_index": 1,
+                                "id": "auto-gpu-illegal",
+                                "repo": "org/repo-a",
+                                "title": "Run final GPU sweep",
+                                "goal": "Illegal auto GPU experiment",
+                                "acceptance": "Never allowed",
+                                "kind": "experiment",
+                                "priority": 1,
+                                "needs_owner": False,
+                            },
+                        ]
+                    }
+
+                sched_cfg = {
+                    "enabled": True,
+                    "backlog_files": [str(todos)],
+                    "target_queue_depth": 2,
+                    "max_spawn_per_cycle": 2,
+                    "max_daily_tasks": 5,
+                    "cooldown_seconds": 300,
+                }
+                with patch.object(hub_config, "get_all_repos", return_value=["org/repo-a"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/repo-a"), \
+                     patch.object(hub_config, "scheduler_config", return_value=sched_cfg):
+                    res = scheduler_worker.run_scheduler_cycle(db, root, planner=fake_planner, now=1000.0)
+                    self.assertEqual(res["status"], "scheduled")
+                    self.assertEqual(res["enqueued"], ["auto-cli-flag-test"])
+                    self.assertTrue(any(s["reason"] == "disallowed_kind:experiment" for s in res["skipped"]))
+                    self.assertIn("<!-- scheduled:auto-cli-flag-test -->", todos.read_text(encoding="utf-8"))
+
+                    # Second cycle within cooldown with same mise hash -> zero-token early exit
+                    called = []
+                    res2 = scheduler_worker.run_scheduler_cycle(
+                        db, root, planner=lambda m, n: called.append(1) or {"tasks": []}, now=1050.0
+                    )
+                    self.assertEqual(res2["status"], "idle_cooldown")
+                    self.assertEqual(called, [])
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_post_merge_reflect_and_brain_wikilink_index_redacts_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Clean merge with zero friction -> skipped without poisoning reflect_state
+            clean = reflect_worker.reflect_merged_commit(root, "org/repo-a", "1111aaaa2222bbbb", commit_subject="docs: typo")
+            self.assertEqual(clean["status"], "skipped_clean_merge")
+            # Subsequent call with real friction on the same SHA must still write a note
+            upgraded = reflect_worker.reflect_merged_commit(
+                root, "org/repo-a", "1111aaaa2222bbbb", commit_subject="docs: typo", repair_turns=1, findings=["fixed broken link"]
+            )
+            self.assertEqual(upgraded["status"], "written")
+
+            # Merge with review findings -> writes <50 line sanitized note, updates lint-backlog, rebuilds index.md
+            lan_ip = ".".join(["192", "168", "1", "99"])
+            res = reflect_worker.reflect_merged_commit(
+                root,
+                "org/repo-a",
+                "3333cccc4444dddd",
+                commit_subject="fix: guard path leak",
+                changed_files=["hub/autofix.py", "hub/test_worker_improvements.py"],
+                repair_turns=2,
+                findings=[f"Missing unit test for leak {lan_ip}"],
+            )
+            self.assertEqual(res["status"], "written")
+            self.assertTrue(res["backlog_updated"])
+            note_text = Path(res["note_path"]).read_text(encoding="utf-8")
+            self.assertNotIn(lan_ip, note_text)
+            self.assertIn("<redacted>", note_text)
+            self.assertLessEqual(len(note_text.splitlines()), 50)
+
+            idx_path = root / "brain" / "index.md"
+            self.assertTrue(idx_path.is_file())
+            idx_text = idx_path.read_text(encoding="utf-8")
+            self.assertIn("[[lessons/", idx_text)
+            self.assertIn("[[lint-backlog]]", idx_text)
+            self.assertTrue(brain_index.rebuild_brain_index(root / "brain", check_only=True)["ok"])
+
+            # Idempotent re-run skips duplicate
+            dup = reflect_worker.reflect_merged_commit(root, "org/repo-a", "3333cccc4444dddd", repair_turns=2)
+            self.assertEqual(dup["status"], "skipped_duplicate")
+
+    def test_mock_dashboard_server_state_mutations_and_routes(self) -> None:
+        import mock_dashboard_server as mds
+
+        mds.STATE = mds.initial_state()
+        snap = mds.apply_mutation({"action": "toggle_maintenance", "slot_id": "linux:codex", "enabled": True})
+        self.assertNotEqual(snap["routes"]["develop"]["selected"], "linux:codex")
+        self.assertTrue(snap["routes"]["develop"]["is_failover"])
+
+        snap2 = mds.apply_mutation({"action": "clear_cooldown", "slot_id": "linux:gemini"})
+        gemini = next(s for m in snap2["machines"] for s in m["slots"] if s["id"] == "linux:gemini")
+        self.assertEqual(gemini["status"], "healthy")
+
+    def test_sandbox_subprocess_env_disables_gpu_and_strips_unrelated_secrets(self) -> None:
+        base = {
+            "PATH": "/usr/bin",
+            "GH_TOKEN": "ghp_dummy_secret_value",
+            "FEISHU_WEBHOOK_URL": "https://example.invalid/hook",
+            "DEEPSEEK_API_KEY": "sk-dummy-ds",
+            "GW_CUSTOM_KEY": "keep-this-provider-key",
+            "CUDA_VISIBLE_DEVICES": "0,1",
+        }
+        prov = {
+            "name": "gw",
+            "base_url": "https://example.invalid/v1",
+            "wire_api": "responses",
+            "env_key": "GW_CUSTOM_KEY",
+            "model": "gpt-custom",
+        }
+        with patch.object(hub_config, "load_hub_config", return_value={"codex_provider": prov}):
+            env = hub_config.sandbox_subprocess_env(base)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
+        self.assertEqual(env["NVIDIA_VISIBLE_DEVICES"], "none")
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("FEISHU_WEBHOOK_URL", env)
+        self.assertNotIn("DEEPSEEK_API_KEY", env)
+        self.assertEqual(env["GW_CUSTOM_KEY"], "keep-this-provider-key")
+
+        # Without a custom codex_provider, standard OPENAI_API_KEY must be preserved
+        base_openai = {**base, "OPENAI_API_KEY": "sk-standard-codex-key"}
+        with patch.object(hub_config, "load_hub_config", return_value={}):
+            env2 = hub_config.sandbox_subprocess_env(base_openai)
+        self.assertEqual(env2["OPENAI_API_KEY"], "sk-standard-codex-key")
+        self.assertNotIn("GH_TOKEN", env2)
+        self.assertEqual(env2["CUDA_VISIBLE_DEVICES"], "")
+
+    def test_separate_plan_lane_decouples_plan_lock_and_develop_claim(self) -> None:
+        import plan_worker
+
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                tasks.ROOT = Path(td)
+                tasks.REPOSITORIES = ("org/repo-a",)
+                db = tasks.connect()
+                tasks.add(db, {"id": "p1", "repo": "org/repo-a", "title": "Plan 1", "goal": "g", "acceptance": "a", "kind": "plan"})
+                tasks.add(db, {"id": "d1", "repo": "org/repo-a", "title": "Dev 1", "goal": "g", "acceptance": "a", "kind": "develop"})
+
+                with patch.object(hub_config, "separate_plan_lane", return_value=True):
+                    self.assertEqual(plan_worker.plan_lock_path().name, "plan.lock")
+                    t_plan = tasks.claim(db, kind="plan", separate_plan_lane=True, worker_pid=55501)
+                    self.assertEqual(t_plan["id"], "p1")
+                    self.assertEqual(json.loads(t_plan["result"])["worker_pid"], 55501)
+                    # Running plan task must NOT be recovered by worker.py when separate_plan_lane=True
+                    self.assertEqual(worker.recover_orphaned_running(db, develop_only=False, max_slots=2, separate_plan_lane=True), [])
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='p1'").fetchone()["state"], "running")
+                    # With separate_plan_lane=True, kind=None claims only develop and never steals plan
+                    t_dev = tasks.claim(db, kind=None, max_running=2, separate_plan_lane=True, worker_pid=55502, worker_slot=1)
+                    self.assertEqual(t_dev["id"], "d1")
+                    self.assertEqual(json.loads(t_dev["result"])["worker_pid"], 55502)
+                    self.assertEqual(json.loads(t_dev["result"])["worker_slot"], 1)
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_ops_manager_deepseek_default_redline_downgrade_and_5_actions(self) -> None:
+        with patch.object(hub_config, "load_hub_config", return_value={}):
+            self.assertEqual(hub_config.scheduler_config()["provider"], "deepseek")
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/eng-repo", "org/research-repo")
+                todos = root / "todos.md"
+                todos.write_text(
+                    "- [ ] [org/eng-repo] Update scale_up_prod training contract | needs plan\n"
+                    "- [ ] [org/eng-repo] Tidy CLI help text | safe quick fix\n",
+                    encoding="utf-8",
+                )
+                db = tasks.connect()
+                tasks.add(db, {"id": "r-ready", "repo": "org/eng-repo", "title": "Ready", "goal": "g", "acceptance": "a", "kind": "develop", "priority": 3})
+                tasks.add(db, {"id": "b-transient", "repo": "org/eng-repo", "title": "Blocked net", "goal": "g", "acceptance": "a", "kind": "develop"})
+                tasks.add(db, {"id": "b-scope", "repo": "org/eng-repo", "title": "Blocked scope", "goal": "g", "acceptance": "a", "kind": "develop"})
+                tasks.add(db, {"id": "b-decision", "repo": "org/eng-repo", "title": "Blocked decision", "goal": "g", "acceptance": "a", "kind": "plan"})
+                with db:
+                    db.execute(
+                        "UPDATE tasks SET state='blocked', result=?, error='网络抖动' WHERE id='b-transient'",
+                        (json.dumps({"diagnosis": {"kind": "model_network"}}),),
+                    )
+                    db.execute(
+                        "UPDATE tasks SET state='blocked', result=?, error='现有任务权限不足，或候选改动超出允许的文件范围。' WHERE id='b-scope'",
+                        (json.dumps({"diagnosis": {"kind": "scope"}}),),
+                    )
+                    db.execute(
+                        "UPDATE tasks SET state='blocked', result=?, error='请选择实验方案 A 还是 B？' WHERE id='b-decision'",
+                        (json.dumps({"hold": "decision"}),),
+                    )
+
+                def fake_ops_planner(mise, max_spawn):
+                    return {
+                        "actions": [
+                            {
+                                "action": "create_task",
+                                "todo_index": 0,
+                                "id": "auto-scale-up-prod",
+                                "repo": "org/eng-repo",
+                                "title": "Update scale_up_prod config",
+                                "goal": "Touch scale_up_prod.json",
+                                "acceptance": "Reviewed",
+                                "kind": "develop",
+                                "priority": 1,
+                            },
+                            {
+                                "action": "create_task",
+                                "todo_index": 1,
+                                "id": "auto-eng-help",
+                                "repo": "org/eng-repo",
+                                "title": "Tidy CLI help text",
+                                "goal": "Improve help string",
+                                "acceptance": "Tests pass",
+                                "kind": "develop",
+                                "priority": 2,
+                            },
+                            {"action": "reprioritize", "task_id": "r-ready", "priority": 0, "reason": "unblock downstream"},
+                            {"action": "retry_task", "task_id": "b-transient", "reason": "network recovered"},
+                            {"action": "retry_task", "task_id": "b-scope", "reason": "should be rejected by allowlist"},
+                            {"action": "retry_task", "task_id": "b-decision", "reason": "should never bypass owner decision"},
+                            {"action": "post_digest", "summary_md": "## 今日中台简报\n- 需你拍板：1 项"},
+                            {"action": "escalate_card", "repo": "org/research-repo", "title": "架构变更待确认", "reason": "涉及主线实验"},
+                            {"action": "shell_exec", "cmd": "rm -rf /"},
+                        ]
+                    }
+
+                sched_cfg = {
+                    "enabled": True,
+                    "provider": "deepseek",
+                    "backlog_files": [str(todos)],
+                    "auto_enqueue_repos": ["org/eng-repo"],
+                    "proposal_only_repos": ["org/research-repo"],
+                    "target_queue_depth": 5,
+                    "max_spawn_per_cycle": 3,
+                    "max_daily_tasks": 10,
+                    "cooldown_seconds": 300,
+                }
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo", "org/research-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=sched_cfg):
+                    res = scheduler_worker.run_scheduler_cycle(db, root, planner=fake_ops_planner, force=True)
+
+                # Underscore-suffixed scale_up_* keyword MUST downgrade even in auto_enqueue repo
+                kind_redline = db.execute("SELECT kind FROM tasks WHERE id='auto-scale-up-prod'").fetchone()["kind"]
+                kind_eng = db.execute("SELECT kind FROM tasks WHERE id='auto-eng-help'").fetchone()["kind"]
+                self.assertEqual(kind_redline, "plan")
+                self.assertEqual(kind_eng, "develop")
+                self.assertEqual(db.execute("SELECT priority FROM tasks WHERE id='r-ready'").fetchone()["priority"], 0)
+                self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='b-transient'").fetchone()["state"], "ready")
+                self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='b-scope'").fetchone()["state"], "blocked")
+                self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='b-decision'").fetchone()["state"], "blocked")
+                self.assertTrue(res["digest_written"])
+                self.assertTrue((root / "state" / "latest_ops_digest.md").is_file())
+                self.assertEqual(len(res["escalations"]), 1)
+                self.assertTrue(any(s.get("reason") == "disallowed_action" for s in res["skipped"]))
+                self.assertEqual(sum(1 for s in res["skipped"] if s.get("reason") == "not_safely_retryable"), 2)
+
+                # Disabled scheduler returns disabled; digest_mode when queue full allows 0 spawns
+                disabled_cfg = {**sched_cfg, "enabled": False, "target_queue_depth": 1}
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=disabled_cfg):
+                    self.assertEqual(scheduler_worker.run_scheduler_cycle(db, root)["status"], "disabled")
+                    res_dig = scheduler_worker.run_scheduler_cycle(
+                        db, root, planner=fake_ops_planner, digest_mode=True
+                    )
+                    self.assertEqual(res_dig["enqueued"], [])
+                    self.assertTrue(res_dig["digest_written"])
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_ops_state_includes_experiment_lane_and_lint_backlog_count(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/repo-a",)
+                (root / "brain").mkdir(parents=True)
+                (root / "brain" / "lint-backlog.md").write_text(
+                    "# Backlog\n- [ ] Add guard A\n- [x] Done guard\n- [ ] Add guard B\n",
+                    encoding="utf-8",
+                )
+                db = tasks.connect()
+                tasks.add(
+                    db,
+                    {
+                        "id": "exp-1",
+                        "repo": "org/repo-a",
+                        "title": "GPU Sweep",
+                        "goal": "g",
+                        "acceptance": "a",
+                        "kind": "experiment",
+                        "spec": {"runner": "demo"},
+                    },
+                )
+                tasks.claim(db, kind="experiment")
+                with patch.object(hub_config, "get_all_repos", return_value=["org/repo-a"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/repo-a"):
+                    mise = scheduler_worker.build_mise(db, root)
+                self.assertEqual(mise["lint_backlog_count"], 2)
+                self.assertEqual(mise["experiment_lane"]["counts"]["running"], 1)
+                self.assertEqual(mise["experiment_lane"]["running"][0]["id"], "exp-1")
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_worker_fast_lane_skip_vm_gate_runs_before_vm_ci(self) -> None:
+        worker_src = (ROOT / "hub" / "worker.py").read_text(encoding="utf-8")
+        idx_classify = worker_src.index("lane_info, skip_vm_for_fast = _classify_candidate_lane(sha)")
+        idx_vm = worker_src.index("vm, record = _run_vm_once(sha)")
+        self.assertLess(idx_classify, idx_vm)
+        self.assertIn("'id': 'fast-lane-skipped'", worker_src)
+
+
+if __name__ == "__main__":
+    unittest.main()
