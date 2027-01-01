@@ -314,6 +314,126 @@ class TestPhase2PersonalHub(unittest.TestCase):
             self.assertTrue(res["pulled"])
             self.assertTrue(res["pushed"])
             self.assertTrue(any(c[:2] == ["pull", "--rebase"] for c in calls))
+            # Allowlist staging must pass explicit paths (never `git add -A`)
+            self.assertFalse(any(c[:2] == ["add", "-A"] for c in calls))
+            self.assertTrue(any(c[:2] == ["add", "--"] and "brain/portfolio/a.md" in c for c in calls))
+
+    def test_pr40_codex_review_security_and_contract_regression_guards(self) -> None:
+        import scheduler_worker
+
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root / "tasks"
+                tasks.REPOSITORIES = ("org/eng-repo",)
+                db = tasks.connect()
+
+                # Guard 1: Feishu owner allowlist MUST fail-closed when owner_open_ids is empty
+                fail_closed = feishu_ops_chat.handle_inbound_event(
+                    db,
+                    root,
+                    {
+                        "sender": {"sender_id": {"open_id": "ou_anyone"}},
+                        "message": {"message_id": "m_fc", "chat_id": "c_fc", "message_type": "text", "content": '{"text":"hi"}'},
+                    },
+                    cfg={"enabled": True, "owner_open_ids": []},
+                )
+                self.assertEqual(fail_closed["status"], "rejected_unauthorized")
+
+                # Guard 2: `[routine]` TODO in todos.md routes strictly to kind='routine', NEVER kind='develop'
+                todos = root / "todos.md"
+                ops_inbox.append_todo(root, "整理周五组会汇报草稿", routine=True, details="表格在前", backlog_file=todos)
+                sched_cfg = {
+                    "enabled": True,
+                    "provider": "deterministic",
+                    "auto_enqueue_repos": ["org/eng-repo"],
+                    "proposal_only_repos": [],
+                    "target_queue_depth": 2,
+                    "max_spawn_per_cycle": 2,
+                    "max_daily_tasks": 10,
+                    "cooldown_seconds": 300,
+                }
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=sched_cfg):
+                    sres = scheduler_worker.run_scheduler_cycle(db, root, backlog_files=[todos], deterministic=True)
+                self.assertEqual(sres["enqueued"], [])
+                self.assertEqual(len(sres["enqueued_routine"]), 1)
+                rt_kind = db.execute("SELECT kind FROM tasks WHERE id=?", (sres["enqueued_routine"][0],)).fetchone()["kind"]
+                self.assertEqual(rt_kind, "routine")
+                self.assertIn("<!-- scheduled:", todos.read_text(encoding="utf-8"))
+
+                # Guard 6: routine.enabled=false blocks run_routine_once
+                with patch.object(hub_config, "routine_config", return_value={"enabled": False, "node_capabilities": ["linux-text"]}):
+                    dis_rt = routine_worker.run_routine_once(db, root)
+                self.assertEqual(dis_rt["status"], "disabled")
+
+                # Guard 7: attachment declared_size > max_attachment_mb rejected BEFORE download_fn runs
+                called = []
+
+                def should_not_download(*args):
+                    called.append(args)
+
+                oversized = feishu_ops_chat.handle_inbound_event(
+                    db,
+                    root,
+                    {
+                        "sender": {"sender_id": {"open_id": "ou_ok"}},
+                        "message": {
+                            "message_id": "m_big",
+                            "chat_id": "c_big",
+                            "message_type": "file",
+                            "content": json.dumps({"file_key": "fk_big", "file_name": "huge.pdf", "file_size": 50 * 1024 * 1024}),
+                        },
+                    },
+                    download_fn=should_not_download,
+                    cfg={"enabled": True, "owner_open_ids": ["ou_ok"], "max_attachment_mb": 5, "attachments_dir": "inbox/attachments"},
+                )
+                self.assertEqual(oversized["status"], "attachment_error")
+                self.assertEqual(called, [])
+
+                # Low-risk Guard: duplicate message_id is ignored idempotently
+                fcfg_ok = {"enabled": True, "owner_open_ids": ["ou_ok"], "max_history_turns": 10}
+                ev_dup = {
+                    "sender": {"sender_id": {"open_id": "ou_ok"}},
+                    "message": {"message_id": "m_dup_1", "chat_id": "c_dup", "message_type": "text", "content": '{"text":"hello"}'},
+                }
+                first = feishu_ops_chat.handle_inbound_event(db, root, ev_dup, llm_fn=lambda *a: {"reply": "ok", "actions": []}, cfg=fcfg_ok)
+                second = feishu_ops_chat.handle_inbound_event(db, root, ev_dup, llm_fn=lambda *a: {"reply": "ok", "actions": []}, cfg=fcfg_ok)
+                self.assertEqual(first["status"], "replied")
+                self.assertEqual(second["status"], "duplicate_ignored")
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+        # Guard 3, 4, 5: brain_sync allowlist staging rejects arbitrary files, respects enabled=false, surfaces commit failure
+        with tempfile.TemporaryDirectory() as td:
+            vdir = Path(td)
+            (vdir / ".git").mkdir()
+            (vdir / "brain" / "portfolio").mkdir(parents=True)
+            (vdir / "brain" / "portfolio" / "note.md").write_text("# Clean\n", encoding="utf-8")
+            (vdir / "secret.env").write_text("TOKEN=123\n", encoding="utf-8")
+            self.assertFalse(brain_sync.is_allowed_sync_relpath("secret.env"))
+            self.assertFalse(brain_sync.is_allowed_sync_relpath("brain/index.md"))
+            self.assertTrue(brain_sync.is_allowed_sync_relpath("brain/portfolio/note.md"))
+
+            def failing_commit_git(argv, cwd):
+                if argv[:2] == ["status", "--porcelain"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="?? secret.env\n?? brain/portfolio/note.md\n", stderr="")
+                if argv[:1] == ["commit"]:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="author identity unknown")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            res_fail = brain_sync.sync_vault(vdir, runner=failing_commit_git)
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(any("git_commit_failed" in w for w in res_fail["warnings"]))
+
+            with patch.object(hub_config, "brain_sync_config", return_value={"enabled": False, "repo_dir": str(vdir)}):
+                rc = brain_sync.main(["--json"])
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

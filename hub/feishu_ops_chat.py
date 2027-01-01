@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -124,8 +125,13 @@ def parse_feishu_message_event(event: dict) -> dict | None:
     elif msg_type == "file":
         fkey = str(content.get("file_key") or "").strip()
         fname = sanitize_attachment_name(str(content.get("file_name") or "file.bin"))
+        declared_size = content.get("file_size") or content.get("size")
+        try:
+            declared_int = int(declared_size) if declared_size is not None else None
+        except (TypeError, ValueError):
+            declared_int = None
         if fkey:
-            attachment = {"kind": "file", "file_key": fkey, "name": fname}
+            attachment = {"kind": "file", "file_key": fkey, "name": fname, "declared_size": declared_int}
             text = f"[上传文件] {fname}"
     elif msg_type == "image":
         ikey = str(content.get("image_key") or "").strip()
@@ -160,10 +166,11 @@ def load_session(root: Path, chat_id: str) -> dict:
             if isinstance(data, dict):
                 data.setdefault("turns", [])
                 data.setdefault("attachments", [])
+                data.setdefault("seen_message_ids", [])
                 return data
         except (OSError, json.JSONDecodeError):
             pass
-    return {"chat_id": chat_id, "turns": [], "attachments": []}
+    return {"chat_id": chat_id, "turns": [], "attachments": [], "seen_message_ids": []}
 
 
 def save_session(root: Path, chat_id: str, session: dict, *, max_turns: int = 12) -> None:
@@ -171,6 +178,7 @@ def save_session(root: Path, chat_id: str, session: dict, *, max_turns: int = 12
     p.parent.mkdir(parents=True, exist_ok=True)
     session["turns"] = list(session.get("turns") or [])[-max(2, int(max_turns)) :]
     session["attachments"] = list(session.get("attachments") or [])[-10:]
+    session["seen_message_ids"] = list(session.get("seen_message_ids") or [])[-100:]
     tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(session, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(p)
@@ -198,6 +206,16 @@ def save_inbound_attachment(
     safe_name = sanitize_attachment_name(attachment.get("name") or "file.bin")
     dest_path = dest_dir / f"{safe_msg}-{safe_name}"
     max_bytes = max(1, int(cfg.get("max_attachment_mb") or 25)) * 1024 * 1024
+
+    declared = attachment.get("declared_size")
+    if isinstance(declared, int) and declared > max_bytes:
+        raise ValueError(f"attachment declared size ({declared} B) exceeds {cfg.get('max_attachment_mb', 25)} MB limit")
+    try:
+        free_bytes = shutil.disk_usage(dest_dir).free
+        if free_bytes < max_bytes + 50 * 1024 * 1024:
+            raise ValueError("insufficient free disk space for attachment download")
+    except OSError:
+        pass
 
     if download_fn is not None:
         download_fn(message_id, attachment["file_key"], attachment["kind"], dest_path)
@@ -316,10 +334,16 @@ def handle_inbound_event(
         return {"status": "ignored_empty"}
 
     allowed_owners = {str(x).strip() for x in (fcfg.get("owner_open_ids") or []) if str(x).strip()}
-    if allowed_owners and parsed["sender_open_id"] not in allowed_owners:
+    # Fail closed: require at least one configured owner_open_id and exact sender match.
+    if not allowed_owners or parsed["sender_open_id"] not in allowed_owners:
         return {"status": "rejected_unauthorized", "sender": parsed["sender_open_id"]}
 
     session = load_session(root, parsed["chat_id"])
+    msg_id = parsed["message_id"]
+    if msg_id and msg_id in (session.get("seen_message_ids") or []):
+        return {"status": "duplicate_ignored", "chat_id": parsed["chat_id"], "message_id": msg_id}
+    if msg_id:
+        session.setdefault("seen_message_ids", []).append(msg_id)
     saved_att: dict | None = None
     if parsed.get("attachment"):
         try:

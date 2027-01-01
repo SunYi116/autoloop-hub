@@ -102,10 +102,13 @@ def run_routine_once(
     *,
     node_capabilities: list[str] | None = None,
     executor=None,
+    force: bool = False,
 ) -> dict:
     """Claim and execute at most one capability-matching `kind='routine'` task."""
     root = Path(root)
     cfg = hub_config.routine_config()
+    if not force and not cfg.get("enabled", True):
+        return {"status": "disabled", "task_id": None}
     caps = set(node_capabilities if node_capabilities is not None else (cfg.get("node_capabilities") or ["linux-text"]))
 
     def _cap_accept(row) -> bool:
@@ -173,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Non-coding routine task worker with capability routing.")
     ap.add_argument("--root", default=str(ROOT))
     ap.add_argument("--capability", action="append", default=None, help="Override node capabilities (repeatable)")
+    ap.add_argument("--force", action="store_true", help="Run even when routine.enabled is false")
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args(argv)
 
@@ -190,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             try:
                 with closing(tasks.connect()) as db:
-                    res = run_routine_once(db, target_root, node_capabilities=args.capability)
+                    res = run_routine_once(db, target_root, node_capabilities=args.capability, force=args.force)
             finally:
                 hub_config.release_lock(lock)
     finally:
