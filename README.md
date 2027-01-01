@@ -241,7 +241,7 @@ remember list
   - `cron_pr_batch_claude_digest.py`：每合入 N 个 PR（默认 3 个）自动向当前开放的 `agent-handoff` Issue 发布脱敏英文批量审计摘要（配置路径 `~/.agent-autoloop/pr_batch_digest.json`，模板见 `configs/pr-batch-digest.example.json`，亦支持环境变量 `AUTOLOOP_DIGEST_REPOS` / `AUTOLOOP_DIGEST_BATCH_SIZE`）；
   - `cron_experiment_archive_guard.py`：每 15 分钟扫描已完赛实验目录（`*DONE*`，支持 JSONL 及纯 JSON），原子校验生成只读快照备份并在超期未归档时发一次性提醒（支持 `AUTOLOOP_WORK_DIR` / `AUTOLOOP_ARCHIVE_GRACE_SECONDS` / `AUTOLOOP_BIN`）；
   - `cron_watchdog.py`（**三级自愈闭环**）：每 10 分钟零 Token 巡检——① 自动同步最新 Codex 可用模型并重试 `delivery` / 任务台账中的瞬时网络与超时故障（Tier 1）；② 提取日志中命中中台代码的 Python `Traceback`，自动脱敏路径/内网 IP/Token 后按指纹 24h 去重排队自愈修复 PR（Tier 2，走三平台 CI + 独立审查）；③ 监控部署后 30 分钟运行期健康与各仓 `main` CI 回归，异常时自动回滚或自动排入 `git revert` 修复单（Tier 3）；
-  - `scripts/safe_deploy_hub.py`（**金丝雀热更新与一键回滚**）：定时拉取 `main`，核验改动路径白名单并跑通 5 点金丝雀自检（语法、防泄露、隔离单测、`cron_watchdog.py --dry-run`）后逐文件覆盖更新线上脚本；失败或超时自动按部署前快照恢复回滚并清理新增文件，亦支持 `--rollback` 一键回退。
+  - `scripts/safe_deploy_hub.py`（**金丝雀热更新与一键回滚**）：定时拉取 `main`，核验改动路径白名单、备份当前快照并覆盖更新线上脚本后执行 5 点金丝雀自检（语法、防泄露、隔离单测、`cron_watchdog.py --dry-run`）；金丝雀自检失败或超时自动按部署前快照恢复回滚并清理新增文件，亦支持 `--rollback` 一键回退。
 - **Antigravity 侧边栏一体控制台（`apps/mcp-app/` v3.2）**：MCP App 插件，一屏整合「总览 & 路线图 / 三机拓扑 / 任务台账 / 飞书卡片实况与 0 Token 自动分析 / GitHub PR 进程与 `agent-handoff` 交接板 / 实验指标对比」；兼容 `agent-autoloop v1.13.1`（支持 `ops/delivery.json` 中 `check.follow_main: false` 防多 PR 互相作废、高/中/低三级风险清单、多仓并发轮询与限额修复），同时保留本仓库独有的 Gemini 跨模型仲裁与三级重规划闸门。
 
 ---
