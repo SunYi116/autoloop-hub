@@ -108,26 +108,7 @@ def emit_hub_event(payload: dict) -> bool:
 
 def discover_active_codex_models(codex_home: Path | None = None) -> list[str]:
     """Read Codex CLI's live models_cache.json and return supported model slugs ordered by priority."""
-    home = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    cache = home / "models_cache.json"
-    if not cache.exists():
-        return []
-    try:
-        data = json.loads(cache.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    models = data.get("models") if isinstance(data, dict) else None
-    if not isinstance(models, list):
-        return []
-    listed = [m for m in models if isinstance(m, dict) and m.get("slug") and m.get("visibility") == "list"]
-    pool = listed or [m for m in models if isinstance(m, dict) and m.get("slug")]
-    pool.sort(key=lambda m: (int(m.get("priority", 999)) if str(m.get("priority", "")).isdigit() else 999, str(m.get("slug"))))
-    seen: list[str] = []
-    for item in pool:
-        slug = str(item["slug"]).strip()
-        if slug and slug not in seen:
-            seen.append(slug)
-    return seen
+    return hub_config.discover_codex_models(codex_home)
 
 
 def sync_codex_models(*, codex_home: Path | None = None, rules_path: Path | None = None) -> list[str]:
@@ -144,8 +125,10 @@ def sync_codex_models(*, codex_home: Path | None = None, rules_path: Path | None
     if cfg_toml.exists():
         try:
             raw = cfg_toml.read_text(encoding="utf-8")
+            # Do not overwrite model when a custom model_provider (e.g. OpenAI-compatible gateway) is configured.
+            has_custom_provider = bool(re.search(r'^\s*model_provider\s*=\s*"(?!openai")[^"]+"', raw, flags=re.MULTILINE))
             m = re.search(r'^(model\s*=\s*")([^"]+)(")', raw, flags=re.MULTILINE)
-            if m and m.group(2) not in valid:
+            if not has_custom_provider and m and m.group(2) not in valid:
                 old = m.group(2)
                 updated = raw[:m.start()] + f'{m.group(1)}{preferred}{m.group(3)}' + raw[m.end():]
                 tmp = cfg_toml.with_suffix(".toml.tmp")

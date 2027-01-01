@@ -46,7 +46,7 @@ OWNER = hub_config.get_owner()
 GH = hub_config.resolve_cmd('gh', fallback='~/.local/bin/gh')
 GIT_BIN = hub_config.resolve_cmd('git')
 CODEX = Path(hub_config.resolve_cmd('codex', fallback='~/.local/bin/codex'))
-AUTOFIX_MODEL = os.environ.get('AUTOLOOP_CODEX_MODEL', 'gpt-6.3-astra')
+AUTOFIX_MODEL = hub_config.resolve_codex_model()
 AUTOFIX_EFFORT = os.environ.get('AUTOLOOP_DEVELOP_EFFORT', 'medium')
 env = dict(os.environ)
 env['GIT_CONFIG_GLOBAL'] = os.devnull

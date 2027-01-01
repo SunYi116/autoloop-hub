@@ -7,10 +7,11 @@ import subprocess
 import sys
 import tempfile
 
+import hub_config
 import telemetry
 
 ROOT = Path.home()/'.agent-autoloop'
-MODEL = 'gpt-6.2-sol'
+MODEL = hub_config.resolve_codex_model()
 MODELS = (MODEL,)
 FAILURES = {
     'checkout': '下载 GitHub 仓库时连接中断或超时，尚未开始分析或改代码。',

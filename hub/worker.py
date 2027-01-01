@@ -23,7 +23,7 @@ HOME = Path.home()
 GH = Path(hub_config.resolve_cmd('gh', fallback='~/.local/bin/gh'))
 CODEX = Path(hub_config.resolve_cmd('codex', fallback='~/.local/bin/codex'))
 GIT_BIN = hub_config.resolve_cmd('git')
-TASK_MODEL = os.environ.get('AUTOLOOP_CODEX_MODEL', 'gpt-6.3-astra')
+TASK_MODEL = hub_config.resolve_codex_model()
 DEVELOP_REASONING_EFFORT = os.environ.get('AUTOLOOP_DEVELOP_EFFORT', 'medium')
 TRANSIENT_MODEL_ERROR_RE = re.compile(
     r'\b(?:500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b'

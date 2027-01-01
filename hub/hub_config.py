@@ -281,3 +281,46 @@ def find_codex_binary() -> str | None:
         if p.is_file():
             return str(p)
     return None
+
+
+def discover_codex_models(codex_home: Path | None = None) -> list[str]:
+    """Read Codex CLI's live models_cache.json and return supported model slugs ordered by priority."""
+    home = codex_home or Path(os.environ.get("CODEX_HOME") or (HOME / ".codex"))
+    cache = home / "models_cache.json"
+    if not cache.exists():
+        return []
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        return []
+    listed = [m for m in models if isinstance(m, dict) and m.get("slug") and m.get("visibility") == "list"]
+    pool = listed or [m for m in models if isinstance(m, dict) and m.get("slug")]
+    pool.sort(key=lambda m: (int(m.get("priority", 999)) if str(m.get("priority", "")).isdigit() else 999, str(m.get("slug"))))
+    seen: list[str] = []
+    for item in pool:
+        slug = str(item["slug"]).strip()
+        if slug and slug not in seen:
+            seen.append(slug)
+    return seen
+
+
+def resolve_codex_model(
+    requested: str | None = None,
+    *,
+    codex_home: Path | None = None,
+    fallback: str = "gpt-6-luna",
+) -> str:
+    """Resolve an active Codex model from live models_cache.json, auto-migrating retired model names."""
+    env_model = (os.environ.get("AUTOLOOP_CODEX_MODEL") or "").strip()
+    cfg_model = str(load_hub_config().get("codex_model") or "").strip()
+    raw = (requested or env_model or cfg_model).strip()
+    candidate = "" if raw.lower() == "auto" else raw
+    cached = discover_codex_models(codex_home)
+    if candidate:
+        if cached and candidate not in cached:
+            return cached[0]
+        return candidate
+    return cached[0] if cached else fallback
