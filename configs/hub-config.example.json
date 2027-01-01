@@ -61,7 +61,16 @@
     "harvest_dir": "harvest",
     "brain_dir": "brain",
     "max_body_bytes": 262144,
-    "max_per_minute": 30
+    "max_image_body_bytes": 4194304,
+    "max_per_minute": 30,
+    "vision_ocr": {
+      "enabled": false,
+      "base_url": "",
+      "model": "",
+      "fallback_models": [],
+      "env_key": "",
+      "timeout_seconds": 30
+    }
   },
   "repo_sync": {
     "enabled": false,

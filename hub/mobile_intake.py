@@ -13,16 +13,21 @@ Security invariants (fail-closed):
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 
 _SELF_DIR = Path(__file__).resolve().parent
 for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
@@ -32,9 +37,16 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
 import harvest_collector  # noqa: E402
 import hub_config  # noqa: E402
 
-ALLOWED_KINDS = frozenset({"share", "voice", "health_summary", "health_full", "idea"})
+ALLOWED_KINDS = frozenset({"share", "voice", "health_summary", "health_full", "image_ocr", "idea"})
 SAFE_HEALTH_FIELDS = ("date", "sleep_hours", "bedtime", "wake_time", "steps", "active_minutes")
 HEALTH_META_KEYS = frozenset({"kind", "source_app"})
+ALLOWED_IMAGE_MIMES = frozenset({"image/jpeg", "image/png", "image/webp"})
+VISION_OCR_PROMPT = (
+    "请精准识别并提取这张手机截屏或照片中的核心文字内容（对话、文章、笔记、账单、日程等）。"
+    "自动忽略手机顶部状态栏（时间/信号/电量）、点赞评论转发数字、底部导航栏和装饰性小图标；"
+    "严格保留原文意思、中英文、数字与正负号（如 -1°C），不要脑补未出现的信息。"
+    "输出格式：先简明列出整理后的正文要点，最后附一行「摘要：...」。"
+)
 
 
 def mobile_intake_config() -> dict:
@@ -47,8 +59,115 @@ def mobile_intake_config() -> dict:
     cfg.setdefault("harvest_dir", "harvest")
     cfg.setdefault("brain_dir", "brain")
     cfg.setdefault("max_body_bytes", 262144)
+    cfg.setdefault("max_image_body_bytes", 4194304)
     cfg.setdefault("max_per_minute", 30)
+    vocr = cfg.get("vision_ocr")
+    cfg["vision_ocr"] = dict(vocr) if isinstance(vocr, dict) else {}
+    cfg["vision_ocr"].setdefault("enabled", False)
+    cfg["vision_ocr"].setdefault("base_url", "")
+    cfg["vision_ocr"].setdefault("model", "")
+    cfg["vision_ocr"].setdefault("fallback_models", [])
+    cfg["vision_ocr"].setdefault("env_key", "")
+    cfg["vision_ocr"].setdefault("timeout_seconds", 30)
     return cfg
+
+
+def _clean_base64_image(raw_b64: str, default_mime: str = "image/jpeg") -> tuple[str, str]:
+    s = str(raw_b64 or "").strip()
+    mime = str(default_mime or "image/jpeg").strip().lower()
+    head_low = s[:64].lower()
+    if head_low.startswith("data:") and ";base64," in head_low:
+        idx = head_low.index(";base64,")
+        cand_mime = head_low[5:idx].strip()
+        s = s[idx + len(";base64,") :]
+        if cand_mime in ALLOWED_IMAGE_MIMES:
+            mime = cand_mime
+    if mime not in ALLOWED_IMAGE_MIMES:
+        mime = "image/jpeg"
+    compact = "".join(s.split())
+    if not compact:
+        raise ValueError("empty image_base64 payload")
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except Exception as exc:
+        raise ValueError("invalid base64 image payload") from exc
+    if not decoded:
+        raise ValueError("empty decoded image")
+    return mime, compact
+
+
+def run_vision_ocr(image_b64: str, *, mime: str = "image/jpeg", cfg: dict | None = None) -> tuple[str, str]:
+    """Call OpenAI-compatible vision LLM to extract clean, noise-free screenshot text (never writes raw image)."""
+    vcfg = dict(cfg) if isinstance(cfg, dict) else mobile_intake_config().get("vision_ocr") or {}
+    if not vcfg.get("enabled"):
+        return "", "vision_ocr_disabled"
+    base_url = str(vcfg.get("base_url") or "").strip().rstrip("/")
+    env_key = str(vcfg.get("env_key") or "").strip()
+    api_key = (os.environ.get(env_key) or "").strip() if env_key else ""
+    primary = str(vcfg.get("model") or "").strip()
+    raw_fb = vcfg.get("fallback_models")
+    fallbacks = (
+        [str(m).strip() for m in raw_fb if str(m).strip()]
+        if isinstance(raw_fb, (list, tuple))
+        else []
+    )
+    models = [m for m in [primary, *fallbacks] if m]
+    if not base_url or not api_key or not models:
+        return "", "vision_ocr_unconfigured"
+    if not base_url.lower().startswith(("https://", "http://")):
+        return "", "vision_ocr_invalid_url"
+
+    norm_mime, clean_b64 = _clean_base64_image(image_b64, default_mime=mime)
+    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    timeout_s = max(5, min(60, int(vcfg.get("timeout_seconds") or 30)))
+    last_err = "empty_response"
+
+    for model in models:
+        body = json.dumps({
+            "model": model,
+            "temperature": 0.1,
+            "max_tokens": 900,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": VISION_OCR_PROMPT},
+                    {"type": "image_url", "image_url": {"url": f"data:{norm_mime};base64,{clean_b64}"}},
+                ],
+            }],
+        }, ensure_ascii=False).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read(1048576).decode("utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                last_err = f"malformed_response:{model}"
+                continue
+            choices = data.get("choices")
+            first = choices[0] if isinstance(choices, list) and choices else None
+            msg = first.get("message") if isinstance(first, dict) else None
+            if not isinstance(msg, dict):
+                last_err = f"malformed_choice:{model}"
+                continue
+            raw_content = msg.get("content")
+            if isinstance(raw_content, list):
+                content = "\n".join(
+                    str(part.get("text") or "").strip()
+                    for part in raw_content
+                    if isinstance(part, dict) and str(part.get("text") or "").strip()
+                ).strip()
+            else:
+                content = str(raw_content or "").strip()
+            if content:
+                return content, model
+            last_err = f"empty_content:{model}"
+        except (urllib.error.URLError, http.client.HTTPException, OSError, json.JSONDecodeError, ValueError) as exc:
+            last_err = f"{model}:{type(exc).__name__}"
+    return "", last_err
 
 
 def verify_bearer_token(auth_header: str, expected_token: str) -> bool:
@@ -91,6 +210,8 @@ def ingest_mobile_payload(
     *,
     brain_dir: Path | None = None,
     now_ts: float | None = None,
+    vision_ocr_cfg: dict | None = None,
+    ocr_fn=None,
 ) -> dict:
     """Validate, sanitize, and write one mobile intake payload to `<harvest_dir>/mobile/` with 0700/0600 permissions."""
     if not isinstance(payload, dict):
@@ -108,6 +229,7 @@ def ingest_mobile_payload(
     lines: list[str] = [f"# Mobile Intake ({kind})", f"- Date: `{date_str}` | App: `{source_app}`"]
     health_archive_rel = ""
     now_summary_updated = False
+    ocr_engine_used = ""
 
     if kind == "health_summary":
         # Strictly whitelist aggregate fields only; never persist raw granular health time-series.
@@ -171,6 +293,32 @@ def ingest_mobile_payload(
             if one_liner:
                 upd = self_profile.update_health_summary_in_now(bdir, h_date, one_liner)
                 now_summary_updated = bool(upd.get("updated"))
+    elif kind == "image_ocr":
+        title = " ".join(harvest_collector.sanitize_private_text(str(payload.get("title") or "")).split())[:120]
+        mime = str(payload.get("mime_type") or payload.get("mime") or "image/jpeg").strip().lower()
+        raw_b64 = str(payload.get("image_base64") or payload.get("image") or "").strip()
+        fallback_txt = harvest_collector.sanitize_private_text(
+            str(payload.get("fallback_text") or payload.get("text") or "")
+        ).strip()[:2400]
+        extracted = ""
+        ocr_engine = "fallback"
+        if raw_b64:
+            # Validate base64 even when ocr_fn is mocked so invalid images fail fast.
+            norm_mime, clean_b64 = _clean_base64_image(raw_b64, default_mime=mime)
+            caller = ocr_fn if callable(ocr_fn) else (lambda b, m: run_vision_ocr(b, mime=m, cfg=vision_ocr_cfg))
+            raw_ocr, engine_or_err = caller(clean_b64, norm_mime)
+            if raw_ocr and str(raw_ocr).strip():
+                extracted = harvest_collector.sanitize_private_text(str(raw_ocr)).strip()[:3200]
+                ocr_engine = harvest_collector.sanitize_private_text(str(engine_or_err))[:48]
+        final_text = extracted or fallback_txt
+        if not final_text:
+            raise ValueError("image_ocr produced empty text and no fallback_text")
+        ocr_engine_used = ocr_engine
+        if title:
+            lines.append(f"- Title: {title}")
+        lines.append(f"- OCR-Engine: `{ocr_engine}`")
+        lines.extend(["", final_text])
+        fingerprint_src = f"image_ocr|{title}|{final_text[:240]}"
     else:
         title = " ".join(harvest_collector.sanitize_private_text(str(payload.get("title") or "")).split())[:120]
         url = harvest_collector.sanitize_private_text(str(payload.get("url") or "")).strip()[:300]
@@ -193,6 +341,8 @@ def ingest_mobile_payload(
     if health_archive_rel:
         res["health_archive"] = health_archive_rel
         res["now_summary_updated"] = now_summary_updated
+    if ocr_engine_used:
+        res["ocr_engine"] = ocr_engine_used
     return res
 
 
@@ -200,15 +350,17 @@ class _RateLimiter:
     def __init__(self, max_per_minute: int) -> None:
         self.limit = max(1, int(max_per_minute))
         self.hits: deque[float] = deque()
+        self._lock = threading.Lock()
 
     def allow(self, now_ts: float | None = None) -> bool:
         now = time.time() if now_ts is None else float(now_ts)
-        while self.hits and (now - self.hits[0]) >= 60.0:
-            self.hits.popleft()
-        if len(self.hits) >= self.limit:
-            return False
-        self.hits.append(now)
-        return True
+        with self._lock:
+            while self.hits and (now - self.hits[0]) >= 60.0:
+                self.hits.popleft()
+            if len(self.hits) >= self.limit:
+                return False
+            self.hits.append(now)
+            return True
 
 
 def make_handler(
@@ -217,9 +369,17 @@ def make_handler(
     *,
     brain_dir: Path | None = None,
     max_body_bytes: int = 262144,
+    max_image_body_bytes: int | None = None,
     max_per_minute: int = 30,
+    vision_ocr_cfg: dict | None = None,
+    ocr_fn=None,
 ):
     limiter = _RateLimiter(max_per_minute)
+    img_limit = (
+        max(int(max_body_bytes), int(max_image_body_bytes))
+        if max_image_body_bytes is not None
+        else (max(int(max_body_bytes), 4194304) if int(max_body_bytes) >= 65536 else int(max_body_bytes))
+    )
 
     class MobileIntakeHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A002
@@ -251,16 +411,30 @@ def make_handler(
             if length <= 0:
                 self._send_json(400, {"ok": False, "error": "empty_body"})
                 return
-            if length > max_body_bytes:
+            if length > img_limit:
                 self._send_json(413, {"ok": False, "error": "payload_too_large"})
                 return
             raw = self.rfile.read(length)
             try:
                 payload = json.loads(raw.decode("utf-8"))
-                res = ingest_mobile_payload(harvest_dir, payload, brain_dir=brain_dir)
+                if not isinstance(payload, dict):
+                    raise ValueError("payload must be a JSON object")
+                kind = str(payload.get("kind") or "share").strip().lower()
+                if kind != "image_ocr" and length > max_body_bytes:
+                    self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                    return
+                res = ingest_mobile_payload(
+                    harvest_dir,
+                    payload,
+                    brain_dir=brain_dir,
+                    vision_ocr_cfg=vision_ocr_cfg,
+                    ocr_fn=ocr_fn,
+                )
                 out = {"ok": True, "kind": res["kind"], "file": res["file"]}
                 if res.get("health_archive"):
                     out["health_archive"] = res["health_archive"]
+                if res.get("ocr_engine"):
+                    out["ocr_engine"] = res["ocr_engine"]
                 self._send_json(200, out)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)[:160]})
@@ -292,9 +466,11 @@ def main(argv: list[str] | None = None) -> int:
         token,
         brain_dir=bdir,
         max_body_bytes=int(cfg.get("max_body_bytes") or 262144),
+        max_image_body_bytes=int(cfg.get("max_image_body_bytes") or 4194304),
         max_per_minute=int(cfg.get("max_per_minute") or 30),
+        vision_ocr_cfg=cfg.get("vision_ocr"),
     )
-    server = HTTPServer((str(cfg.get("bind") or "127.0.0.1"), int(cfg.get("port") or 13358)), handler)
+    server = ThreadingHTTPServer((str(cfg.get("bind") or "127.0.0.1"), int(cfg.get("port") or 13358)), handler)
     print(f"[mobile_intake] listening on {cfg.get('bind')}:{cfg.get('port')}")
     try:
         server.serve_forever()
