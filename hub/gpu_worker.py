@@ -68,6 +68,79 @@ APPROVAL_PREFIX = 'gpu-lane-'
 POLL_S = 30
 IDLE_CHECKS = 2
 DEFAULT_TIMEOUT_S = 6 * 3600
+DEFAULT_MIN_DISK_GB = 15
+PROTECTED_REVIEW_TOKENS = ('final', 'heldout', 'blind', 'g3', 'gate')
+
+
+def should_auto_accept(task: dict, spec: dict, receipt: dict) -> bool:
+    """Auto-accept clean routine runs (smoke/extract or explicit auto_accept=True); keep final/heldout/G3 in review."""
+    if receipt.get('status') != 'ok':
+        return False
+    if spec.get('auto_accept') is False:
+        return False
+    arms = receipt.get('arms') or {}
+    if isinstance(arms, dict):
+        for arm in arms.values():
+            if isinstance(arm, dict) and int(arm.get('disconnected') or 0) > 0:
+                return False
+    if spec.get('auto_accept') is True:
+        return True
+    tid = str(task.get('id') or '').lower()
+    if any(tok in tid for tok in PROTECTED_REVIEW_TOKENS):
+        return False
+    mode = str(spec.get('mode') or '').lower()
+    return mode in ('extract_prefixes', 'smoke') or 'smoke' in tid
+
+
+def run_preflight(spec: dict, *, hosts_path: Path | None = None) -> str | None:
+    """Fast pre-launch check on target GPU host: disk free space and optional Python imports."""
+    hp = HOSTS if hosts_path is None else hosts_path
+    if not hp.exists():
+        return None
+    try:
+        hosts = json.loads(hp.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    min_gb = float(spec.get('min_disk_gb', DEFAULT_MIN_DISK_GB))
+    if min_gb > 0:
+        for name, host in (hosts.get('gpus') or {}).items():
+            ssh = list(host.get('ssh') or [])
+            try:
+                out = subprocess.run(
+                    [*ssh, 'df -BG --output=avail /home 2>/dev/null || df -BG --output=avail /'] if ssh
+                    else ['sh', '-c', 'df -BG --output=avail /home 2>/dev/null || df -BG --output=avail /'],
+                    capture_output=True, text=True, timeout=20,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if out.returncode == 0:
+                lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+                if len(lines) >= 2 and lines[-1].rstrip('G').isdigit():
+                    avail_gb = float(lines[-1].rstrip('G'))
+                    if avail_gb < min_gb:
+                        return f'preflight: low disk space on {name} ({avail_gb:.0f}GB < {min_gb:.0f}GB)'
+    runner_key = str(spec.get('runner') or '').replace('-', '_')
+    rcfg = hosts.get(runner_key) or {}
+    imports = list(spec.get('preflight_imports') or rcfg.get('preflight_imports') or [])
+    if imports:
+        py = rcfg.get('remote_python')
+        gpu_entry = next(iter((hosts.get('gpus') or {}).values()), {})
+        ssh = list(gpu_entry.get('ssh') or [])
+        if py and ssh:
+            eval_pkgs = f"{rcfg.get('remote_base', '')}/eval_pkgs" if rcfg.get('remote_base') else ''
+            extra_path = f"PYTHONPATH={eval_pkgs}:$PYTHONPATH " if eval_pkgs else ''
+            check_py = '; '.join(f'import {m}' for m in imports)
+            try:
+                res = subprocess.run(
+                    [*ssh, f"{extra_path}{py} -c {json.dumps(check_py)}"],
+                    capture_output=True, text=True, timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return f'preflight: import check failed to run ({exc})'
+            if res.returncode != 0:
+                err_tail = (res.stderr or res.stdout or '').strip().splitlines()[-1:]
+                return f'preflight: missing Python dependency ({imports}): {" ".join(err_tail)}'
+    return None
 
 
 def log(message: str) -> None:
@@ -186,6 +259,11 @@ def run_task(db, task: dict) -> None:
     if runner is None or not runner.exists():
         tasks.finish(db, identity, 'blocked', {}, f'Unknown experiment runner: {spec.get("runner")!r}')
         return
+    preflight_err = run_preflight(spec)
+    if preflight_err:
+        tasks.finish(db, identity, 'blocked', {'status': 'failed', 'error': preflight_err}, preflight_err)
+        log(f'{identity} blocked: {preflight_err}')
+        return
     (folder / 'spec.json').write_text(json.dumps(spec, indent=2) + '\n')
     timeout_s = int(spec.get('timeout_s', DEFAULT_TIMEOUT_S))
     started = time.time()
@@ -224,7 +302,11 @@ def run_task(db, task: dict) -> None:
     else:
         receipt.setdefault('next', 'Review the arms, then archive the results in a results PR.')
         tasks.finish(db, identity, 'review', receipt)
-        log(f'{identity} finished; awaiting review')
+        if should_auto_accept(task, spec, receipt):
+            tasks.accept(db, identity)
+            log(f'{identity} finished; auto-accepted -> done')
+        else:
+            log(f'{identity} finished; awaiting review')
 
 
 def tick(*, gpu_check=gpu_processes, sleep=time.sleep) -> str:

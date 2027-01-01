@@ -198,6 +198,24 @@ class RunnerConfigTests(unittest.TestCase):
         self.assertNotIn('import fcntl', source, 'use hub_config.acquire_lock so the lane runs on every OS')
         self.assertNotRegex(source, r'RUNNERS\s*=\s*\{', 'configure runners in hub-config experiment_runners')
 
+    def test_should_auto_accept_routine_runs_but_keeps_final_in_review(self):
+        ok = {'status': 'ok', 'arms': {'a': {'disconnected': 0}}}
+        self.assertTrue(gpu_worker.should_auto_accept({'id': 'exp-lane-smoke'}, {'mode': 'eval_arms'}, ok))
+        self.assertTrue(gpu_worker.should_auto_accept({'id': 'exp-extract'}, {'mode': 'extract_prefixes'}, ok))
+        self.assertTrue(gpu_worker.should_auto_accept({'id': 'exp-train'}, {'auto_accept': True}, ok))
+        self.assertFalse(gpu_worker.should_auto_accept({'id': 'exp-heldout-final'}, {'mode': 'eval_arms'}, ok))
+        self.assertFalse(gpu_worker.should_auto_accept({'id': 'exp-smoke'}, {'auto_accept': False}, ok))
+        self.assertFalse(gpu_worker.should_auto_accept({'id': 'exp-smoke'}, {}, {'status': 'ok', 'arms': {'a': {'disconnected': 1}}}))
+
+    def test_preflight_blocks_low_disk_space(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hp = Path(tmp) / 'hosts.json'
+            hp.write_text(json.dumps({'gpus': {'3090': {'ssh': []}}}), encoding='utf-8')
+            fake_df = type('R', (), {'returncode': 0, 'stdout': 'Avail\n8G\n', 'stderr': ''})()
+            with patch.object(gpu_worker.subprocess, 'run', return_value=fake_df):
+                err = gpu_worker.run_preflight({'min_disk_gb': 15}, hosts_path=hp)
+                self.assertIn('low disk space', err or '')
+
 
 if __name__ == '__main__':
     unittest.main()
