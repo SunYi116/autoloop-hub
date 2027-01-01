@@ -138,6 +138,43 @@ def scheduler_config() -> dict:
     return cfg
 
 
+def feishu_chat_config() -> dict:
+    """Configuration for the conversational Feishu Ops Agent (`hub/feishu_ops_chat.py`)."""
+    raw = load_hub_config().get("feishu_chat")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    cfg.setdefault("enabled", False)
+    cfg.setdefault("lark_bin", "~/.local/bin/lark-cli-ops")
+    cfg.setdefault("owner_open_ids", [])
+    cfg.setdefault("provider", "deepseek")
+    cfg.setdefault("max_history_turns", 12)
+    cfg.setdefault("max_attachment_mb", 25)
+    cfg.setdefault("attachments_dir", "inbox/attachments")
+    return cfg
+
+
+def brain_sync_config() -> dict:
+    """Configuration for warm-tier private Git brain + skills sync (`hub/brain_sync.py`)."""
+    raw = load_hub_config().get("brain_sync")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    cfg.setdefault("enabled", False)
+    cfg.setdefault("repo_dir", "brain-vault")
+    cfg.setdefault("remote", "origin")
+    cfg.setdefault("branch", "main")
+    cfg.setdefault("node_tag", platform.node().split(".")[0].lower() or "hub")
+    return cfg
+
+
+def routine_config() -> dict:
+    """Configuration for the non-coding `kind=routine` lane (`hub/routine_worker.py`)."""
+    raw = load_hub_config().get("routine")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    cfg.setdefault("enabled", True)
+    cfg.setdefault("node_capabilities", ["linux-text"])
+    cfg.setdefault("max_concurrent", 2)
+    cfg.setdefault("deliverables_dir", "deliverables/routine")
+    return cfg
+
+
 def separate_plan_lane() -> bool:
     """When True, plan_worker uses its own locks/plan.lock and independent plan lane.
 

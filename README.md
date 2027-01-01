@@ -265,6 +265,10 @@ remember list
 | `python3 hub/ruminate_reviews.py [--days 30] [--min-count 2]` | 零 Token 离线审查退回反刍：扫描 `repairs/` 与 `tasks.db` 历史，聚合同类高频退回并输出脱敏的候选静态守卫/单测清单 |
 | `python3 hub/scheduler_worker.py [--digest] [--deterministic] [--dry-run]` | DeepSeek 驱动值班主管（默认走 DeepSeek、Codex 只读兜底，零耗 Gemini）：生成 `ops-state.json`，经 Python 硬护栏执行 5 个白名单动作（建单/调优/安全重试/中文简报/升级拍板），支持模糊需求 4 行反问对齐、`lint-backlog.md` 复现 ≥2 次自动升格守卫任务及聚合批量批复卡（`全按推荐` / `1A 2B 3跳过`），科研仓自动降级为 `plan` 草案 |
 | `python3 hub/reflect_worker.py` / `python3 hub/brain_index.py [--check]` | 合入后自动反思与闭环检索（写 `<50` 行脱敏教训卡片 + 追加 `lint-backlog.md` + 重建 `brain/index.md` 纯 `[[wikilink]]` 索引；`worker.py` / `plan_worker.py` 开工前按仓库作用域检索 `brain/lessons/`，硬隔离个人目录） |
+| `python3 hub/ops_inbox.py add\|routine ...` | 统一多端收件箱入口（AGY / Codex / 飞书 / `todos.md` 通用）：写入带 `[owner/repo]` 或 `[routine]` 的待办，或直接入队 `kind='routine'` 非代码日常任务（自动按 `.pptx`/`.docx`/`.pdf`/MN5 推理 `mac-desktop` vs `linux-text` 能力标签） |
+| `python3 hub/routine_worker.py [--capability ...]` | 非代码日常车道执行器（`locks/routine.lock`，独立于 GitHub PR 与 KVM VM，受 `hub-config.json` 中 `routine.enabled` 开关控制）：按节点能力标签领取 `kind='routine'`，按需加载 `brain/preferences/` 与作品索引并输出统一 4 行收口交付卡 |
+| `python3 hub/feishu_ops_chat.py [--once-json ...]` | 飞书双向多轮对话与传文件 Agent（监听 `im.message.receive_v1`，`feishu_chat.enabled=true` 且**必须配置 `owner_open_ids` 白名单**，空名单 fail-closed 拒收）：支持滑动多轮记忆、`text`/`post`/`file`/`image` 附件受控落盘与大小/磁盘前置校验、`message_id` 幂等去重及批量批复 |
+| `python3 hub/brain_sync.py [--no-push] [--force]` / `python3 hub/memory_funnel.py` | 温层私有 Git 脑库零冲突同步（默认 `brain_sync.enabled=false` 关闭；白名单暂存纯文本笔记与技能，强制忽略 `brain/index.md`/二进制/凭据，校验 `add`/`commit`/`push` 返回码）+ 两级 `neat-freak` 个人记忆漏斗 |
 | `python3 hub/cron_neat_freak_check.py --audit-memory [--json]` | 零 Token 共享记忆预审（`meditate` 早退门槛 `< 3`）：检查 0 字节/损坏、行数膨胀、重复要点及失效仓库路径引用 |
 | `python3 scripts/mock_dashboard_server.py dashboard 18432` | 启动零外联隔离 Mock 看板靶场，搭配 `docs/verification/monitor.bombadil.ts` 跑 Bombadil 探索性 UI 压测 |
 | `python3 scripts/safe_deploy_hub.py --repo-dir <dir> [--rollback]` | 5 点金丝雀安全部署与快照恢复回滚（白名单 diff 校验 + 隔离单测 + 看门狗干跑 + `deployed_files.json` 新增文件追踪清理） |
@@ -300,6 +304,7 @@ autoloop-hub/
 ├── hub/                         # 进阶：全平台中台自动化脚本（Windows / macOS / Linux）
 │   ├── hub_config.py            # 统一读取 hub-config.json + 跨平台文件锁与路径解析
 │   ├── tasks.py / worker.py / plan_worker.py / scheduler_worker.py / lane_policy.py
+│   ├── ops_inbox.py / routine_worker.py / feishu_ops_chat.py / brain_sync.py / memory_funnel.py
 │   ├── autofix.py / delivery-autofix.ts / delivery-entry.py / reviews.py
 │   ├── gemini_bridge.py / gemini_arbiter.py / claude_bridge.py
 │   ├── post_merge_verify.py / reflect_worker.py / brain_index.py

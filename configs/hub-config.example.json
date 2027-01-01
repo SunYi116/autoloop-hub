@@ -28,6 +28,28 @@
     "max_daily_tasks": 12,
     "cooldown_seconds": 300
   },
+  "feishu_chat": {
+    "enabled": false,
+    "lark_bin": "~/.local/bin/lark-cli-ops",
+    "owner_open_ids": [],
+    "provider": "deepseek",
+    "max_history_turns": 12,
+    "max_attachment_mb": 25,
+    "attachments_dir": "inbox/attachments"
+  },
+  "brain_sync": {
+    "enabled": false,
+    "repo_dir": "brain-vault",
+    "remote": "origin",
+    "branch": "main",
+    "node_tag": "hub"
+  },
+  "routine": {
+    "enabled": true,
+    "node_capabilities": ["linux-text"],
+    "max_concurrent": 2,
+    "deliverables_dir": "deliverables/routine"
+  },
   "experiment_runners": {},
   "selfheal_repo": "",
   "codex_provider": {

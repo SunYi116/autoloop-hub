@@ -1025,7 +1025,7 @@ def recover_orphaned_running(db, *, develop_only: bool = False, max_slots: int =
     recovered_ids: list[str] = []
     only_develop = bool(develop_only or separate_plan_lane)
     rows = db.execute(
-        "SELECT id FROM tasks WHERE state='running' AND kind!='experiment' AND (?=0 OR kind='develop')",
+        "SELECT id FROM tasks WHERE state='running' AND kind NOT IN ('experiment', 'routine') AND (?=0 OR kind='develop')",
         (1 if only_develop else 0,),
     ).fetchall()
     for row in rows:

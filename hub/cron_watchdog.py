@@ -71,6 +71,23 @@ HUB_CODE_ERROR_RE = re.compile(
 )
 
 HUB_FRAME_RE = re.compile(r'File "[^"]*[\\/](?:bin|hub|scripts)[\\/]([A-Za-z0-9_.-]+\.py)", line (\d+)')
+HUB_TS_FRAME_RE = re.compile(r'(?:file://)?[^\s()]*[\\/](?:bin|hub|scripts)[\\/]([A-Za-z0-9_.-]+\.(?:ts|mjs|js)):(\d+)(?::\d+)?')
+HUB_TS_ERROR_RE = re.compile(
+    r'^\s*(TypeError|ReferenceError|SyntaxError|RangeError|URIError|ERR_[A-Z0-9_]+|Error):\s*(.+)$'
+)
+SELFHEAL_LOG_GLOBS = (
+    "watchdog-cron.log",
+    "gpu-lane.log",
+    "worker*.log",
+    "plan*.log",
+    "scheduler*.log",
+    "reflect*.log",
+    "deploy*.log",
+    "neat-freak*.log",
+    "delivery*.log",
+    "feishu*.log",
+    "routine*.log",
+)
 
 _SENSITIVE_PATH_RE = re.compile(r"(?:/home/[^/\s'\"]+|/Users/[^/\s'\"]+|[A-Za-z]:\\Users\\[^\\\s'\"]+)")
 _PRIVATE_IP_RE = re.compile(
@@ -157,6 +174,48 @@ def extract_hub_tracebacks(text: str, source_name: str) -> list[dict]:
             "source": source_name,
         })
     return incidents
+
+
+def extract_hub_ts_errors(text: str, source_name: str) -> list[dict]:
+    """Extract Node/TypeScript runtime exceptions referencing bin/hub/scripts/*.{ts,js,mjs}."""
+    incidents: list[dict] = []
+    if not text:
+        return incidents
+    lines = text.splitlines()
+    for idx, raw in enumerate(lines):
+        m_err = HUB_TS_ERROR_RE.match(raw)
+        if not m_err:
+            continue
+        exc_type = m_err.group(1).strip()
+        if exc_type == "Error" and TRANSIENT_DELIVERY_RE.search(raw):
+            continue
+        window = lines[idx : idx + 15]
+        frames = [fm for ln in window[1:] for fm in HUB_TS_FRAME_RE.finditer(ln)]
+        if not frames:
+            continue
+        first_frame = frames[0]
+        module = first_frame.group(1)
+        line_no = first_frame.group(2)
+        summary = sanitize_incident_text(raw.strip())[:220]
+        snippet = sanitize_incident_text("\n".join(window[:10]))[:600]
+        fp = incident_fingerprint(module, exc_type, raw.strip())
+        incidents.append({
+            "fingerprint": fp,
+            "module": module,
+            "line": line_no,
+            "exc_type": exc_type,
+            "summary": summary,
+            "snippet": snippet,
+            "source": source_name,
+        })
+    return incidents
+
+
+def extract_all_hub_incidents(text: str, source_name: str) -> list[dict]:
+    """Extract both Python tracebacks and Node/TS exceptions from a log or error blob."""
+    out = extract_hub_tracebacks(text, source_name)
+    out.extend(extract_hub_ts_errors(text, source_name))
+    return out
 
 
 def parse_iso_ts(value: str | None) -> float | None:
@@ -459,25 +518,34 @@ def queue_selfheal_incidents(
 
     ldir = log_dir if log_dir is not None else (ROOT / "logs")
     incidents_by_fp: dict[str, dict] = {}
-    for fname in ("watchdog-cron.log", "gpu-lane.log"):
-        fpath = ldir / fname
-        if not fpath.exists():
-            continue
+    scanned_logs: list[Path] = []
+    if ldir.is_dir():
+        seen_names: set[str] = set()
+        for pat in SELFHEAL_LOG_GLOBS:
+            for fpath in sorted(ldir.glob(pat)):
+                if fpath.is_file() and fpath.name not in seen_names:
+                    seen_names.add(fpath.name)
+                    scanned_logs.append(fpath)
+    for fpath in scanned_logs:
         try:
             tail = fpath.read_text(encoding="utf-8", errors="ignore")[-24_000:]
         except OSError:
             continue
-        for inc in extract_hub_tracebacks(tail, fname):
+        for inc in extract_all_hub_incidents(tail, fpath.name):
             incidents_by_fp[inc["fingerprint"]] = inc
 
     work_root = ROOT / "tasks" / "work"
-    if work_root.is_dir():
-        for row in db.execute(
-            "SELECT id, error FROM tasks WHERE state='blocked' AND kind IN ('develop', 'experiment')"
-        ).fetchall():
-            tid = str(row["id"])
-            if tid.startswith("selfheal-"):
-                continue
+    for row in db.execute(
+        "SELECT id, error FROM tasks WHERE state='blocked' AND kind IN ('develop', 'experiment', 'plan', 'routine')"
+    ).fetchall():
+        tid = str(row["id"])
+        if tid.startswith("selfheal-"):
+            continue
+        err_txt = str(row["error"] or "")
+        if err_txt:
+            for inc in extract_all_hub_incidents(err_txt, f"{tid}/tasks.error"):
+                incidents_by_fp[inc["fingerprint"]] = inc
+        if work_root.is_dir():
             fdir = work_root / tid
             if fdir.is_dir():
                 for flog in sorted(fdir.glob("failure-*.log"))[-2:]:
@@ -485,7 +553,7 @@ def queue_selfheal_incidents(
                         txt = flog.read_text(encoding="utf-8", errors="ignore")[-8_000:]
                     except OSError:
                         continue
-                    for inc in extract_hub_tracebacks(txt, f"{tid}/{flog.name}"):
+                    for inc in extract_all_hub_incidents(txt, f"{tid}/{flog.name}"):
                         incidents_by_fp[inc["fingerprint"]] = inc
 
     queued: list[str] = []

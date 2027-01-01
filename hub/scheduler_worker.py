@@ -37,12 +37,14 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
 
 import brain_index  # noqa: E402
 import hub_config  # noqa: E402
+import ops_inbox  # noqa: E402
 import reflect_worker  # noqa: E402
 import tasks  # noqa: E402
 
 ROOT = hub_config.ROOT
 TODO_LINE_RE = re.compile(r"^(?P<prefix>\s*-\s*\[\s\]\s+)(?P<body>.+?)\s*$")
 REPO_TAG_RE = re.compile(r"^\[(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\]\s*(?P<rest>.+)$")
+ROUTINE_TAG_RE = re.compile(r"^\[routine\]\s*(?P<rest>.+)$", re.I)
 SCHEDULED_MARK_RE = re.compile(r"<!--\s*scheduled:([A-Za-z0-9_-]+)\s*-->")
 ALLOWED_ACTIONS = frozenset({"create_task", "reprioritize", "retry_task", "post_digest", "escalate_card"})
 REDLINE_KEYWORD_RE = re.compile(
@@ -87,10 +89,17 @@ def parse_backlog_markdown(path: Path, default_repo: str) -> list[dict]:
             continue
         repo = default_repo
         rest = body
-        rm = REPO_TAG_RE.match(body)
-        if rm:
-            repo = rm.group("repo")
-            rest = rm.group("rest").strip()
+        is_routine = False
+        rtm = ROUTINE_TAG_RE.match(body)
+        if rtm:
+            is_routine = True
+            repo = tasks.ROUTINE_DEFAULT_REPO
+            rest = rtm.group("rest").strip()
+        else:
+            rm = REPO_TAG_RE.match(body)
+            if rm:
+                repo = rm.group("repo")
+                rest = rm.group("rest").strip()
         if "|" in rest:
             title, details = [part.strip() for part in rest.split("|", 1)]
         else:
@@ -101,6 +110,7 @@ def parse_backlog_markdown(path: Path, default_repo: str) -> list[dict]:
             "file": str(path),
             "line": line_no,
             "repo": repo,
+            "routine": is_routine,
             "title": title[:140],
             "details": details[:600],
             "raw": raw,
@@ -175,13 +185,16 @@ def build_mise(
     enabled_repos = set(hub_config.get_all_repos())
 
     todos: list[dict] = []
+    routine_todos: list[dict] = []
     for bf in files:
         for item in parse_backlog_markdown(bf, default_repo):
-            if item["repo"] in enabled_repos:
+            if item.get("routine") or item["repo"] == tasks.ROUTINE_DEFAULT_REPO:
+                routine_todos.append(item)
+            elif item["repo"] in enabled_repos:
                 todos.append(item)
 
     counts = {s: 0 for s in ("ready", "running", "review", "blocked", "done")}
-    for row in db.execute("SELECT state, COUNT(*) AS c FROM tasks WHERE kind!='experiment' GROUP BY state").fetchall():
+    for row in db.execute("SELECT state, COUNT(*) AS c FROM tasks WHERE kind NOT IN ('experiment', 'routine') GROUP BY state").fetchall():
         if row["state"] in counts:
             counts[row["state"]] = int(row["c"])
 
@@ -230,6 +243,10 @@ def build_mise(
             {"repo": t["repo"], "title": t["title"], "details": t["details"], "file": Path(t["file"]).name, "line": t["line"]}
             for t in todos[:20]
         ],
+        "unscheduled_routine_todos": [
+            {"title": t["title"], "details": t["details"], "file": Path(t["file"]).name, "line": t["line"]}
+            for t in routine_todos[:10]
+        ],
         "recent_done": recent_done,
         "recent_blocked": recent_blocked,
         "open_prs": list(open_prs or [])[:12],
@@ -243,6 +260,7 @@ def build_mise(
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         **core,
         "_todo_refs": todos[:20],
+        "_routine_todo_refs": routine_todos[:10],
     }
 
 
@@ -865,10 +883,11 @@ def run_scheduler_cycle(
 
     queued = mise["queue_counts"]["ready"] + mise["queue_counts"]["running"]
     has_recurring_lint = bool(mise.get("recurring_lint_candidates"))
+    has_routine_todos = bool(mise.get("_routine_todo_refs"))
     if not force and not digest_mode:
-        if queued >= target_depth and not mise["recent_blocked"]:
+        if queued >= target_depth and not mise["recent_blocked"] and not has_routine_todos:
             return {"status": "idle_queue_full", "queued": queued, "target_depth": target_depth, "enqueued": []}
-        if not mise["unscheduled_todos"] and not mise["recent_blocked"] and not has_recurring_lint:
+        if not mise["unscheduled_todos"] and not mise["recent_blocked"] and not has_recurring_lint and not has_routine_todos:
             return {"status": "idle_no_todos", "queued": queued, "enqueued": []}
         if state["daily_count"] >= max_daily and (mise["unscheduled_todos"] or has_recurring_lint):
             return {"status": "capped_daily_limit", "daily_count": state["daily_count"], "max_daily": max_daily, "enqueued": []}
@@ -886,7 +905,23 @@ def run_scheduler_cycle(
     enabled_repos = set(hub_config.get_all_repos())
     todo_refs = mise.get("_todo_refs") or []
     enqueued: list[str] = []
+    enqueued_routine: list[str] = []
     promoted_guards: list[str] = []
+
+    # Deterministically route `[routine]` backlog items strictly into `kind='routine'` (never `develop`/PR/VM).
+    for rt_item in (mise.get("_routine_todo_refs") or [])[:max_spawn]:
+        if len(enqueued_routine) >= budget_left:
+            break
+        rt_goal = rt_item["title"] + (f"\n补充说明：{rt_item['details']}" if rt_item.get("details") else "")
+        if dry_run:
+            enqueued_routine.append("dry-run-routine")
+            continue
+        try:
+            rt_tid = ops_inbox.enqueue_routine_task(db, rt_item["title"], rt_goal, source="ops-manager-routine")
+        except ValueError:
+            continue
+        enqueued_routine.append(rt_tid)
+        mark_todo_scheduled(Path(rt_item["file"]), int(rt_item["line"]), rt_tid)
     downgraded: list[dict] = []
     reprioritized: list[str] = []
     retried: list[str] = []
@@ -1073,11 +1108,12 @@ def run_scheduler_cycle(
         state["daily_count"] = int(state.get("daily_count") or 0) + len(enqueued) + len(promoted_guards)
         _save_sched_state(state_path, state)
 
-    acted = bool(enqueued or promoted_guards or reprioritized or retried or digest_written or escalations or clarifications)
+    acted = bool(enqueued or enqueued_routine or promoted_guards or reprioritized or retried or digest_written or escalations or clarifications)
     out = {
-        "status": "scheduled" if (enqueued or promoted_guards) else ("ops_acted" if acted else "no_tasks_enqueued"),
+        "status": "scheduled" if (enqueued or enqueued_routine or promoted_guards) else ("ops_acted" if acted else "no_tasks_enqueued"),
         "mise_hash": mise["mise_hash"],
         "enqueued": enqueued,
+        "enqueued_routine": enqueued_routine,
         "promoted_guards": promoted_guards,
         "downgraded": downgraded,
         "reprioritized": reprioritized,
