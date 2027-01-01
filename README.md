@@ -326,6 +326,7 @@ autoloop-hub/
 │   ├── agent-handoff-template.md # 知识分层（单机即用/多机可选）+ 新机/新 AI 交接 Prompt 模板
 │   └── windows-bootstrap.md     # Windows 11 接入指南（含多机可选 OpenSSH/Node 24/Tailscale 避坑）
 ├── skills/                      # 可直接导入 Agent 的技能说明（SOP）
+│   ├── arch-how/SKILL.md        # 实探源码架构解释与六维批评 SOP
 │   ├── multi-model-collab/SKILL.md
 │   └── autoloop-ops/SKILL.md
 └── scripts/
