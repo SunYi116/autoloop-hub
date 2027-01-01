@@ -50,6 +50,15 @@
     "max_concurrent": 2,
     "deliverables_dir": "deliverables/routine"
   },
+  "mobile_intake": {
+    "enabled": false,
+    "bind": "127.0.0.1",
+    "port": 13358,
+    "token_env": "AUTOLOOP_MOBILE_TOKEN",
+    "harvest_dir": "harvest",
+    "max_body_bytes": 65536,
+    "max_per_minute": 30
+  },
   "experiment_runners": {},
   "selfheal_repo": "",
   "codex_provider": {

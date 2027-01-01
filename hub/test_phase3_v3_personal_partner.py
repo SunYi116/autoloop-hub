@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Regression tests for v3.0 Phase 2B & Phase 3 modules:
+1. `hub/harvest_collector.py`: incremental AGY/Codex/Claude harvesting, web export zip/json dedup,
+   14-day retention rotation, and zero-token high-friction anchor extraction.
+2. `hub/self_profile.py`: private `brain/self/` scaffold, hard engineering isolation (never loaded
+   by `worker.py`/`plan_worker.py`), 4-way Section 3.0 triage, and cadence-routed Mirror Coach.
+3. `hub/mobile_intake.py`: fail-closed Bearer auth, rate/size limits, aggregate-only health_summary.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+
+ROOT = Path(__file__).resolve().parent.parent
+for _p in (ROOT / "hub", ROOT / "memory"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import harvest_collector  # noqa: E402
+import mobile_intake  # noqa: E402
+import self_profile  # noqa: E402
+
+
+class TestPhase3PersonalPartnerV3(unittest.TestCase):
+    def test_harvest_local_agents_web_exports_rotation_and_friction_anchors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hdir = root / "harvest"
+            state_path = root / "state" / "harvest_state.json"
+
+            # 1. Mock AGY & Codex transcripts (tool outputs must be stripped; secrets redacted)
+            agy_dir = root / "agy" / "conv1"
+            agy_dir.mkdir(parents=True)
+            fake_tok = "ghp_" + ("a" * 24)
+            (agy_dir / "transcript.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"role": "user", "content": f"帮我改一下这个脚本，密钥 {fake_tok}"}),
+                    json.dumps({"role": "tool_result", "content": "HUGE_TOOL_DUMP_SHOULD_BE_DROPPED"}),
+                    json.dumps({"role": "assistant", "content": "好的，已经改好。"}),
+                    json.dumps({"role": "user", "content": "不对，刚才又报错了，重写一下"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            codex_dir = root / "codex" / "sessions" / "2027" / "01" / "02"
+            codex_dir.mkdir(parents=True)
+            (codex_dir / "rollout-01.jsonl").write_text(
+                json.dumps({"type": "user_message", "text": "Fix worker lock race"}) + "\n",
+                encoding="utf-8",
+            )
+
+            res1 = harvest_collector.harvest_local_agents(
+                hdir, state_path=state_path, agy_dir=root / "agy", codex_dir=root / "codex", host_tag="mac"
+            )
+            self.assertEqual(res1["total"], 2)
+            # Second incremental run with no new files must harvest 0
+            res2 = harvest_collector.harvest_local_agents(
+                hdir, state_path=state_path, agy_dir=root / "agy", codex_dir=root / "codex", host_tag="mac"
+            )
+            self.assertEqual(res2["total"], 0)
+            agy_out = next(hdir.glob("*-mac-agy.jsonl")).read_text(encoding="utf-8")
+            self.assertNotIn("HUGE_TOOL_DUMP_SHOULD_BE_DROPPED", agy_out)
+            self.assertNotIn(fake_tok, agy_out)
+            self.assertIn("<redacted>", agy_out)
+
+            # 2. Web export zip idempotent dedup
+            exp_dir = root / "exports"
+            exp_dir.mkdir()
+            conv_json = json.dumps([
+                {
+                    "id": "web-conv-1",
+                    "title": "Weekend travel ideas",
+                    "messages": [
+                        {"role": "user", "content": "周末想放松一下，推荐安静的城市短途"},
+                        {"role": "assistant", "content": "可以考虑周边湖边步行路线。"},
+                    ],
+                }
+            ])
+            with zipfile.ZipFile(exp_dir / "chatgpt-export.zip", "w") as zf:
+                zf.writestr("conversations.json", conv_json)
+            w1 = harvest_collector.harvest_web_exports(exp_dir, hdir, state_path=state_path, host_tag="mac")
+            w2 = harvest_collector.harvest_web_exports(exp_dir, hdir, state_path=state_path, host_tag="mac")
+            self.assertEqual(w1["imported"], 1)
+            self.assertEqual(w2["imported"], 0)
+            self.assertEqual(w2["skipped_duplicates"], 1)
+
+            # 3. High-friction anchor extraction catches the friction AGY session
+            anchors = harvest_collector.extract_high_friction_anchors(hdir, max_items=4)
+            self.assertEqual(len(anchors), 1)
+            self.assertEqual(anchors[0]["source"], "agy")
+            self.assertGreaterEqual(anchors[0]["friction_hits"], 1)
+
+            # 4. 14-day rotation deletes stale files while keeping fresh ones
+            old_file = hdir / "2026-12-01-mac-old.jsonl"
+            old_file.write_text("{}\n", encoding="utf-8")
+            now_ts = time.time()
+            os.utime(old_file, (now_ts - 20 * 86400, now_ts - 20 * 86400))
+            removed = harvest_collector.rotate_harvest(hdir, retention_days=14, now_ts=now_ts)
+            self.assertIn("2026-12-01-mac-old.jsonl", removed)
+            self.assertFalse(old_file.exists())
+
+    def test_self_profile_hard_engineering_isolation_4way_triage_and_mirror_coach(self) -> None:
+        # Static privacy guard: worker.py and plan_worker.py MUST NEVER import or read self_profile / brain/self
+        for fname in ("worker.py", "plan_worker.py"):
+            src = (ROOT / "hub" / fname).read_text(encoding="utf-8")
+            self.assertNotIn("self_profile", src)
+            self.assertNotIn("brain/self", src)
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "brain"
+            sc = self_profile.ensure_self_scaffold(bdir)
+            self.assertEqual(len(sc["created"]), 3)
+            # Re-running scaffold MUST NOT overwrite owner edits ("mirror sovereignty")
+            id_path = bdir / "self" / "identity.md"
+            id_path.write_text("# Identity\n- Direct, values real evidence, enjoys sci-fi games.\n", encoding="utf-8")
+            sc2 = self_profile.ensure_self_scaffold(bdir)
+            self.assertEqual(sc2["created"], [])
+            self.assertIn("sci-fi games", id_path.read_text(encoding="utf-8"))
+
+            # Engineering mode loads ZERO personal profile; Friend mode loads identity + now + timeline
+            eng = self_profile.load_self_context(bdir, mode="engineering")
+            self.assertEqual(eng["context_md"], "")
+            self.assertEqual(eng["files_loaded"], [])
+            fr = self_profile.load_self_context(bdir, mode="friend")
+            self.assertIn("sci-fi games", fr["context_md"])
+            self.assertGreaterEqual(len(fr["files_loaded"]), 2)
+
+            # 4-way Section 3.0 triage: traceback -> bug_fix (never memory), deliverable -> portfolio, pref -> candidate, trivia -> discard
+            self.assertEqual(
+                self_profile.triage_harvest_record({"turns": [{"role": "user", "text": 'Traceback (most recent call last): File "/tmp/hub/worker.py", line 10'}]})["route"],
+                "bug_fix",
+            )
+            self.assertEqual(
+                self_profile.triage_harvest_record({"turns": [{"role": "user", "text": "今天已完成组会汇报终稿并更新 Notion 组会页"}]})["route"],
+                "portfolio",
+            )
+            self.assertEqual(
+                self_profile.triage_harvest_record({"turns": [{"role": "user", "text": "记住我以后不喜欢太长的早报"}]})["route"],
+                "self_or_preference_candidate",
+            )
+            self.assertEqual(
+                self_profile.triage_harvest_record({"turns": [{"role": "user", "text": "Python datetime strftime format code"}]})["route"],
+                "discard",
+            )
+
+            # Mirror Coach: 0 anchors -> skip with no platitudes; daily -> codex; weekly -> gemini
+            empty_daily = self_profile.build_mirror_coach_brief(bdir, [], cadence="daily")
+            self.assertTrue(empty_daily["skip"])
+            self.assertEqual(empty_daily["output_md"], "今日无特别建议。")
+            real_daily = self_profile.build_mirror_coach_brief(
+                bdir, [{"session_id": "s1", "source": "agy", "user_turns": 7, "friction_hits": 2, "sample_prompts": ["不对重写"]}], cadence="daily"
+            )
+            self.assertFalse(real_daily["skip"])
+            self.assertEqual(real_daily["recommended_model"], "codex")
+            real_weekly = self_profile.build_mirror_coach_brief(
+                bdir, [{"session_id": "s1", "source": "agy", "user_turns": 7, "friction_hits": 2, "sample_prompts": ["不对重写"]}], cadence="weekly"
+            )
+            self.assertEqual(real_weekly["recommended_model"], "gemini")
+
+    def test_mobile_intake_fail_closed_auth_health_aggregate_and_rate_limit(self) -> None:
+        self.assertFalse(mobile_intake.verify_bearer_token("Bearer anything", ""))
+        self.assertFalse(mobile_intake.verify_bearer_token("Bearer wrong", "secret123"))
+        self.assertTrue(mobile_intake.verify_bearer_token("Bearer secret123", "secret123"))
+
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td) / "harvest"
+            # Health summary strips granular lists/dicts and keeps only aggregate whitelisted fields
+            res_h = mobile_intake.ingest_mobile_payload(
+                hdir,
+                {
+                    "kind": "health_summary",
+                    "date": "2027-01-02",
+                    "sleep_hours": 7.2,
+                    "steps": 8400,
+                    "raw_heart_rate_samples": [72, 74, 76],
+                },
+            )
+            content = Path(res_h["path"]).read_text(encoding="utf-8")
+            self.assertIn("sleep_hours: `7.2`", content)
+            self.assertNotIn("raw_heart_rate_samples", content)
+
+            # Live local HTTP server smoke test: 401 unauthorized, 200 authorized, 429 rate-limited
+            handler = mobile_intake.make_handler(hdir, "tok_test_999", max_body_bytes=4096, max_per_minute=2)
+            srv = mobile_intake.HTTPServer(("127.0.0.1", 0), handler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                url = f"http://127.0.0.1:{port}/v1/mobile/intake"
+                body = json.dumps({"kind": "share", "source_app": "bilibili", "title": "好视频", "url": "https://example.invalid/v"}).encode("utf-8")
+                with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                    urllib.request.urlopen(urllib.request.Request(url, data=body, method="POST"))
+                self.assertEqual(ctx401.exception.code, 401)
+
+                for _ in range(2):
+                    req = urllib.request.Request(url, data=body, headers={"Authorization": "Bearer tok_test_999"}, method="POST")
+                    with urllib.request.urlopen(req) as resp:
+                        self.assertEqual(resp.status, 200)
+
+                req3 = urllib.request.Request(url, data=body, headers={"Authorization": "Bearer tok_test_999"}, method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as ctx429:
+                    urllib.request.urlopen(req3)
+                self.assertEqual(ctx429.exception.code, 429)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
