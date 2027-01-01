@@ -68,7 +68,10 @@ ALLOWED_SYNC_EXTS = frozenset({".md", ".txt", ".json", ".yaml", ".yml"})
 
 def is_allowed_sync_relpath(rel_path: str) -> bool:
     """Strict allowlist of text note/skill paths allowed to be staged into the private brain Git repo."""
-    norm = str(rel_path or "").replace("\\", "/").lstrip("./")
+    norm = str(rel_path or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
     if not norm or norm in ("index.md", "brain/index.md") or norm.endswith("/index.md"):
         return False
     if norm == ".gitignore":
@@ -100,7 +103,7 @@ def _run_git(argv: list[str], cwd: Path, runner=None) -> subprocess.CompletedPro
         return runner(argv, cwd)
     git_bin = hub_config.resolve_cmd("git")
     return subprocess.run(
-        [git_bin, *argv],
+        [git_bin, "-c", "core.quotepath=false", *argv],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -109,6 +112,11 @@ def _run_git(argv: list[str], cwd: Path, runner=None) -> subprocess.CompletedPro
         timeout=45,
         **hub_config.subprocess_kwargs(),
     )
+
+
+def _has_git_rebase_in_progress(vault_dir: Path) -> bool:
+    git_dir = vault_dir / ".git"
+    return (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()
 
 
 def sync_vault(
@@ -121,6 +129,8 @@ def sync_vault(
 ) -> dict:
     """Pull remote brain updates safely, rebuild local `brain/index.md`, and push clean text notes."""
     vault_dir = Path(vault_dir)
+    if not (vault_dir / ".git").exists() and (vault_dir.parent / ".git").exists():
+        vault_dir = vault_dir.parent
     brain_dir = vault_dir / "brain" if (vault_dir / "brain").is_dir() else vault_dir
     gitignore_updated = ensure_vault_gitignore(vault_dir)
 
@@ -129,13 +139,24 @@ def sync_vault(
     pushed = False
     committed = False
     warnings: list[str] = []
+    pull_blocked = False
 
     if git_present:
-        r_pull = _run_git(["pull", "--rebase", "--autostash", remote, branch], vault_dir, runner=runner)
-        if r_pull.returncode == 0:
-            pulled = True
+        if _has_git_rebase_in_progress(vault_dir):
+            warnings.append("git_conflict_detected:rebase_in_progress")
+            pull_blocked = True
         else:
-            warnings.append(f"git_pull_failed: {(r_pull.stderr or r_pull.stdout).strip()[:180]}")
+            r_pull = _run_git(["pull", "--rebase", "--autostash", remote, branch], vault_dir, runner=runner)
+            if r_pull.returncode == 0:
+                pulled = True
+            else:
+                err_txt = (r_pull.stderr or r_pull.stdout or "").strip()
+                if "couldn't find remote ref" in err_txt.lower():
+                    # Initial push to an empty bare remote branch: proceed cleanly.
+                    pulled = False
+                else:
+                    warnings.append(f"git_pull_failed: {err_txt[:180]}")
+                    pull_blocked = True
 
     idx = brain_index.rebuild_brain_index(brain_dir)
     if not idx.get("ok"):
@@ -151,57 +172,67 @@ def sync_vault(
             "warnings": warnings,
         }
 
-    if git_present and push:
-        r_st = _run_git(["status", "--porcelain"], vault_dir, runner=runner)
-        if r_st.returncode != 0:
-            warnings.append(f"git_status_failed: {(r_st.stderr or r_st.stdout).strip()[:180]}")
+    if git_present and push and not pull_blocked:
+        if _has_git_rebase_in_progress(vault_dir):
+            warnings.append("git_conflict_detected:rebase_in_progress")
         else:
-            candidates: list[str] = []
-            skipped_paths: list[str] = []
-            for ln in (r_st.stdout or "").splitlines():
-                if len(ln) < 4:
-                    continue
-                rel = ln[3:].strip()
-                if " -> " in rel:
-                    rel = rel.split(" -> ", 1)[1].strip()
-                rel = rel.strip('"')
-                if not is_allowed_sync_relpath(rel):
-                    skipped_paths.append(rel)
-                    continue
-                fp = vault_dir / rel
-                if fp.is_symlink():
-                    skipped_paths.append(rel)
-                    continue
-                if fp.is_file():
-                    try:
-                        txt = fp.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
+            r_st = _run_git(["status", "--porcelain", "-uall"], vault_dir, runner=runner)
+            if r_st.returncode != 0:
+                warnings.append(f"git_status_failed: {(r_st.stderr or r_st.stdout).strip()[:180]}")
+            else:
+                candidates: list[str] = []
+                skipped_paths: list[str] = []
+                conflicted: list[str] = []
+                for ln in (r_st.stdout or "").splitlines():
+                    if len(ln) < 4:
+                        continue
+                    xy = ln[:2]
+                    rel = ln[3:].strip()
+                    if " -> " in rel:
+                        rel = rel.split(" -> ", 1)[1].strip()
+                    rel = rel.strip('"')
+                    if "U" in xy or xy in ("AA", "DD"):
+                        conflicted.append(rel)
+                        continue
+                    if not is_allowed_sync_relpath(rel):
                         skipped_paths.append(rel)
                         continue
-                    if any(rx.search(txt) for rx in brain_index.SECRET_PATTERNS):
-                        warnings.append(f"secret_blocked:{rel}")
+                    fp = vault_dir / rel
+                    if fp.is_symlink():
+                        skipped_paths.append(rel)
                         continue
-                candidates.append(rel)
+                    if fp.is_file():
+                        try:
+                            txt = fp.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            skipped_paths.append(rel)
+                            continue
+                        if any(rx.search(txt) for rx in brain_index.SECRET_PATTERNS):
+                            warnings.append(f"secret_blocked:{rel}")
+                            continue
+                    candidates.append(rel)
 
-            if candidates and not any(w.startswith("secret_blocked:") for w in warnings):
-                r_add = _run_git(["add", "--", *candidates], vault_dir, runner=runner)
-                if r_add.returncode != 0:
-                    warnings.append(f"git_add_failed: {(r_add.stderr or r_add.stdout).strip()[:180]}")
-                else:
-                    r_commit = _run_git(
-                        ["commit", "-m", "chore(brain): sync incremental notes and skills"],
-                        vault_dir,
-                        runner=runner,
-                    )
-                    if r_commit.returncode != 0:
-                        warnings.append(f"git_commit_failed: {(r_commit.stderr or r_commit.stdout).strip()[:180]}")
+                if conflicted:
+                    warnings.append(f"git_conflict_detected:{','.join(conflicted[:5])}")
+                elif candidates and not any(w.startswith("secret_blocked:") for w in warnings):
+                    r_add = _run_git(["add", "--", *candidates], vault_dir, runner=runner)
+                    if r_add.returncode != 0:
+                        warnings.append(f"git_add_failed: {(r_add.stderr or r_add.stdout).strip()[:180]}")
                     else:
-                        committed = True
-                        r_push = _run_git(["push", remote, branch], vault_dir, runner=runner)
-                        if r_push.returncode == 0:
-                            pushed = True
+                        r_commit = _run_git(
+                            ["commit", "-m", "chore(brain): sync incremental notes and skills"],
+                            vault_dir,
+                            runner=runner,
+                        )
+                        if r_commit.returncode != 0:
+                            warnings.append(f"git_commit_failed: {(r_commit.stderr or r_commit.stdout).strip()[:180]}")
                         else:
-                            warnings.append(f"git_push_failed: {(r_push.stderr or r_push.stdout).strip()[:180]}")
+                            committed = True
+                            r_push = _run_git(["push", remote, branch], vault_dir, runner=runner)
+                            if r_push.returncode == 0:
+                                pushed = True
+                            else:
+                                warnings.append(f"git_push_failed: {(r_push.stderr or r_push.stdout).strip()[:180]}")
 
     return {
         "ok": len(warnings) == 0,

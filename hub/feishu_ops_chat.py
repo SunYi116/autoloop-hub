@@ -32,14 +32,16 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
         sys.path.insert(0, str(_cand))
 
 import brain_index  # noqa: E402
+import harvest_collector  # noqa: E402
 import hub_config  # noqa: E402
 import memory_funnel  # noqa: E402
 import ops_inbox  # noqa: E402
 import scheduler_worker  # noqa: E402
+import self_profile  # noqa: E402
 import tasks  # noqa: E402
 
 ROOT = hub_config.ROOT
-ALLOWED_CHAT_ACTIONS = frozenset({"intake_todo", "enqueue_routine", "capture_preference", "batch_reply"})
+ALLOWED_CHAT_ACTIONS = frozenset({"intake_todo", "enqueue_routine", "capture_preference", "update_self_note", "batch_reply"})
 TEXT_PREVIEW_EXTS = frozenset({".md", ".txt", ".json", ".csv", ".tsv", ".py", ".yaml", ".yml", ".log"})
 _BATCH_ALL_RE = re.compile(r"^\s*(?:全按推荐|全部推荐|全选推荐|all\s+recommended|ok\s+all)\s*$", re.I)
 _BATCH_ITEM_RE = re.compile(r"(\d+)\s*[:：\-]?\s*([ABCabc]|跳过|skip)", re.I)
@@ -279,7 +281,8 @@ def _deepseek_chat_turn(
         '"actions": ['
         '{"action": "intake_todo", "title": "...", "repo": "owner/repo", "routine": false, "details": "..."}, '
         '{"action": "enqueue_routine", "title": "...", "goal": "...", "domain": "group-meeting|academic-ppt|exam-study|coursework-doc|general", "delivery_target": "feishu|notion|local", "use_recent_attachments": true}, '
-        '{"action": "capture_preference", "domain": "...", "feedback": "主人原话偏好"} '
+        '{"action": "capture_preference", "domain": "...", "feedback": "主人原话偏好"}, '
+        '{"action": "update_self_note", "target": "auto|now|career|resources|preferences", "text": "随口提到的新现状/设备资源/实习规划/偏好（不改核心 identity）"} '
         "]}\n"
         "若只是纯聊进度/提问/澄清，actions 留空数组 []。\n\n"
         f"当前实时中台快照：{json.dumps(ops_state, ensure_ascii=False)[:3500]}\n"
@@ -444,7 +447,7 @@ def handle_inbound_event(
             )
             executed.append({"action": "enqueue_routine", "task_id": tid})
         elif aname == "capture_preference":
-            fb = str(act.get("feedback") or "").strip()
+            fb = harvest_collector.sanitize_private_text(str(act.get("feedback") or "")).strip()
             if fb:
                 c = memory_funnel.capture_correction_candidate(
                     root,
@@ -452,7 +455,26 @@ def handle_inbound_event(
                     fb,
                     source_context="feishu-chat",
                 )
-                executed.append({"action": "capture_preference", "digest": c["digest"]})
+                live_res = self_profile.update_self_note(
+                    root / "brain",
+                    fb,
+                    target="auto",
+                    source="feishu-chat",
+                )
+                executed.append({"action": "capture_preference", "digest": c["digest"], "self_file": live_res.get("file", "")})
+        elif aname == "update_self_note":
+            note_text = str(act.get("text") or act.get("note") or "").strip()
+            raw_target = str(act.get("target") or "auto").strip().lower()
+            # Guardrail: chat auto-updates never silently overwrite core identity.md.
+            safe_target = raw_target if raw_target in ("auto", "now", "career", "resources", "preferences") else "auto"
+            if note_text:
+                live_res = self_profile.update_self_note(
+                    root / "brain",
+                    note_text,
+                    target=safe_target,
+                    source="feishu-chat",
+                )
+                executed.append({"action": "update_self_note", "updated": live_res.get("updated", False), "file": live_res.get("file", "")})
 
     session["turns"].append({"role": "user", "content": user_text})
     session["turns"].append({"role": "assistant", "content": reply_text})

@@ -270,6 +270,9 @@ remember list
 | `python3 hub/routine_worker.py [--capability ...]` | 非代码日常车道执行器（`locks/routine.lock`，独立于 GitHub PR 与 KVM VM，受 `hub-config.json` 中 `routine.enabled` 开关控制）：按节点能力标签领取 `kind='routine'`，按需加载 `brain/preferences/` 与作品索引并输出统一 4 行收口交付卡 |
 | `python3 hub/feishu_ops_chat.py [--once-json ...]` | 飞书双向多轮对话与传文件 Agent（监听 `im.message.receive_v1`，`feishu_chat.enabled=true` 且**必须配置 `owner_open_ids` 白名单**，空名单 fail-closed 拒收）：支持滑动多轮记忆、`text`/`post`/`file`/`image` 附件受控落盘与大小/磁盘前置校验、`message_id` 幂等去重及批量批复 |
 | `python3 hub/brain_sync.py [--no-push] [--force]` / `python3 hub/memory_funnel.py` | 温层私有 Git 脑库零冲突同步（默认 `brain_sync.enabled=false` 关闭；白名单暂存纯文本笔记与技能，强制忽略 `brain/index.md`/二进制/凭据，校验 `add`/`commit`/`push` 返回码）+ 两级 `neat-freak` 个人记忆漏斗 |
+| `python3 hub/harvest_collector.py --harvest-dir <dir>` | v3.0 全本地 Agent（AGY / Codex / Claude Code）与网页导出包 `exports/` 零 Token 增量采集器（剥离大段工具输出、脱敏写入主机独立 JSONL、自动 14 天轮转，并提取高摩擦锚点供镜像教练复盘） |
+| `python3 hub/self_profile.py --brain-dir <dir> init\|load` | v3.0 活人物画像（`brain/self/{identity.md,now.md,timeline/}`，严格私有隔离、永不注入工程 PR 链路）+ 夜间 4 路分流 + 镜像教练（0 锚点不硬凑、日评走 Codex / 周季复盘走 Gemini） |
+| `python3 hub/mobile_intake.py [--force]` | v3.0 手机 iOS 快捷指令「投喂中台」私有 Webhook（默认 `mobile_intake.enabled=false` 关闭；强制 Bearer Token fail-closed 鉴权、限流与体积上限，`health_summary` 仅保留聚合指标，脱敏落盘 `harvest/mobile/`） |
 | `python3 hub/cron_neat_freak_check.py --audit-memory [--json]` | 零 Token 共享记忆预审（`meditate` 早退门槛 `< 3`）：检查 0 字节/损坏、行数膨胀、重复要点及失效仓库路径引用 |
 | `python3 scripts/mock_dashboard_server.py dashboard 18432` | 启动零外联隔离 Mock 看板靶场，搭配 `docs/verification/monitor.bombadil.ts` 跑 Bombadil 探索性 UI 压测 |
 | `python3 scripts/safe_deploy_hub.py --repo-dir <dir> [--rollback]` | 5 点金丝雀安全部署与快照恢复回滚（白名单 diff 校验 + 隔离单测 + 看门狗干跑 + `deployed_files.json` 新增文件追踪清理） |
@@ -306,6 +309,7 @@ autoloop-hub/
 │   ├── hub_config.py            # 统一读取 hub-config.json + 跨平台文件锁与路径解析
 │   ├── tasks.py / worker.py / plan_worker.py / scheduler_worker.py / lane_policy.py
 │   ├── ops_inbox.py / routine_worker.py / feishu_ops_chat.py / brain_sync.py / memory_funnel.py
+│   ├── harvest_collector.py / self_profile.py / mobile_intake.py
 │   ├── autofix.py / delivery-autofix.ts / delivery-entry.py / reviews.py
 │   ├── gemini_bridge.py / gemini_arbiter.py / claude_bridge.py
 │   ├── post_merge_verify.py / reflect_worker.py / brain_index.py

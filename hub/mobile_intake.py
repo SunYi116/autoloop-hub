@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Private local/Tailscale HTTP Webhook receiver for iOS Shortcuts (`投喂中台`, v3.0).
+
+Security invariants (fail-closed):
+  - Disabled by default (`mobile_intake.enabled=false`).
+  - Requires constant-time Bearer token authentication from env var (`AUTOLOOP_MOBILE_TOKEN`);
+    if token env var is unset or empty, ALL requests are rejected with 401 (never fail-open).
+  - Strict body size cap (default 64 KB), per-minute sliding-window rate limit, and safe
+    single-file markdown persistence strictly inside `<harvest_dir>/mobile/`.
+  - For `health_summary` payloads, persists ONLY aggregate daily metrics (sleep hours, steps),
+    dropping any raw granular health arrays.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+_SELF_DIR = Path(__file__).resolve().parent
+for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+
+import harvest_collector  # noqa: E402
+import hub_config  # noqa: E402
+
+ALLOWED_KINDS = frozenset({"share", "voice", "health_summary", "idea"})
+SAFE_HEALTH_FIELDS = ("date", "sleep_hours", "bedtime", "wake_time", "steps", "active_minutes")
+
+
+def mobile_intake_config() -> dict:
+    raw = hub_config.load_hub_config().get("mobile_intake")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    cfg.setdefault("enabled", False)
+    cfg.setdefault("bind", "127.0.0.1")
+    cfg.setdefault("port", 13358)
+    cfg.setdefault("token_env", "AUTOLOOP_MOBILE_TOKEN")
+    cfg.setdefault("harvest_dir", "harvest")
+    cfg.setdefault("max_body_bytes", 65536)
+    cfg.setdefault("max_per_minute", 30)
+    return cfg
+
+
+def verify_bearer_token(auth_header: str, expected_token: str) -> bool:
+    """Fail-closed constant-time Bearer token comparison."""
+    exp = str(expected_token or "").strip()
+    if not exp:
+        return False
+    hdr = str(auth_header or "").strip()
+    if not hdr.lower().startswith("bearer "):
+        return False
+    provided = hdr[7:].strip()
+    return bool(provided) and hmac.compare_digest(provided, exp)
+
+
+def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | None = None) -> dict:
+    """Validate, sanitize, and write one mobile intake payload to `<harvest_dir>/mobile/` with 0700/0600 permissions."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a JSON object")
+    kind = str(payload.get("kind") or "share").strip().lower()
+    if kind not in ALLOWED_KINDS:
+        raise ValueError(f"unsupported mobile intake kind: {kind}")
+
+    ts = time.time() if now_ts is None else float(now_ts)
+    date_str = time.strftime("%Y-%m-%d", time.gmtime(ts))
+    hdir = harvest_collector.mkdir_private(Path(harvest_dir))
+    mobile_dir = harvest_collector.mkdir_private(hdir / "mobile")
+
+    source_app = harvest_collector.sanitize_private_text(str(payload.get("source_app") or "ios"))[:32]
+    lines: list[str] = [f"# Mobile Intake ({kind})", f"- Date: `{date_str}` | App: `{source_app}`"]
+
+    if kind == "health_summary":
+        # Strictly whitelist aggregate fields only; never persist raw granular health time-series.
+        summary = {k: payload[k] for k in SAFE_HEALTH_FIELDS if k in payload and not isinstance(payload[k], (list, dict))}
+        if not summary:
+            raise ValueError("health_summary requires at least one aggregate field (sleep_hours, steps, etc.)")
+        for k, v in summary.items():
+            lines.append(f"- {k}: `{harvest_collector.sanitize_private_text(str(v))[:40]}`")
+        fingerprint_src = json.dumps(summary, sort_keys=True, ensure_ascii=False)
+    else:
+        title = " ".join(harvest_collector.sanitize_private_text(str(payload.get("title") or "")).split())[:120]
+        url = harvest_collector.sanitize_private_text(str(payload.get("url") or "")).strip()[:300]
+        text = harvest_collector.sanitize_private_text(str(payload.get("text") or payload.get("note") or "")).strip()[:2400]
+        if not title and not url and not text:
+            raise ValueError("payload requires non-empty title, url, or text")
+        if title:
+            lines.append(f"- Title: {title}")
+        if url:
+            lines.append(f"- URL: {url}")
+        if text:
+            lines.extend(["", text])
+        fingerprint_src = f"{kind}|{title}|{url}|{text[:200]}"
+
+    h = hashlib.sha256(f"{date_str}|{fingerprint_src}".encode("utf-8")).hexdigest()[:8]
+    fname = f"{date_str}-ios-{kind}-{h}.md"
+    out_path = mobile_dir / fname
+    harvest_collector.write_private_text(out_path, "\n".join(lines).rstrip() + "\n")
+    return {"ok": True, "kind": kind, "file": f"mobile/{fname}", "path": str(out_path)}
+
+
+class _RateLimiter:
+    def __init__(self, max_per_minute: int) -> None:
+        self.limit = max(1, int(max_per_minute))
+        self.hits: deque[float] = deque()
+
+    def allow(self, now_ts: float | None = None) -> bool:
+        now = time.time() if now_ts is None else float(now_ts)
+        while self.hits and (now - self.hits[0]) >= 60.0:
+            self.hits.popleft()
+        if len(self.hits) >= self.limit:
+            return False
+        self.hits.append(now)
+        return True
+
+
+def make_handler(harvest_dir: Path, expected_token: str, *, max_body_bytes: int = 65536, max_per_minute: int = 30):
+    limiter = _RateLimiter(max_per_minute)
+
+    class MobileIntakeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, body: dict) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.rstrip("/") not in ("/v1/mobile/intake", "/intake"):
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            if not verify_bearer_token(self.headers.get("Authorization", ""), expected_token):
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            if not limiter.allow():
+                self._send_json(429, {"ok": False, "error": "rate_limited"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                return
+            if length <= 0:
+                self._send_json(400, {"ok": False, "error": "empty_body"})
+                return
+            if length > max_body_bytes:
+                self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                return
+            raw = self.rfile.read(length)
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                res = ingest_mobile_payload(harvest_dir, payload)
+                self._send_json(200, {"ok": True, "kind": res["kind"], "file": res["file"]})
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)[:160]})
+
+    return MobileIntakeHandler
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Private iOS Shortcut Webhook receiver for Autoloop v3.0.")
+    ap.add_argument("--force", action="store_true", help="Run even when mobile_intake.enabled is false")
+    args = ap.parse_args(argv)
+
+    cfg = mobile_intake_config()
+    if not args.force and not cfg.get("enabled", False):
+        print("[mobile_intake] disabled in hub-config.json (set mobile_intake.enabled=true)")
+        return 0
+    token_env = str(cfg.get("token_env") or "AUTOLOOP_MOBILE_TOKEN")
+    token = (os.environ.get(token_env) or "").strip()
+    if not token:
+        print(f"[mobile_intake] refused to start: env {token_env} is empty (fail-closed)", file=sys.stderr)
+        return 2
+
+    raw_hdir = Path(os.path.expanduser(str(cfg.get("harvest_dir") or "harvest")))
+    hdir = raw_hdir if raw_hdir.is_absolute() else (hub_config.ROOT / raw_hdir)
+    handler = make_handler(
+        hdir,
+        token,
+        max_body_bytes=int(cfg.get("max_body_bytes") or 65536),
+        max_per_minute=int(cfg.get("max_per_minute") or 30),
+    )
+    server = HTTPServer((str(cfg.get("bind") or "127.0.0.1"), int(cfg.get("port") or 13358)), handler)
+    print(f"[mobile_intake] listening on {cfg.get('bind')}:{cfg.get('port')}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
