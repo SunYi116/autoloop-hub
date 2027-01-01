@@ -16,6 +16,8 @@ Responsibilities:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,6 +37,8 @@ ALERT_LOG = ROOT / "logs" / "watchdog-alerts.log"
 MAX_RETRIES = 3
 RETRY_COOLDOWN_S = 600      # 10 min between retries
 STALL_ALERT_S = 1800        # 30 min before emitting a stall alert
+SELFHEAL_COOLDOWN_S = 86400 # 24 h dedup per error fingerprint
+MAX_SELFHEAL_PER_DAY = 3    # hard daily budget to prevent runaway self-heal loops
 
 TRANSIENT_DELIVERY_RE = re.compile(
     r"(审查没有完成|Command failed:\s*gh api|Failed to connect|timed out|timeout|"
@@ -42,9 +46,89 @@ TRANSIENT_DELIVERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+TRANSIENT_TASK_ERROR_RE = re.compile(
+    r"(GPU runner exited without a final receipt|Connection reset|Connection refused|"
+    r"Broken pipe|timed out|timeout|temporarily unavailable|502|503|504|"
+    r"ssh: connect to host|kex_exchange_identification|Could not resolve hostname|"
+    r"gpu busy|Network is unreachable)",
+    re.IGNORECASE,
+)
+
+HUB_CODE_ERROR_RE = re.compile(
+    r"\b(AttributeError|TypeError|NameError|KeyError|ImportError|ModuleNotFoundError|"
+    r"SyntaxError|IndentationError|UnboundLocalError|ZeroDivisionError)\b"
+)
+
+HUB_FRAME_RE = re.compile(r'File "[^"]*[\\/](?:bin|hub|scripts)[\\/]([A-Za-z0-9_.-]+\.py)", line (\d+)')
+
+_SENSITIVE_PATH_RE = re.compile(r"(?:/home/[^/\s'\"]+|/Users/[^/\s'\"]+|[A-Za-z]:\\Users\\[^\\\s'\"]+)")
+_PRIVATE_IP_RE = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"
+)
+_SECRET_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|sl)_[A-Za-z0-9_-]{12,}\b")
+
 
 def is_transient_delivery_failure(description: str) -> bool:
     return bool(description and TRANSIENT_DELIVERY_RE.search(description))
+
+
+def is_transient_task_error(error: str) -> bool:
+    if not error or HUB_CODE_ERROR_RE.search(error) or "Traceback (most recent call last):" in error:
+        return False
+    return bool(TRANSIENT_TASK_ERROR_RE.search(error))
+
+
+def sanitize_incident_text(text: str) -> str:
+    """Strip local home paths, private IPs, and token-like secrets before creating a public hub task."""
+    cleaned = _SENSITIVE_PATH_RE.sub("<HOME>", text or "")
+    cleaned = _PRIVATE_IP_RE.sub("<PRIVATE_IP>", cleaned)
+    cleaned = _SECRET_TOKEN_RE.sub("<REDACTED_TOKEN>", cleaned)
+    return cleaned
+
+
+def incident_fingerprint(module: str, exc_type: str, message: str) -> str:
+    norm_msg = re.sub(r"\b\d+\b", "<N>", sanitize_incident_text(message).strip())[:160]
+    raw = f"{module}|{exc_type}|{norm_msg}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def extract_hub_tracebacks(text: str, source_name: str) -> list[dict]:
+    """Extract hub Python tracebacks referencing bin/hub/scripts/*.py from a log tail."""
+    incidents: list[dict] = []
+    if not text or "Traceback (most recent call last):" not in text:
+        return incidents
+    blocks = text.split("Traceback (most recent call last):")
+    for raw_block in blocks[1:]:
+        lines = [ln.rstrip() for ln in raw_block.splitlines()[:30]]
+        frames = [m for ln in lines for m in HUB_FRAME_RE.finditer(ln)]
+        if not frames:
+            continue
+        last_frame = frames[-1]
+        module = last_frame.group(1)
+        line_no = last_frame.group(2)
+        exc_line = ""
+        for ln in lines:
+            stripped = ln.strip()
+            if HUB_CODE_ERROR_RE.match(stripped) or re.match(r"^[A-Z][A-Za-z0-9_]*Error:", stripped):
+                exc_line = stripped
+                break
+        if not exc_line:
+            continue
+        exc_type = exc_line.split(":", 1)[0].strip()
+        summary = sanitize_incident_text(exc_line)[:220]
+        snippet = sanitize_incident_text("\n".join(lines[:14]))[:600]
+        fp = incident_fingerprint(module, exc_type, exc_line)
+        incidents.append({
+            "fingerprint": fp,
+            "module": module,
+            "line": line_no,
+            "exc_type": exc_type,
+            "summary": summary,
+            "snippet": snippet,
+            "source": source_name,
+        })
+    return incidents
 
 
 def parse_iso_ts(value: str | None) -> float | None:
@@ -66,11 +150,13 @@ def load_state(path: Path = STATE_FILE) -> dict:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 data.setdefault("retries", {})
+                data.setdefault("task_retries", {})
                 data.setdefault("alerts", {})
+                data.setdefault("selfheal", {})
                 return data
         except Exception:
             pass
-    return {"retries": {}, "alerts": {}}
+    return {"retries": {}, "task_retries": {}, "alerts": {}, "selfheal": {}}
 
 
 def save_state(state: dict, path: Path = STATE_FILE) -> None:
@@ -272,7 +358,153 @@ def check_prs(repos: list[str], state: dict, *, now: float, gh_bin: str, list_pr
     return {"retried": retried, "alerted": alerted}
 
 
-def check_tasks(db, state: dict, *, now: float, emitter=emit_hub_event, alert_log: Path = ALERT_LOG) -> list[str]:
+def auto_retry_transient_tasks(db, state: dict, *, now: float, dry_run: bool = False) -> list[str]:
+    """Tier 1: automatically retry blocked tasks whose error is clearly transient infra noise."""
+    retried: list[str] = []
+    state.setdefault("task_retries", {})
+    rows = db.execute(
+        "SELECT id, repo, kind, state, updated, error FROM tasks WHERE state='blocked' AND kind IN ('experiment', 'develop')"
+    ).fetchall()
+    for row in rows:
+        tid = str(row["id"])
+        err = str(row["error"] or "")
+        if not is_transient_task_error(err):
+            continue
+        rec = state["task_retries"].get(tid) or {"count": 0, "last_at": 0.0}
+        if int(rec.get("count", 0)) >= MAX_RETRIES:
+            continue
+        if now - float(rec.get("last_at", 0.0)) < RETRY_COOLDOWN_S:
+            continue
+        if not dry_run:
+            attempt = int(rec.get("count", 0)) + 1
+            now_iso = tasks.now()
+            with db:
+                changed = db.execute(
+                    "UPDATE tasks SET state='ready', updated=? WHERE id=? AND state='blocked'",
+                    (now_iso, tid),
+                ).rowcount
+                if changed != 1:
+                    continue
+                db.execute(
+                    "INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)",
+                    (tid, now_iso, "ready", f"watchdog Tier-1 transient auto-retry ({attempt}/{MAX_RETRIES})"),
+                )
+            tasks.write_handoff(db, tid)
+            state["task_retries"][tid] = {"count": attempt, "last_at": now}
+        retried.append(tid)
+    return retried
+
+
+def resolve_selfheal_repo() -> str | None:
+    cfg = hub_config.load_hub_config()
+    explicit = str(cfg.get("selfheal_repo") or "").strip()
+    if explicit:
+        return explicit
+    for repo in hub_config.get_all_repos():
+        if repo.lower().endswith("/autoloop-hub"):
+            return repo
+    return None
+
+
+def queue_selfheal_incidents(
+    db,
+    state: dict,
+    *,
+    now: float,
+    log_dir: Path | None = None,
+    hub_repo: str | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Tier 2: detect real hub Python tracebacks and queue deduplicated self-heal develop tasks."""
+    target_repo = hub_repo or resolve_selfheal_repo()
+    if not target_repo:
+        return []
+    state.setdefault("selfheal", {})
+    recent_24h = [
+        ts for ts in state["selfheal"].values()
+        if isinstance(ts, (int, float)) and (now - float(ts)) < SELFHEAL_COOLDOWN_S
+    ]
+    remaining_budget = max(0, MAX_SELFHEAL_PER_DAY - len(recent_24h))
+    if remaining_budget == 0:
+        return []
+
+    ldir = log_dir if log_dir is not None else (ROOT / "logs")
+    incidents_by_fp: dict[str, dict] = {}
+    for fname in ("watchdog-cron.log", "gpu-lane.log"):
+        fpath = ldir / fname
+        if not fpath.exists():
+            continue
+        try:
+            tail = fpath.read_text(encoding="utf-8", errors="ignore")[-24_000:]
+        except OSError:
+            continue
+        for inc in extract_hub_tracebacks(tail, fname):
+            incidents_by_fp[inc["fingerprint"]] = inc
+
+    work_root = ROOT / "tasks" / "work"
+    if work_root.is_dir():
+        for row in db.execute(
+            "SELECT id, error FROM tasks WHERE state='blocked' AND kind IN ('develop', 'experiment')"
+        ).fetchall():
+            tid = str(row["id"])
+            if tid.startswith("selfheal-"):
+                continue
+            fdir = work_root / tid
+            if fdir.is_dir():
+                for flog in sorted(fdir.glob("failure-*.log"))[-2:]:
+                    try:
+                        txt = flog.read_text(encoding="utf-8", errors="ignore")[-8_000:]
+                    except OSError:
+                        continue
+                    for inc in extract_hub_tracebacks(txt, f"{tid}/{flog.name}"):
+                        incidents_by_fp[inc["fingerprint"]] = inc
+
+    queued: list[str] = []
+    for fp, inc in incidents_by_fp.items():
+        if len(queued) >= remaining_budget:
+            break
+        last_seen = state["selfheal"].get(fp)
+        if isinstance(last_seen, (int, float)) and (now - float(last_seen)) < SELFHEAL_COOLDOWN_S:
+            continue
+        tid = f"selfheal-{fp}"
+        if db.execute("SELECT id FROM tasks WHERE id=?", (tid,)).fetchone():
+            state["selfheal"][fp] = now
+            continue
+        title = f"self-heal: fix {inc['exc_type']} in {inc['module']} ({fp})"
+        goal = (
+            f"Automated Tier-2 hub self-healing incident `{fp}` detected in `{inc['source']}`.\n"
+            f"Location: `{inc['module']}` line {inc['line']} — `{inc['summary']}`.\n"
+            f"Sanitized traceback excerpt:\n```\n{inc['snippet']}\n```\n"
+            "Requirements: diagnose the root cause strictly inside `hub/` or `scripts/`, apply a minimal fix, "
+            "add a regression unit test reproducing this exact failure, and never touch secrets, permissions, "
+            "branch protection, or experiment contracts."
+        )
+        acceptance = (
+            "Root cause fixed strictly under hub/ or scripts/, regression unit test added and passing, "
+            "scripts/sanitize_check.py clean, and cross-platform CI + independent review pass."
+        )
+        if not dry_run:
+            tasks.add(
+                db,
+                {
+                    "id": tid,
+                    "title": title,
+                    "goal": goal,
+                    "acceptance": acceptance,
+                    "priority": 1,
+                    "dependencies": [],
+                    "kind": "develop",
+                    "repo": target_repo,
+                    "spec": {},
+                },
+                source="watchdog-selfheal",
+            )
+            state["selfheal"][fp] = now
+        queued.append(tid)
+    return queued
+
+
+def check_tasks(db, state: dict, *, now: float, emitter=emit_hub_event, alert_log: Path = ALERT_LOG, dry_run: bool = False) -> list[str]:
     alerted: list[str] = []
     rows = db.execute(
         "SELECT id, repo, kind, state, updated, error FROM tasks WHERE state IN ('blocked', 'review') AND kind IN ('experiment', 'develop')"
@@ -288,35 +520,48 @@ def check_tasks(db, state: dict, *, now: float, emitter=emit_hub_event, alert_lo
         err = (row["error"] or "").strip().replace("\n", " ")[:120]
         detail = f"（{err}）" if err else ""
         msg = f"任务 {row['id']} ({row['kind']}) 停在 {row['state']} 已 {int(age_s // 60)} 分钟{detail}"
-        if record_alert(akey, f"{row['repo']}::{row['id']}", msg, state, now=now, emitter=emitter, alert_log=alert_log):
+        if dry_run:
+            if akey not in state["alerts"]:
+                alerted.append(row["id"])
+        elif record_alert(akey, f"{row['repo']}::{row['id']}", msg, state, now=now, emitter=emitter, alert_log=alert_log):
             alerted.append(row["id"])
     return alerted
 
 
-def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, alert_log: Path = ALERT_LOG) -> dict:
+def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, alert_log: Path = ALERT_LOG, dry_run: bool = False) -> dict:
     ts = time.time() if now is None else now
     state = load_state(state_file)
-    synced_models = sync_codex_models()
+    synced_models = [] if dry_run else sync_codex_models()
     gh_bin = hub_config.resolve_cmd("gh", fallback="~/.local/bin/gh")
     repos = hub_config.get_all_repos()
-    pr_res = check_prs(repos, state, now=ts, gh_bin=gh_bin, alert_log=alert_log)
+    pr_res = {"retried": [], "alerted": []} if dry_run else check_prs(repos, state, now=ts, gh_bin=gh_bin, alert_log=alert_log)
     db = tasks.connect()
     try:
-        task_alerts = check_tasks(db, state, now=ts, alert_log=alert_log)
+        task_retried = auto_retry_transient_tasks(db, state, now=ts, dry_run=dry_run)
+        selfheal_queued = queue_selfheal_incidents(db, state, now=ts, dry_run=dry_run)
+        task_alerts = check_tasks(db, state, now=ts, alert_log=alert_log, dry_run=dry_run)
     finally:
         db.close()
-    save_state(state, state_file)
+    if not dry_run:
+        save_state(state, state_file)
     return {
         "synced_models": synced_models,
         "retried": pr_res["retried"],
+        "task_retried": task_retried,
+        "selfheal_queued": selfheal_queued,
         "pr_alerts": pr_res["alerted"],
         "task_alerts": task_alerts,
     }
 
 
 if __name__ == "__main__":
-    summary = run_watchdog()
+    ap = argparse.ArgumentParser(description="Zero-token stall watchdog and Tier 1/2 self-healing trigger.")
+    ap.add_argument("--dry-run", action="store_true", help="Inspect state without mutating tasks, configs, or alerts")
+    cli_args = ap.parse_args()
+    summary = run_watchdog(dry_run=cli_args.dry_run)
+    prefix = "WATCHDOG_DRY_RUN_OK" if cli_args.dry_run else "WATCHDOG_OK"
     print(
-        f"WATCHDOG_OK synced_models={len(summary['synced_models'])} retried={len(summary['retried'])} "
+        f"{prefix} synced_models={len(summary['synced_models'])} retried={len(summary['retried'])} "
+        f"task_retried={len(summary['task_retried'])} selfheal={len(summary['selfheal_queued'])} "
         f"pr_alerts={len(summary['pr_alerts'])} task_alerts={len(summary['task_alerts'])}"
     )
