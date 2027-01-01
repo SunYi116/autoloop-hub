@@ -2,100 +2,225 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>三机 AI 拓扑与三模型协作流 · Autoloop</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>autoloop · 三机 AI 拓扑与协作流</title>
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/monitor.css">
   <script src="/monitor.js" defer></script>
 </head>
-<body class="monitor">
-  <header class="monitor-header">
-    <nav aria-label="中台导航">
-      <a href="/">Autoloop 总览</a>
-      <a href="/tasks">任务台账</a>
-      <a href="/monitor" aria-current="page">三机 AI 拓扑与协作流</a>
-    </nav>
-    <div class="header-right">
-      <div class="segmented" id="period-switch" aria-label="用量周期">
-        <button type="button" data-period="today" class="active">今日用量</button>
-        <button type="button" data-period="week">近 7 天</button>
-      </div>
-      <span class="connection" id="connection">读取中</span>
-      <button id="reload" class="button secondary small">↻ 刷新</button>
+<body>
+  <aside class="sidebar" aria-label="主导航">
+    <div class="sidebar-head">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8"/>
+          </svg>
+        </span>
+        <span class="brand-word">autoloop</span>
+      </a>
+      <button id="toggle-sidebar" class="collapse-btn" type="button" title="折叠侧边栏" aria-label="折叠侧边栏">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 4L6 8l4 4M6 4L2 8l4 4"/>
+        </svg>
+      </button>
     </div>
-  </header>
 
-  <main class="monitor-main">
-    <section class="topo-hero">
-      <div>
-        <p class="eyebrow">AUTOLOOP · 3-MACHINE AI FABRIC</p>
-        <h1>三机 AI 调度拓扑 &amp; 三模型协作流水线</h1>
-        <p class="subtitle">实时查看 Linux 5060 / Mac / Windows 各 AI 账号用量与可用态、跨机自动切流状态，以及当前项目的动态执行步骤。</p>
-      </div>
-      <div class="route-pills" id="route-summary"></div>
-    </section>
+    <div class="nav-group">
+      <a class="nav-item" href="/">
+        <span class="nav-ico" aria-hidden="true">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="2.5" width="5.5" height="5.5" rx="1.4"/><rect x="10" y="2.5" width="5.5" height="5.5" rx="1.4"/><rect x="2.5" y="10" width="5.5" height="5.5" rx="1.4"/><rect x="10" y="10" width="5.5" height="5.5" rx="1.4"/>
+          </svg>
+        </span>
+        <span class="nav-label-text">运行总览</span>
+      </a>
+      <a class="nav-item" href="/#roadmap">
+        <span class="nav-ico" aria-hidden="true">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="9" cy="9" r="6.5"/><circle cx="9" cy="9" r="2.3"/>
+          </svg>
+        </span>
+        <span class="nav-label-text">目标进度</span>
+      </a>
+    </div>
 
-    <p id="monitor-error" class="error" role="alert" hidden></p>
-
-    <section class="panel topo-panel" aria-label="三机 AI 节点与账号用量">
-      <div class="section-head">
-        <h2>三台机器 · 可用 AI 账号与实时用量</h2>
-        <span class="hint">点击胶囊右侧「维护置灰/恢复」可手动触发绕开切流；限额触发时自动按账号池冷却并切备路</span>
-      </div>
-      <div id="machines-grid" class="machines-grid"></div>
-    </section>
-
-    <section class="panel flow-panel" aria-label="三模型协作动态流水线">
-      <div class="section-head">
-        <div>
-          <h2>三模型协作动态流水线</h2>
-          <p class="hint" id="flow-subtitle">蓝线流动 = 正常主路运行 · 橙色虚线流 = 自动/手动跨机切流 · 呼吸脉冲 = 当前执行节点</p>
+    <div class="nav-section" data-section="ops">
+      <button class="nav-section-head" type="button">
+        <span>执行与调度</span>
+        <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 6l4 4 4-4"/></svg>
+      </button>
+      <div class="nav-section-body">
+        <a class="nav-item" href="/#history">
+          <span class="nav-ico" aria-hidden="true">
+            <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="7" cy="9" r="4.2"/><circle cx="11" cy="9" r="4.2"/>
+            </svg>
+          </span>
+          <span class="nav-label-text">全部运行</span>
+        </a>
+        <div class="nav-tree">
+          <a class="nav-tree-item" href="/#history">
+            <span class="nav-ico" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10M9 4l4 4-4 4"/></svg>
+            </span>
+            <span class="nav-label-text">执行记录</span>
+          </a>
+          <a class="nav-tree-item" href="/#rules">
+            <span class="nav-ico" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h10M3 8h6M3 12h8"/></svg>
+            </span>
+            <span class="nav-label-text">规则与调度</span>
+          </a>
+          <a class="nav-tree-item" href="/cards">
+            <span class="nav-ico" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3.5" width="12" height="9" rx="1.5"/><path d="M2.5 4.5L8 8.5l5.5-4"/></svg>
+            </span>
+            <span class="nav-label-text">飞书卡片</span>
+          </a>
         </div>
-        <div class="project-tabs" id="project-tabs"></div>
+      </div>
+    </div>
+
+    <div class="nav-section" data-section="modules">
+      <button class="nav-section-head" type="button">
+        <span>中台模块</span>
+        <svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 6l4 4 4-4"/></svg>
+      </button>
+      <div class="nav-section-body nav-group">
+        <a class="nav-item active" href="/monitor" aria-current="page">
+          <span class="micro-badge charcoal" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="4" cy="4" r="1.6"/><circle cx="12" cy="4" r="1.6"/><circle cx="8" cy="12" r="1.6"/><path d="M5.4 4.8L7.2 10.6M10.6 4.8L8.8 10.6"/></svg>
+          </span>
+          <span class="nav-label-text">三机 AI 拓扑</span>
+        </a>
+        <a class="nav-item" href="/tasks">
+          <span class="micro-badge blue" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M3 8h7M3 11.5h5M11 10.5l1.5 1.5 2-2.5"/></svg>
+          </span>
+          <span class="nav-label-text">任务台账与决定</span>
+          <span class="nav-count" id="nav-cnt-tasks">0</span>
+        </a>
+        <a class="nav-item" href="/#roadmap">
+          <span class="micro-badge orange" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12V3.5l8 2.5-8 2.5"/></svg>
+          </span>
+          <span class="nav-label-text">里程碑清单</span>
+        </a>
+        <a class="nav-item" href="/cards">
+          <span class="micro-badge emerald" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="11" height="8" rx="1.5"/><path d="M3 5l5 3.5L13 5"/></svg>
+          </span>
+          <span class="nav-label-text">飞书原文检索</span>
+        </a>
+      </div>
+    </div>
+
+    <div class="sidebar-foot-wrap">
+      <div class="sidebar-foot">
+        <span class="sidebar-avatar" aria-hidden="true">AL</span>
+        <div class="sidebar-foot-meta">
+          <span class="sidebar-foot-title">Linux 中台</span>
+          <span class="sidebar-foot-text">本地私有 · 拓扑监控</span>
+        </div>
+        <span class="micro-dot" aria-hidden="true"></span>
+      </div>
+    </div>
+  </aside>
+
+  <main class="app-main">
+    <header class="topbar">
+      <div class="breadcrumb">
+        <span class="crumb-chip">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.5 6h5M5.5 9.5h3.5"/></svg>
+          <span>中台</span>
+        </span>
+        <span class="crumb-sep">/</span>
+        <span class="crumb-current">三机 AI 拓扑</span>
+      </div>
+      <div class="topbar-right">
+        <div class="segmented" id="period-switch" aria-label="用量周期">
+          <button type="button" data-period="today" class="active">今日</button>
+          <button type="button" data-period="week">近 7 天</button>
+        </div>
+        <span class="connection" id="connection">读取中</span>
+        <button id="reload" class="btn ghost small" type="button">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
+          <span>刷新</span>
+        </button>
+        <a class="btn primary small" href="/tasks">任务台账</a>
+      </div>
+    </header>
+
+    <div class="content">
+      <div class="page-head">
+        <div>
+          <h1>三机 AI 拓扑与协作流</h1>
+          <p class="page-subtitle">Linux Hub、Mac 与 Windows 账号池状态、实时切流与项目流水线</p>
+        </div>
+        <div class="route-pills" id="route-summary"></div>
       </div>
 
-      <div class="flow-stage-wrap">
-        <svg id="flow-svg" class="flow-svg" viewBox="0 0 1120 310" preserveAspectRatio="xMidYMid meet" aria-label="三模型协作流程图"></svg>
-      </div>
+      <p id="monitor-error" class="error-banner" role="alert" hidden></p>
 
-      <div id="active-task-card" class="active-task-card"></div>
-    </section>
-
-    <section class="bottom-grid">
-      <div class="panel">
+      <section class="panel" aria-label="三机 AI 节点与账号用量">
         <div class="section-head">
-          <h2>任务进度明细</h2>
-          <label class="filter-label">筛选
-            <select id="task-filter">
-              <option value="relevant">精简视图（隐藏 AI 待处理）</option>
-              <option value="owner_decision">🔴 仅需你拍板</option>
+          <h2>执行机器与账号池</h2>
+          <span class="muted">可按槽位切换维护置灰以触发自动绕行，限额冷却自动切备路</span>
+        </div>
+        <div id="machines-grid" class="machines-grid"></div>
+      </section>
+
+      <section class="panel" aria-label="三模型协作动态流水线">
+        <div class="section-head">
+          <div>
+            <h2>三模型协作流水线</h2>
+            <p class="muted mt-xs" id="flow-subtitle">蓝色流向为正常主路，橙色虚线为自动或手动跨机切流</p>
+          </div>
+          <div class="segmented" id="project-tabs"></div>
+        </div>
+
+        <div class="flow-stage-wrap">
+          <svg id="flow-svg" class="flow-svg" viewBox="0 0 1120 296" preserveAspectRatio="xMidYMid meet" aria-label="三模型协作流程图"></svg>
+        </div>
+
+        <div id="active-task-card" class="active-task-card"></div>
+      </section>
+
+      <section class="bottom-grid">
+        <div class="panel panel-tight">
+          <div class="section-head">
+            <h2>任务进度明细</h2>
+            <select id="task-filter" aria-label="筛选任务">
+              <option value="relevant">精简视图（隐藏 AI 内部阻塞）</option>
+              <option value="owner_decision">仅需你拍板</option>
               <option value="running">执行中</option>
               <option value="review">待验收</option>
               <option value="ready">排队中</option>
-              <option value="ai_blocked">🤖 AI 待处理/仲裁</option>
+              <option value="ai_blocked">AI 待处理与仲裁</option>
               <option value="done">已完成</option>
               <option value="all">全部任务</option>
             </select>
-          </label>
+          </div>
+          <div id="tasks" class="task-list"></div>
         </div>
-        <div id="tasks" class="task-list"></div>
-      </div>
 
-      <div class="panel">
-        <div class="section-head">
-          <h2>路由策略 &amp; 切流日志</h2>
-          <span class="hint" id="coverage"></span>
+        <div class="panel panel-tight">
+          <div class="section-head">
+            <h2>路由策略与切流日志</h2>
+            <span class="muted tnum" id="coverage"></span>
+          </div>
+          <div id="route-controls" class="route-controls"></div>
+          <h3 class="subhead">最近切流与维护事件</h3>
+          <div id="failover-events" class="event-list"></div>
         </div>
-        <div id="route-controls" class="route-controls"></div>
-        <h3 class="subhead">最近切流 / 维护事件</h3>
-        <div id="failover-events" class="event-list"></div>
-      </div>
-    </section>
+      </section>
 
-    <footer>
-      <span>Asia/Shanghai · 三机本地私有中台（凭据不出本机）</span>
-      <span id="updated">等待数据</span>
-    </footer>
+      <footer class="app-footer">
+        <span>Asia/Shanghai · 本地私有三机调度中台</span>
+        <span id="updated" class="tnum">等待数据</span>
+      </footer>
+    </div>
   </main>
 </body>
 </html>
