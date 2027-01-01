@@ -38,10 +38,19 @@ AUTO_RESUME_KINDS = ('checkout', 'github_read', 'github_publish', 'model_network
 QUOTA_KINDS = ('claude_limit', 'codex_review_limit')
 MODEL_TIMEOUT = 900
 MODEL_RETRY_TIMEOUT = 600
+REVIEW_TIMEOUT = int(os.environ.get('AUTOLOOP_REVIEW_TIMEOUT', '600'))
 REPO = tasks.DEFAULT_REPO
 GIT = [GIT_BIN, '-c', 'core.quotePath=false', '-c', f'core.hooksPath={os.devnull}', '-c', 'core.fsmonitor=false',
        '-c', f'core.attributesFile={os.devnull}',
        '-c', f'credential.helper=!"{GH}" auth git-credential']
+
+
+def _safe_print(text: str) -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+        print(text.encode(enc, errors='replace').decode(enc, errors='replace'))
 
 
 def _repo_rules(repo):
@@ -401,6 +410,57 @@ def run_mac_claude(task, folder, before, prompt, relay_id=None):
         telemetry.finish(call, usage, status)
 
 
+def _parse_review_payload(parsed):
+    if not isinstance(parsed, dict):
+        return None
+    findings = parsed.get('findings')
+    suggestions = parsed.get('suggestions', [])
+    if (
+        not isinstance(findings, list)
+        or any(not isinstance(item, str) or not item.strip() for item in findings)
+        or not isinstance(suggestions, list)
+        or any(not isinstance(item, str) or not item.strip() for item in suggestions)
+    ):
+        return None
+    return {'findings': findings, 'suggestions': suggestions}
+
+
+def _salvage_review_stdout(stdout_path: Path):
+    """Recover a completed JSON review verdict from codex --json stdout if exit timed out after emission."""
+    if not stdout_path.is_file():
+        return None
+    verdict = None
+    try:
+        lines = stdout_path.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        item = event.get('item') if isinstance(event, dict) else None
+        if (
+            isinstance(event, dict)
+            and event.get('type') == 'item.completed'
+            and isinstance(item, dict)
+            and item.get('type') == 'agent_message'
+            and isinstance(item.get('text'), str)
+        ):
+            try:
+                parsed = _parse_review_payload(json.loads(item['text']))
+            except json.JSONDecodeError:
+                parsed = None
+            if parsed is not None:
+                verdict = parsed
+    return verdict
+
+
+def should_skip_pre_pr_review(repo: str, skip_review: bool = False) -> bool:
+    """Consolidate Codex review into post-PR delivery-autofix for repos with auto-delivery enabled."""
+    return bool(skip_review or repo == REPO or hub_config.auto_deliver_labels(repo))
+
+
 def review_candidate(task, root, folder, sha):
     receipt_path = root / 'codex-review.json'
     if receipt_path.exists():
@@ -443,25 +503,28 @@ def review_candidate(task, root, folder, sha):
         call = telemetry.start('codex-task-review',TASK_MODEL,task['id'])
         status = None
         try:
-            with stdout.open('w') as out, stderr.open('w') as err:
-                run = sp.run([str(CODEX),'exec','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories',
-                              '--sandbox','read-only','-m',TASK_MODEL,'--json','--output-schema',str(schema),
-                              '-c','model_reasoning_effort="high"','-c','approval_policy="never"',
-                              '-o',str(report),'-'],input=prompt,text=True,cwd=folder,env=hub_config.codex_provider_env(),
-                             stdout=out,stderr=err,timeout=300)
-            if run.returncode:
-                diagnostic = stderr.read_text(encoding='utf-8') + stdout.read_text(encoding='utf-8')
-                if re.search(r'rate limit|usage limit|limit reached|hit your limit|\b429\b', diagnostic, re.I):
-                    status = 429
-                    raise claude_bridge.BridgeFailure('codex_review_limit', 'Codex 审查达到用量限制。')
-                raise ValueError('Codex exited without a valid review')
-            parsed = json.loads(report.read_text(encoding='utf-8'))
-            findings = parsed['findings']
-            suggestions = parsed.get('suggestions', [])
-            if (not isinstance(findings,list) or any(not isinstance(item,str) or not item.strip() for item in findings)
-                    or not isinstance(suggestions,list) or any(not isinstance(item,str) or not item.strip() for item in suggestions)):
+            parsed = None
+            try:
+                with stdout.open('w') as out, stderr.open('w') as err:
+                    run = sp.run([str(CODEX),'exec','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories',
+                                  '--sandbox','read-only','-m',TASK_MODEL,'--json','--output-schema',str(schema),
+                                  '-c','model_reasoning_effort="high"','-c','approval_policy="never"',
+                                  '-o',str(report),'-'],input=prompt,text=True,cwd=folder,env=hub_config.codex_provider_env(),
+                                 stdout=out,stderr=err,timeout=REVIEW_TIMEOUT)
+                if run.returncode:
+                    diagnostic = stderr.read_text(encoding='utf-8') + stdout.read_text(encoding='utf-8')
+                    if re.search(r'rate limit|usage limit|limit reached|hit your limit|\b429\b', diagnostic, re.I):
+                        status = 429
+                        raise claude_bridge.BridgeFailure('codex_review_limit', 'Codex 审查达到用量限制。')
+                    raise ValueError('Codex exited without a valid review')
+                parsed = _parse_review_payload(json.loads(report.read_text(encoding='utf-8')))
+            except sp.TimeoutExpired:
+                parsed = _salvage_review_stdout(stdout)
+                if parsed is None:
+                    raise
+            if parsed is None:
                 raise ValueError('Invalid review findings')
-            verdict = {'sha':sha,'findings':findings,'suggestions':suggestions}
+            verdict = {'sha':sha,'findings':parsed['findings'],'suggestions':parsed['suggestions']}
             pending = receipt_path.with_suffix('.next')
             pending.write_text(json.dumps(verdict,ensure_ascii=False), encoding='utf-8')
             pending.replace(receipt_path)
@@ -712,8 +775,8 @@ def execute(db, task):
         if cur_row and cur_row['result']:
             cur_res = json.loads(cur_row['result'])
             skip_review = (cur_res.get('skip_review_head') == sha)
-    # Consolidate Codex review into post-PR delivery-autofix for default repo (avoid duplicate pre-PR + post-PR reviews).
-    if repo != REPO and not skip_review:
+    # Consolidate Codex review into post-PR delivery-autofix for repos with auto-delivery enabled.
+    if not should_skip_pre_pr_review(repo, skip_review):
         review_candidate(task,root,folder,sha)
 
     def _run_vm_once(target_sha):
@@ -756,7 +819,7 @@ def execute(db, task):
             temporary=checkpoint.with_suffix('.next')
             temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
             temporary.replace(checkpoint)
-            if repo != REPO:
+            if not should_skip_pre_pr_review(repo, skip_review):
                 review_candidate(task, root, folder, sha)
             vm, record = _run_vm_once(sha)
     if vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']:
@@ -986,7 +1049,7 @@ def run_queue(db, *, develop_only=False):
                 after = tasks.requeue(db, task['id'], kind, receipt_triage.FAILURES[kind])
                 if after:
                     telemetry.step(task, 'requeued')
-                    print(f'{task["title"]}：{receipt_triage.FAILURES[kind]} 已自动排回队列，{after[:16]}Z 后续跑。')
+                    _safe_print(f'{task["title"]}：{receipt_triage.FAILURES[kind]} 已自动排回队列，{after[:16]}Z 后续跑。')
                     return
             if can_retry and kind=='review_failed' and develop_only:
                 diagnosis={'decision':'retry','summary':f'第 {attempt} 次任务范围内自动修复后复审（最多 2 次）。','source':'开发规则'}
@@ -1007,6 +1070,12 @@ def run_queue(db, *, develop_only=False):
                 if kind == 'review_unavailable':
                     time.sleep(5)
                 continue
+            if kind in AUTO_RESUME_KINDS:
+                after = tasks.requeue(db, task['id'], kind, receipt_triage.FAILURES[kind])
+                if after:
+                    telemetry.step(task, 'requeued')
+                    _safe_print(f'{task["title"]}：{receipt_triage.FAILURES[kind]} 已自动排回队列，{after[:16]}Z 后续跑。')
+                    return
             if develop_only and kind=='review_failed':
                 head = candidate_head(task)
                 finding = (diagnosis.get('finding') or '').strip()

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hub"))
+sys.path.insert(0, str(ROOT / "memory"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import cron_watchdog
@@ -206,6 +207,101 @@ class SelfHealTests(unittest.TestCase):
                     row = db.execute("SELECT repo, kind, goal FROM tasks WHERE id=?", (queued[0],)).fetchone()
                     self.assertEqual(row["repo"], "org/app")
                     self.assertIn("git revert --no-edit bad0000000001111", row["goal"])
+                finally:
+                    db.close()
+
+    def test_tier1_retries_review_unavailable_and_worker_salvages_completed_stdout(self):
+        import worker
+
+        # 1. Watchdog Tier-1 matches Chinese review_unavailable error and diagnosis.kind,
+        # while still refusing real review_failed findings or code tracebacks.
+        self.assertTrue(
+            cron_watchdog.is_transient_task_error(
+                "Codex独立审查尚未完成，候选提交已保留且未提交草稿PR，当前不具备安全推进条件。"
+            )
+        )
+        self.assertTrue(
+            cron_watchdog.is_transient_task_error(
+                "unknown localized hold message",
+                json.dumps({"diagnosis": {"kind": "review_unavailable"}}),
+            )
+        )
+        self.assertFalse(
+            cron_watchdog.is_transient_task_error(
+                "Codex 审查提出问题：real bug",
+                json.dumps({"diagnosis": {"kind": "review_failed"}}),
+            )
+        )
+        self.assertFalse(
+            cron_watchdog.is_transient_task_error(
+                "AttributeError: broken",
+                json.dumps({"diagnosis": {"kind": "review_unavailable"}}),
+            )
+        )
+
+        # 2. Worker salvages valid completed JSON agent_message emitted before TimeoutExpired
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout_file = Path(tmp) / "codex-review-1.stdout"
+            stdout_file.write_text(
+                "\n".join([
+                    json.dumps({"type": "item.started", "item": {"id": "1", "type": "reasoning"}}),
+                    json.dumps({
+                        "type": "item.completed",
+                        "item": {
+                            "id": "2",
+                            "type": "agent_message",
+                            "text": json.dumps({"findings": ["file.py:10 real bug"], "suggestions": ["minor style"]}),
+                        },
+                    }),
+                ]),
+                encoding="utf-8",
+            )
+            salvaged = worker._salvage_review_stdout(stdout_file)
+            self.assertEqual(salvaged, {"findings": ["file.py:10 real bug"], "suggestions": ["minor style"]})
+
+            bad_stdout = Path(tmp) / "incomplete.stdout"
+            bad_stdout.write_text('{"type":"item.started"}\n', encoding="utf-8")
+            self.assertIsNone(worker._salvage_review_stdout(bad_stdout))
+
+        # 3. Single-gate pre-PR review skips repos with auto-delivery labels enabled (both main & VM-repair paths)
+        with patch.object(worker.hub_config, "auto_deliver_labels", return_value=["deliver", "autofix"]):
+            self.assertTrue(worker.should_skip_pre_pr_review("org/demo-repo", False))
+        with patch.object(worker.hub_config, "auto_deliver_labels", return_value=[]):
+            self.assertFalse(worker.should_skip_pre_pr_review("org/no-delivery-repo", False))
+            self.assertTrue(worker.should_skip_pre_pr_review("org/no-delivery-repo", True))
+
+        # Guard: no remaining raw `if repo != REPO:` guards around review_candidate() in worker.py
+        worker_src = (ROOT / "hub" / "worker.py").read_text(encoding="utf-8")
+        self.assertNotIn("if repo != REPO:", worker_src)
+
+        # 4. Real run_queue() path: when review_unavailable has a candidate head and triage returns 'hold',
+        # run_queue() must still fall back to tasks.requeue() instead of hard-blocking.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(tasks, "ROOT", root), \
+                 patch.object(tasks, "REPOSITORIES", ("org/demo-repo",)), \
+                 patch.object(worker.tasks, "ROOT", root), \
+                 patch.object(worker.tasks, "REPOSITORIES", ("org/demo-repo",)), \
+                 patch.object(worker.telemetry, "step", return_value=None), \
+                 patch.object(worker, "record_failure", return_value=None), \
+                 patch.object(worker, "candidate_head", return_value="a" * 40), \
+                 patch.object(worker, "execute", side_effect=worker.claude_bridge.BridgeFailure("review_unavailable", "timeout")), \
+                 patch.object(worker.receipt_triage, "diagnose", return_value={"decision": "hold", "summary": "hold", "source": "triage"}):
+                db = tasks.connect()
+                try:
+                    now_ts = datetime.now(timezone.utc).isoformat()
+                    db.execute(
+                        "INSERT INTO tasks (id, title, goal, acceptance, priority, dependencies, kind, state, created, updated, result, error, attempts, repo, spec, not_before) "
+                        "VALUES ('dev-requeue-test', 't', 'g', 'a', 1, '[]', 'develop', 'ready', ?, ?, '{}', '', 0, 'org/demo-repo', '{}', NULL)",
+                        (now_ts, now_ts),
+                    )
+                    db.commit()
+                    worker.run_queue(db, develop_only=True)
+                    row = db.execute("SELECT state, result FROM tasks WHERE id='dev-requeue-test'").fetchone()
+                    self.assertEqual(row["state"], "ready")
+                    res = json.loads(row["result"] or "{}")
+                    self.assertIn("auto_resume", res)
+                    self.assertEqual(res["auto_resume"]["kind"], "review_unavailable")
                 finally:
                     db.close()
 
