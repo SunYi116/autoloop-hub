@@ -12,6 +12,7 @@ Hard privacy & quality invariants:
 """
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta, timezone
 import argparse
 import json
 from pathlib import Path
@@ -269,13 +270,286 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
     return {"counts": counts, "written": written, "bug_records": bug_records}
 
 
+CAREER_ROUTE_RE = re.compile(
+    r"(?:实习|求职|读博|offer|薪资|面试|职业|毕业|career|internship|research\s+lab)",
+    re.I,
+)
+RESOURCES_ROUTE_RE = re.compile(
+    r"(?:vpn|api|服务器|gpu|3090|5090|5060|5070|a100|tailscale|ssh|显卡|代理|算力|外设|设备|资源|endpoint)",
+    re.I,
+)
+PREFERENCES_ROUTE_RE = re.compile(
+    r"(?:ppt|组会|讲义|排版|ai味|汇报|画图|字体|口吻|风格|preference|审查|配色|模板)",
+    re.I,
+)
+DATE_ISO_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+DDL_EXPIRY_RE = re.compile(r"(?:闭卷|考试|DDL|截止|exam|deadline|考完即)", re.I)
+DONE_MARKER_RE = re.compile(r"(?:已考完|已完成|\[done\]|\[expired\])", re.I)
+AUTO_SECTION_HEADER = "## 自动更新动态"
+
+
+def _parse_iso_date(val: str) -> date | None:
+    try:
+        return datetime.strptime(val, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _today_date(today_str: str | None = None) -> date:
+    if today_str:
+        parsed = _parse_iso_date(str(today_str).strip())
+        if parsed is not None:
+            return parsed
+    return datetime.now(timezone.utc).date()
+
+
+def _quarter_for_date(d: date) -> str:
+    return f"{d.year}-Q{(d.month - 1) // 3 + 1}"
+
+
+def _classify_self_target(text: str) -> str:
+    if CAREER_ROUTE_RE.search(text):
+        return "career"
+    if RESOURCES_ROUTE_RE.search(text):
+        return "resources"
+    if PREFERENCES_ROUTE_RE.search(text):
+        return "preferences"
+    return "now"
+
+
+def _append_timeline_entries(brain_dir: Path, entries: list[str], *, today: date) -> Path | None:
+    clean_entries = [e.strip() for e in entries if e and e.strip()]
+    if not clean_entries:
+        return None
+    tl_dir = harvest_collector.mkdir_private(Path(brain_dir) / "self" / "timeline")
+    tl_path = tl_dir / f"{_quarter_for_date(today)}.md"
+    existing = tl_path.read_text(encoding="utf-8", errors="replace") if tl_path.is_file() else f"# Timeline {_quarter_for_date(today)}\n\n"
+    existing_lines = existing.splitlines()
+    added: list[str] = []
+    for item in clean_entries:
+        norm = item if item.startswith("- ") else f"- {item}"
+        if norm not in existing_lines and norm not in added:
+            added.append(norm)
+    if not added:
+        return tl_path
+    body = existing.rstrip() + "\n" + "\n".join(added) + "\n"
+    harvest_collector.write_private_text(tl_path, body)
+    return tl_path
+
+
+def _split_auto_section(text: str) -> tuple[str, list[str]]:
+    lines = text.splitlines()
+    idx = None
+    for i, ln in enumerate(lines):
+        if ln.strip() == AUTO_SECTION_HEADER:
+            idx = i
+            break
+    if idx is None:
+        return text.rstrip(), []
+    prefix = "\n".join(lines[:idx]).rstrip()
+    bullets: list[str] = []
+    for ln in lines[idx + 1 :]:
+        s = ln.strip()
+        if s.startswith("- "):
+            bullets.append(s)
+    return prefix, bullets
+
+
+def _join_auto_section(prefix: str, bullets: list[str]) -> str:
+    if not bullets:
+        return prefix.rstrip() + "\n"
+    return prefix.rstrip() + f"\n\n{AUTO_SECTION_HEADER}\n" + "\n".join(bullets) + "\n"
+
+
+def update_self_note(
+    brain_dir: Path,
+    text: str,
+    *,
+    target: str = "auto",
+    today_str: str | None = None,
+    source: str = "live",
+    max_auto_bullets: int = 8,
+) -> dict:
+    """Real-time or nightly append/update of one personal fact into `brain/self/` or `brain/preferences/`."""
+    bdir = harvest_collector.mkdir_private(Path(brain_dir))
+    ensure_self_scaffold(bdir)
+    today = _today_date(today_str)
+    dstr = today.isoformat()
+    clean_text = " ".join(harvest_collector.sanitize_private_text(str(text or "")).split()).strip()[:260]
+    if not clean_text:
+        return {"ok": False, "reason": "empty_text", "updated": False}
+    if BUG_TRACEBACK_RE.search(clean_text):
+        return {"ok": False, "reason": "bug_traceback_routed_to_code_not_memory", "updated": False}
+
+    norm_target = str(target or "auto").strip().lower()
+    if norm_target == "auto":
+        norm_target = _classify_self_target(clean_text)
+    target_map = {
+        "now": bdir / "self" / "now.md",
+        "career": bdir / "self" / "career.md",
+        "resources": bdir / "self" / "resources.md",
+        "identity": bdir / "self" / "identity.md",
+        "preferences": bdir / "preferences" / "communication-and-craft.md",
+    }
+    if norm_target not in target_map:
+        raise ValueError(f"unsupported self note target: {norm_target}")
+
+    fp = target_map[norm_target]
+    if not fp.is_file():
+        headers = {
+            "career": "# Career · 实习与职业规划\n",
+            "resources": "# Resources · 设备、算力与接入清单\n",
+            "preferences": "# Communication & Craft · 表达与偏好\n",
+        }
+        harvest_collector.write_private_text(fp, headers.get(norm_target, f"# {norm_target.title()}\n"))
+
+    raw = fp.read_text(encoding="utf-8", errors="replace")
+    prefix, bullets = _split_auto_section(raw)
+    # Deduplicate ignoring date prefix so repeated mentions do not bloat the file.
+    normalized_existing = {re.sub(r"^-\s*`?20\d{2}-\d{2}-\d{2}`?\s*[:：]?\s*", "", b).strip().lower() for b in bullets}
+    if clean_text.lower() in normalized_existing or clean_text.lower() in prefix.lower():
+        return {"ok": True, "target": norm_target, "file": fp.relative_to(bdir).as_posix(), "updated": False, "reason": "duplicate"}
+
+    entry = f"- `{dstr}` {clean_text}"
+    bullets.append(entry)
+    rolled: list[str] = []
+    if len(bullets) > max(1, int(max_auto_bullets)):
+        overflow = len(bullets) - max(1, int(max_auto_bullets))
+        rolled = bullets[:overflow]
+        bullets = bullets[overflow:]
+        if norm_target == "now":
+            _append_timeline_entries(bdir, [f"{r}（自动滚入归档）" for r in rolled], today=today)
+
+    harvest_collector.write_private_text(fp, _join_auto_section(prefix, bullets))
+    idx = brain_index.rebuild_brain_index(bdir)
+    return {
+        "ok": True,
+        "target": norm_target,
+        "source": source,
+        "file": fp.relative_to(bdir).as_posix(),
+        "updated": True,
+        "rolled_to_timeline": len(rolled),
+        "index_notes": idx.get("note_count", 0),
+    }
+
+
+def prune_expired_now_items(brain_dir: Path, *, today_str: str | None = None, auto_ttl_days: int = 14) -> dict:
+    """Move expired DDL/completed bullets and stale (>14d) auto-updates from `now.md` into `timeline/YYYY-QX.md`."""
+    bdir = Path(brain_dir)
+    now_path = bdir / "self" / "now.md"
+    if not now_path.is_file():
+        return {"archived": [], "changed": False}
+
+    today = _today_date(today_str)
+    cutoff = today - timedelta(days=max(1, int(auto_ttl_days)))
+    raw = now_path.read_text(encoding="utf-8", errors="replace")
+    prefix, auto_bullets = _split_auto_section(raw)
+
+    kept_prefix_lines: list[str] = []
+    archived: list[str] = []
+    for ln in prefix.splitlines():
+        stripped = ln.strip()
+        is_bullet = stripped.startswith("- ")
+        if is_bullet:
+            dates = [d for d in (_parse_iso_date(m) for m in DATE_ISO_RE.findall(stripped)) if d is not None]
+            has_expired_ddl = bool(dates and max(dates) < today and DDL_EXPIRY_RE.search(stripped))
+            has_done = bool(DONE_MARKER_RE.search(stripped))
+            if has_expired_ddl or has_done:
+                archived.append(f"`{today.isoformat()}` [已过期/完成归档] {stripped[2:].strip()}")
+                continue
+        kept_prefix_lines.append(ln)
+
+    kept_auto: list[str] = []
+    for b in auto_bullets:
+        m = DATE_ISO_RE.search(b)
+        b_date = _parse_iso_date(m.group(1)) if m else None
+        if (b_date is not None and b_date < cutoff) or DONE_MARKER_RE.search(b):
+            archived.append(f"{b[2:].strip()}（自动滚入归档）")
+            continue
+        kept_auto.append(b)
+
+    if not archived:
+        return {"archived": [], "changed": False}
+
+    _append_timeline_entries(bdir, archived, today=today)
+    harvest_collector.write_private_text(now_path, _join_auto_section("\n".join(kept_prefix_lines), kept_auto))
+    brain_index.rebuild_brain_index(bdir)
+    return {"archived": archived, "changed": True}
+
+
+def auto_refresh_self_files(
+    brain_dir: Path,
+    *,
+    today_str: str | None = None,
+    max_candidates: int = 20,
+    auto_ttl_days: int = 14,
+) -> dict:
+    """Idempotently fold `inbox-candidates/*.md` into `brain/self/*` & `preferences/`, prune expired `now.md` items, and archive processed candidates."""
+    bdir = harvest_collector.mkdir_private(Path(brain_dir))
+    ensure_self_scaffold(bdir)
+    pruned = prune_expired_now_items(bdir, today_str=today_str, auto_ttl_days=auto_ttl_days)
+
+    cand_dir = bdir / "inbox-candidates"
+    arch_dir = harvest_collector.mkdir_private(bdir / "archive" / "candidates")
+    applied: list[dict] = []
+    archived_files: list[str] = []
+    updated_files: set[str] = set()
+    if pruned.get("changed"):
+        updated_files.add("self/now.md")
+
+    if cand_dir.is_dir():
+        cand_files = [p for p in sorted(cand_dir.glob("*.md")) if not p.name.startswith(".") and not p.is_symlink()]
+        for fp in cand_files[: max(1, int(max_candidates))]:
+            try:
+                raw = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            snippets: list[str] = []
+            for ln in raw.splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#") or s.startswith("- Date:") or s.startswith("- Domain:") or s.startswith("- Context:"):
+                    continue
+                if s.startswith("> "):
+                    snippets.append(s[2:].strip())
+                elif s.startswith("- "):
+                    snippets.append(s[2:].strip())
+            for item in snippets[:3]:
+                res = update_self_note(bdir, item, target="auto", today_str=today_str, source=f"candidate:{fp.stem}")
+                if res.get("updated"):
+                    applied.append({"candidate": fp.name, "target": res["target"], "file": res["file"]})
+                    updated_files.add(res["file"])
+            dst = arch_dir / fp.name
+            if dst.exists():
+                dst = arch_dir / f"{fp.stem}-{int(time.time())}.md"
+            fp.replace(dst)
+            archived_files.append(dst.relative_to(bdir).as_posix())
+
+    idx = brain_index.rebuild_brain_index(bdir)
+    return {
+        "ok": True,
+        "pruned_count": len(pruned.get("archived") or []),
+        "applied_count": len(applied),
+        "updated_files": sorted(updated_files),
+        "archived_candidates": archived_files,
+        "index_notes": idx.get("note_count", 0),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Living personal profile scaffold, 4-way triage & Mirror Coach brief builder.")
+    ap = argparse.ArgumentParser(description="Living personal profile scaffold, live note update, auto-refresh, 4-way triage & Mirror Coach.")
     ap.add_argument("--brain-dir", required=True, help="Private brain directory")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="Idempotently scaffold brain/self/{identity.md, now.md, timeline/}")
     p_load = sub.add_parser("load", help="Preview loaded context for friend or engineering mode")
     p_load.add_argument("--mode", default="friend", choices=("friend", "engineering"))
+    p_note = sub.add_parser("note", help="Real-time append/update one personal fact into brain/self or preferences")
+    p_note.add_argument("--text", required=True, help="Fact or preference to record")
+    p_note.add_argument("--target", default="auto", choices=("auto", "now", "career", "resources", "preferences", "identity"))
+    p_note.add_argument("--today", default="", help="Optional override date YYYY-MM-DD")
+    p_note.add_argument("--sync", action="store_true", help="Commit and push private brain vault via brain_sync")
+    p_ref = sub.add_parser("refresh", help="Auto-fold inbox-candidates and prune expired now.md items")
+    p_ref.add_argument("--today", default="", help="Optional override date YYYY-MM-DD")
+    p_ref.add_argument("--sync", action="store_true", help="Commit and push private brain vault via brain_sync")
     p_tri = sub.add_parser("triage", help="Run 4-way Section 3.0 triage on harvest JSONL buffers")
     p_tri.add_argument("--harvest-dir", required=True, help="Private harvest directory")
     p_tri.add_argument("--state", default="", help="Optional triage state JSON path")
@@ -290,6 +564,32 @@ def main(argv: list[str] | None = None) -> int:
         res = ensure_self_scaffold(bdir)
     elif args.cmd == "load":
         res = load_self_context(bdir, mode=args.mode)
+    elif args.cmd == "note":
+        res = update_self_note(bdir, args.text, target=args.target, today_str=(args.today or None), source="cli-note")
+        if args.sync and res.get("updated"):
+            import brain_sync  # noqa: E402
+            import hub_config  # noqa: E402
+
+            scfg = hub_config.brain_sync_config()
+            res["brain_sync"] = brain_sync.sync_vault(
+                bdir,
+                remote=str(scfg.get("remote") or "origin"),
+                branch=str(scfg.get("branch") or "main"),
+                push=True,
+            )
+    elif args.cmd == "refresh":
+        res = auto_refresh_self_files(bdir, today_str=(args.today or None))
+        if args.sync:
+            import brain_sync  # noqa: E402
+            import hub_config  # noqa: E402
+
+            scfg = hub_config.brain_sync_config()
+            res["brain_sync"] = brain_sync.sync_vault(
+                bdir,
+                remote=str(scfg.get("remote") or "origin"),
+                branch=str(scfg.get("branch") or "main"),
+                push=True,
+            )
     elif args.cmd == "triage":
         spath = Path(args.state).expanduser().resolve() if args.state else (bdir / ".triage_state.json")
         res = run_harvest_triage(Path(args.harvest_dir).expanduser().resolve(), bdir, state_path=spath)

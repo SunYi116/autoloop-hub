@@ -131,16 +131,42 @@ def _extract_text_field(val) -> str:
     return ""
 
 
+_AGY_USER_REQ_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.S)
+_AGY_META_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.S)
+_CODEX_PREAMBLE_MARKERS = (
+    "<environment_context>",
+    "# AGENTS.md instructions",
+    "<permissions instructions>",
+)
+
+
+def _extract_agy_user_request(obj: dict) -> str:
+    """Extract real user prompt text from AGY transcript JSON entries wrapping `<USER_REQUEST>`."""
+    try:
+        raw_blob = json.dumps(obj, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return ""
+    if "<USER_REQUEST>" not in raw_blob:
+        return ""
+    parts: list[str] = []
+    for m in _AGY_USER_REQ_RE.findall(raw_blob):
+        cleaned = _AGY_META_RE.sub("", m.replace("\\n", " ").replace('\\"', '"')).strip()
+        if cleaned:
+            parts.append(cleaned)
+    return " | ".join(parts)
+
+
 def _parse_jsonl_transcript(path: Path, source: str, *, max_turns: int = 12) -> dict | None:
     """Parse AGY / Codex / Claude JSONL session into a compact sanitized summary (drops bulky tool output)."""
     turns: list[dict] = []
+    seen_texts: set[str] = set()
     user_turns = 0
     friction_hits = 0
     try:
         raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return None
-    for line in raw_lines[:400]:
+    for line in raw_lines[:600]:
         line = line.strip()
         if not line:
             continue
@@ -150,31 +176,63 @@ def _parse_jsonl_transcript(path: Path, source: str, *, max_turns: int = 12) -> 
             continue
         if not isinstance(obj, dict):
             continue
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        payload_type = str(payload.get("type") or "").strip().lower()
+
         # Normalize role across AGY, Codex rollout, and Claude project JSONL schemas
         role = str(
             obj.get("role")
-            or (obj.get("message") or {}).get("role")
-            or (obj.get("payload") or {}).get("role")
+            or message.get("role")
+            or payload.get("role")
+            or payload_type
             or obj.get("type")
             or ""
         ).strip().lower()
+
+        raw_text = ""
+        norm_role = ""
         if role in ("tool", "tool_result", "function_call", "function_call_output", "system"):
             continue
-        if role in ("human", "user", "user_message"):
+        if role in ("human", "user", "user_message", "user_input"):
             norm_role = "user"
+            raw_text = (
+                _extract_text_field(payload.get("message"))
+                or _extract_text_field(obj.get("content"))
+                or _extract_text_field(message.get("content"))
+                or _extract_text_field(payload.get("content"))
+                or _extract_text_field(obj.get("user_input"))
+                or _extract_text_field(obj.get("text"))
+            ).strip()
         elif role in ("assistant", "model", "agent_message"):
             norm_role = "assistant"
+            raw_text = (
+                _extract_text_field(payload.get("message"))
+                or _extract_text_field(obj.get("content"))
+                or _extract_text_field(message.get("content"))
+                or _extract_text_field(payload.get("content"))
+                or _extract_text_field(obj.get("text"))
+            ).strip()
+        elif source == "agy":
+            agy_req = _extract_agy_user_request(obj)
+            if agy_req:
+                norm_role = "user"
+                raw_text = agy_req
+            else:
+                continue
         else:
             continue
-        raw_text = (
-            _extract_text_field(obj.get("content"))
-            or _extract_text_field((obj.get("message") or {}).get("content"))
-            or _extract_text_field((obj.get("payload") or {}).get("content"))
-            or _extract_text_field(obj.get("text"))
-        ).strip()
+
         if not raw_text:
             continue
+        if any(marker in raw_text for marker in _CODEX_PREAMBLE_MARKERS):
+            continue
+        raw_text = _AGY_META_RE.sub("", raw_text)
+        raw_text = raw_text.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "")
         clean_text = sanitize_private_text(" ".join(raw_text.split()))[:360]
+        if not clean_text or clean_text in seen_texts:
+            continue
+        seen_texts.add(clean_text)
         if norm_role == "user":
             user_turns += 1
             if FRICTION_RE.search(clean_text):
@@ -483,8 +541,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--claude-dir", default="", help="Optional Claude projects root")
     ap.add_argument("--host-tag", default="hub", help="Short host tag for conflict-free filenames")
     ap.add_argument("--retention-days", type=int, default=DEFAULT_RETENTION_DAYS)
-    ap.add_argument("--brain-dir", default="", help="Optional private brain dir to run 4-way triage & Mirror Coach")
+    ap.add_argument("--brain-dir", default="", help="Optional private brain dir to run 4-way triage, auto-refresh & Mirror Coach")
     ap.add_argument("--run-triage", action="store_true", help="Run 4-way nightly triage on harvested records")
+    ap.add_argument("--auto-refresh", action="store_true", help="Fold inbox-candidates into brain/self & preferences and prune expired now.md items")
+    ap.add_argument("--sync-brain", action="store_true", help="Commit & push updated private brain vault via brain_sync (enables Git rollback)")
     ap.add_argument("--coach-cadence", default="", choices=("", "daily", "weekly", "quarterly"), help="Optionally emit Mirror Coach brief")
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args(argv)
@@ -507,15 +567,27 @@ def main(argv: list[str] | None = None) -> int:
     rotated = rotate_harvest(hdir, retention_days=args.retention_days)
     payload: dict = {"local": local_res, "exports": exp_res, "rotated_count": len(rotated)}
 
-    if args.brain_dir and (args.run_triage or args.coach_cadence):
+    if args.brain_dir and (args.run_triage or args.auto_refresh or args.coach_cadence or args.sync_brain):
         import self_profile  # noqa: E402
 
         bdir = Path(args.brain_dir).expanduser().resolve()
         if args.run_triage:
             payload["triage"] = self_profile.run_harvest_triage(hdir, bdir, state_path=spath.with_name("triage_state.json"))
+        if args.auto_refresh:
+            payload["auto_refresh"] = self_profile.auto_refresh_self_files(bdir)
         if args.coach_cadence:
             anchors = extract_high_friction_anchors(hdir, max_items=6)
             payload["mirror_coach"] = self_profile.build_mirror_coach_brief(bdir, anchors, cadence=args.coach_cadence)
+        if args.sync_brain:
+            import brain_sync  # noqa: E402
+
+            sync_cfg = hub_config.brain_sync_config()
+            payload["brain_sync"] = brain_sync.sync_vault(
+                bdir,
+                remote=str(sync_cfg.get("remote") or "origin"),
+                branch=str(sync_cfg.get("branch") or "main"),
+                push=True,
+            )
 
     if args.as_json:
         text = json.dumps(payload, ensure_ascii=False, indent=2)

@@ -36,10 +36,11 @@ import hub_config  # noqa: E402
 import memory_funnel  # noqa: E402
 import ops_inbox  # noqa: E402
 import scheduler_worker  # noqa: E402
+import self_profile  # noqa: E402
 import tasks  # noqa: E402
 
 ROOT = hub_config.ROOT
-ALLOWED_CHAT_ACTIONS = frozenset({"intake_todo", "enqueue_routine", "capture_preference", "batch_reply"})
+ALLOWED_CHAT_ACTIONS = frozenset({"intake_todo", "enqueue_routine", "capture_preference", "update_self_note", "batch_reply"})
 TEXT_PREVIEW_EXTS = frozenset({".md", ".txt", ".json", ".csv", ".tsv", ".py", ".yaml", ".yml", ".log"})
 _BATCH_ALL_RE = re.compile(r"^\s*(?:全按推荐|全部推荐|全选推荐|all\s+recommended|ok\s+all)\s*$", re.I)
 _BATCH_ITEM_RE = re.compile(r"(\d+)\s*[:：\-]?\s*([ABCabc]|跳过|skip)", re.I)
@@ -452,7 +453,26 @@ def handle_inbound_event(
                     fb,
                     source_context="feishu-chat",
                 )
-                executed.append({"action": "capture_preference", "digest": c["digest"]})
+                live_res = self_profile.update_self_note(
+                    root / "brain",
+                    fb,
+                    target="auto",
+                    source="feishu-chat",
+                )
+                executed.append({"action": "capture_preference", "digest": c["digest"], "self_file": live_res.get("file", "")})
+        elif aname == "update_self_note":
+            note_text = str(act.get("text") or act.get("note") or "").strip()
+            raw_target = str(act.get("target") or "auto").strip().lower()
+            # Guardrail: chat auto-updates never silently overwrite core identity.md.
+            safe_target = raw_target if raw_target in ("auto", "now", "career", "resources", "preferences") else "auto"
+            if note_text:
+                live_res = self_profile.update_self_note(
+                    root / "brain",
+                    note_text,
+                    target=safe_target,
+                    source="feishu-chat",
+                )
+                executed.append({"action": "update_self_note", "updated": live_res.get("updated", False), "file": live_res.get("file", "")})
 
     session["turns"].append({"role": "user", "content": user_text})
     session["turns"].append({"role": "assistant", "content": reply_text})

@@ -100,7 +100,7 @@ def _run_git(argv: list[str], cwd: Path, runner=None) -> subprocess.CompletedPro
         return runner(argv, cwd)
     git_bin = hub_config.resolve_cmd("git")
     return subprocess.run(
-        [git_bin, *argv],
+        [git_bin, "-c", "core.quotepath=false", *argv],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -152,7 +152,7 @@ def sync_vault(
         }
 
     if git_present and push:
-        r_st = _run_git(["status", "--porcelain"], vault_dir, runner=runner)
+        r_st = _run_git(["status", "--porcelain", "-uall"], vault_dir, runner=runner)
         if r_st.returncode != 0:
             warnings.append(f"git_status_failed: {(r_st.stderr or r_st.stdout).strip()[:180]}")
         else:

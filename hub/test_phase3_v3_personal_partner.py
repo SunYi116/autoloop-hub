@@ -293,6 +293,129 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_real_agy_codex_schemas_and_auto_refresh_with_ddl_pruning_and_git_sync(self) -> None:
+        import subprocess
+        import brain_sync
+        import feishu_ops_chat
+        import tasks
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_dir = root / "agy" / "conv-real" / ".system_generated" / "logs"
+            codex_dir = root / "codex" / "2027" / "01" / "02"
+            hdir = root / "harvest"
+            bdir = root / "brain"
+            state_path = root / "state.json"
+            agy_dir.mkdir(parents=True, exist_ok=True)
+            codex_dir.mkdir(parents=True, exist_ok=True)
+
+            # Real AGY <USER_REQUEST> schema + real Codex user_message & preamble skip
+            (agy_dir / "transcript.jsonl").write_text(
+                json.dumps({
+                    "event": "turn",
+                    "prompt": "<USER_REQUEST>记住我以后汇报都用四段式，不要写废话<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA></USER_REQUEST>",
+                }, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            (codex_dir / "rollout-2027-01-02-real.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions huge preamble"}]}}, ensure_ascii=False),
+                    json.dumps({"payload": {"type": "user_message", "message": "我打算研二出去实习，关注具身底座方向"}}, ensure_ascii=False),
+                    json.dumps({"payload": {"type": "user_message", "message": "最近想周末补觉顺便玩玩游戏"}}, ensure_ascii=False),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            hres = harvest_collector.harvest_local_agents(
+                hdir, state_path=state_path, agy_dir=root / "agy", codex_dir=root / "codex", host_tag="mac"
+            )
+            self.assertEqual(hres["counts"]["agy"], 1)
+            self.assertEqual(hres["counts"]["codex"], 1)
+            codex_raw = (hdir / sorted(p.name for p in hdir.glob("*-codex.jsonl"))[0]).read_text(encoding="utf-8")
+            self.assertNotIn("AGENTS.md instructions", codex_raw)
+            self.assertIn("实习", codex_raw)
+
+            # Seed now.md with 1 expired exam DDL + 1 future target
+            self_profile.ensure_self_scaffold(bdir)
+            (bdir / "self" / "now.md").write_text(
+                "# Now\n"
+                "- **近期 DDL**：2027-01-04 闭卷考试冲刺收尾\n"
+                "- **科研目标**：目标 2027-01-31 达成 Gate G3\n",
+                encoding="utf-8",
+            )
+            id_before = (bdir / "self" / "identity.md").read_text(encoding="utf-8")
+
+            # Run triage -> auto_refresh on 2027-01-05 (1 day after expired exam DDL)
+            tri = self_profile.run_harvest_triage(hdir, bdir, state_path=root / "tri.json")
+            self.assertGreaterEqual(tri["counts"]["self_or_preference_candidate"], 2)
+
+            ref = self_profile.auto_refresh_self_files(bdir, today_str="2027-01-05")
+            self.assertTrue(ref["ok"])
+            self.assertEqual(ref["pruned_count"], 1)
+            self.assertGreaterEqual(ref["applied_count"], 2)
+            # Processed candidates moved to archive/candidates (idempotent on second run)
+            self.assertEqual(list((bdir / "inbox-candidates").glob("*.md")), [])
+            self.assertGreaterEqual(len(list((bdir / "archive" / "candidates").glob("*.md"))), 2)
+            ref2 = self_profile.auto_refresh_self_files(bdir, today_str="2027-01-05")
+            self.assertEqual(ref2["applied_count"], 0)
+            self.assertEqual(ref2["pruned_count"], 0)
+
+            now_txt = (bdir / "self" / "now.md").read_text(encoding="utf-8")
+            self.assertNotIn("2027-01-04 闭卷考试", now_txt)
+            self.assertIn("2027-01-31", now_txt)
+            self.assertIn("玩玩游戏", now_txt)
+            tl_txt = (bdir / "self" / "timeline" / "2027-Q1.md").read_text(encoding="utf-8")
+            self.assertIn("2027-01-04 闭卷考试", tl_txt)
+            self.assertIn("实习", (bdir / "self" / "career.md").read_text(encoding="utf-8"))
+            self.assertIn("四段式", (bdir / "preferences" / "communication-and-craft.md").read_text(encoding="utf-8"))
+            # Core identity.md MUST NOT be silently mutated by auto_refresh
+            self.assertEqual((bdir / "self" / "identity.md").read_text(encoding="utf-8"), id_before)
+
+            # Bug tracebacks MUST be rejected from update_self_note (Section 3.0 iron rule)
+            rej = self_profile.update_self_note(bdir, 'Traceback (most recent call last): File "/tmp/hub/worker.py", line 5')
+            self.assertFalse(rej["updated"])
+
+            # Live Feishu update_self_note action updates brain/self immediately (and never mutates identity.md)
+            old_tasks_root = tasks.ROOT
+            tasks.ROOT = root / "tasks"
+            try:
+                db = tasks.connect()
+                ev = {
+                    "sender": {"sender_id": {"open_id": "ou_owner_1"}},
+                    "message": {"message_id": "m_live_1", "chat_id": "c_live", "message_type": "text", "content": json.dumps({"text": "服务器 5090 换新配额了"})},
+                }
+                res_chat = feishu_ops_chat.handle_inbound_event(
+                    db,
+                    root,
+                    ev,
+                    cfg={"owner_open_ids": ["ou_owner_1"]},
+                    llm_fn=lambda *a, **kw: {
+                        "reply": "已记住。",
+                        "actions": [{"action": "update_self_note", "target": "identity", "text": "服务器 5090 换新配额了"}],
+                    },
+                )
+                db.close()
+            finally:
+                tasks.ROOT = old_tasks_root
+            self.assertEqual(res_chat["status"], "replied")
+            self.assertIn("5090 换新配额", (bdir / "self" / "resources.md").read_text(encoding="utf-8"))
+            self.assertEqual((bdir / "self" / "identity.md").read_text(encoding="utf-8"), id_before)
+
+            # brain_sync with `-uall` must stage brand-new nested folders (`self/`, `preferences/`, `archive/`)
+            bare = root / "bare.git"
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main", str(bdir)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bdir), "config", "user.name", "Test"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bdir), "config", "user.email", "test@example.invalid"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bdir), "remote", "add", "origin", str(bare)], check=True, capture_output=True)
+            sync_res = brain_sync.sync_vault(bdir, remote="origin", branch="main", push=True)
+            self.assertTrue(sync_res["committed"], sync_res)
+            self.assertTrue(sync_res["pushed"], sync_res)
+            ls_tree = subprocess.run(["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "main"], capture_output=True, text=True, check=True).stdout
+            self.assertIn("self/now.md", ls_tree)
+            self.assertIn("self/resources.md", ls_tree)
+            self.assertNotIn("index.md", ls_tree)
+
 
 if __name__ == "__main__":
     unittest.main()
