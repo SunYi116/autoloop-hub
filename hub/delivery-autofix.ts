@@ -57,7 +57,7 @@ function askGeminiArbiter(number: number, prTitle: string, head: string, items: 
     `提交：${head.slice(0, 12)}`,
     listText || "（见 PR 正文 Codex 审查记录）",
     "",
-    "请严格判断这些残留意见是否属于必须继续修复的真实阻断缺陷（数据泄漏、崩溃、口径错误、违反安全/红线合同），还是可以放行合并的边缘细节/吹毛求疵。",
+    "请严格判断这些残留意见是否属于必须继续修复的真实阻断缺陷（有确定性代码路径或测试证实的数据泄漏、崩溃、口径错误、违反安全/红线合同），还是缺乏确定性触发证据的纯静态猜测/边缘细节/吹毛求疵（如标有 [未实跑推断] 或需极端多条件凑齐的假设，应倾向 OVERRIDE_OK）。",
     "请按标准 JSON 报告格式返回，report 第 1 行必须严格为 VERDICT: OVERRIDE_OK 或 VERDICT: MUST_FIX，第 2 行起用不超过 100 字中文说明理由。",
   ].join("\n");
   const py = [

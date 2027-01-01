@@ -1,12 +1,24 @@
 #!/usr/bin/env python3
-"""周日自动 neat-freak 零 Token 巡检：检查三端规则同步、共享记忆时效、临时备份残留；仅异常发告警。"""
-import json
-import subprocess
-import time
-from pathlib import Path
+"""周日自动 neat-freak 零 Token 巡检：检查三端规则同步、共享记忆时效/失效路径预筛、临时备份残留；仅异常发告警。"""
+from __future__ import annotations
 
-ROOT = Path.home() / ".agent-autoloop"
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+ROOT = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (Path.home() / ".agent-autoloop"))
 LOG_FILE = ROOT / "logs" / "neat-freak-check.jsonl"
+# Meditate early-exit gate (inspired by poteto/brainmaxxing): skip low-noise drift summaries unless >= 3 actionable items.
+MEDITATE_MIN_FINDINGS = 3
+REPO_PATH_REF_RE = re.compile(
+    r"`((?:hub|scripts|memory|collab|configs|docs|src|bench|tests|ops|skills)/[A-Za-z0-9._/-]+\.(?:py|ts|js|json|md|sh|yml|yaml))`"
+)
+BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*+]\s+|\d+\.\s+)")
 
 
 def _should_run_post_merge() -> bool:
@@ -23,10 +35,115 @@ def _should_run_post_merge() -> bool:
     return (cnt % 3) == 0
 
 
-def main():
-    import sys as _sys
-    if "--post-merge" in _sys.argv and not _should_run_post_merge():
-        return
+def audit_memory_sources(sm_dir: Path, repo_roots: list[Path] | None = None) -> list[dict]:
+    """Zero-token pre-audit of shared-memory markdown files (integrity, bloat, duplicate bullets, stale repo paths)."""
+    findings: list[dict] = []
+    if not sm_dir.is_dir():
+        return findings
+    valid_roots = [p for p in (repo_roots or []) if p.is_dir()]
+    for md in sorted(sm_dir.glob("*.md")):
+        try:
+            raw = md.read_bytes()
+        except OSError as exc:
+            findings.append({"kind": "read_error", "severity": "critical", "file": md.name, "detail": f"无法读取共享记忆文件 {md.name}: {exc}"})
+            continue
+        if len(raw.strip()) == 0:
+            findings.append({"kind": "empty_file", "severity": "critical", "file": md.name, "detail": f"共享记忆文件为空（0 字节）：{md.name}，请立即从备份恢复"})
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            findings.append({"kind": "encoding_error", "severity": "critical", "file": md.name, "detail": f"共享记忆文件编码损坏：{md.name}"})
+            continue
+
+        lines = text.splitlines()
+        non_empty = [ln for ln in lines if ln.strip()]
+        if md.name == "profile.md" and len(non_empty) > 40:
+            findings.append({
+                "kind": "bloat",
+                "severity": "actionable",
+                "file": md.name,
+                "detail": f"profile.md 已达 {len(non_empty)} 行（超过 40 行建议上限），建议蒸馏合并",
+            })
+
+        seen_bullets: set[str] = set()
+        for ln in non_empty:
+            if not BULLET_PREFIX_RE.match(ln):
+                continue
+            norm = " ".join(BULLET_PREFIX_RE.sub("", ln).split()).lower()
+            if len(norm) < 12:
+                continue
+            if norm in seen_bullets:
+                findings.append({
+                    "kind": "duplicate_bullet",
+                    "severity": "actionable",
+                    "file": md.name,
+                    "detail": f"{md.name} 存在重复条目：{norm[:70]}",
+                })
+            else:
+                seen_bullets.add(norm)
+
+        if valid_roots:
+            seen_refs: set[str] = set()
+            for match in REPO_PATH_REF_RE.finditer(text):
+                rel_ref = match.group(1)
+                if rel_ref in seen_refs:
+                    continue
+                seen_refs.add(rel_ref)
+                if not any((repo_root / rel_ref).exists() for repo_root in valid_roots):
+                    findings.append({
+                        "kind": "stale_path",
+                        "severity": "actionable",
+                        "file": md.name,
+                        "detail": f"{md.name} 引用了已不存在的仓库路径：`{rel_ref}`",
+                    })
+    return findings
+
+
+def _discover_verify_repos(root: Path) -> list[Path]:
+    verify_dir = root / "verify-repo"
+    if not verify_dir.is_dir():
+        return []
+    return sorted(p for p in verify_dir.iterdir() if p.is_dir() and (p / ".git").exists())
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Zero-token neat-freak & meditate memory pre-audit check.")
+    ap.add_argument("--post-merge", action="store_true", help="Run only every 3rd merged PR")
+    ap.add_argument("--audit-memory", action="store_true", help="Run standalone memory source audit and exit")
+    ap.add_argument("--repo-root", action="append", default=[], help="Optional repository root(s) for stale-path verification")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON for --audit-memory")
+    args = ap.parse_args(argv)
+
+    if args.audit_memory:
+        roots = [Path(p) for p in args.repo_root] if args.repo_root else _discover_verify_repos(ROOT)
+        findings = audit_memory_sources(ROOT / "shared-memory" / "source", roots)
+        actionable = [f for f in findings if f["severity"] == "actionable"]
+        critical = [f for f in findings if f["severity"] == "critical"]
+        payload = {
+            "ok": len(critical) == 0 and len(actionable) < MEDITATE_MIN_FINDINGS,
+            "meditate_recommended": len(actionable) >= MEDITATE_MIN_FINDINGS,
+            "meditate_threshold": MEDITATE_MIN_FINDINGS,
+            "critical_count": len(critical),
+            "actionable_count": len(actionable),
+            "findings": findings,
+        }
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            if not findings:
+                print("[memory_audit] CLEAN (0 findings)")
+            else:
+                print(
+                    f"[memory_audit] critical={len(critical)} actionable={len(actionable)} "
+                    f"(meditate_threshold={MEDITATE_MIN_FINDINGS}, recommend={payload['meditate_recommended']})"
+                )
+                for item in findings:
+                    print(f"  - [{item['severity']}/{item['kind']}] {item['detail']}")
+        return 0 if payload["ok"] else 1
+
+    if args.post_merge and not _should_run_post_merge():
+        return 0
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     issues = []
 
@@ -46,13 +163,14 @@ def main():
 
     # 3. Check stale *.bak-* files older than 14 days in bin/
     old_baks = []
-    for p in (ROOT / "bin").glob("*.bak-*"):
-        if (time.time() - p.stat().st_mtime) / 86400.0 > 14:
-            old_baks.append(p.name)
+    if (ROOT / "bin").is_dir():
+        for p in (ROOT / "bin").glob("*.bak-*"):
+            if (time.time() - p.stat().st_mtime) / 86400.0 > 14:
+                old_baks.append(p.name)
     if old_baks:
         issues.append(f"bin/ 存在超过 14 天的历史备份文件：{', '.join(old_baks[:5])}")
 
-    # 4. Check blocked tasks stuck > 24h in tasks.db
+    # 4. Check blocked tasks stuck in tasks.db
     db_path = ROOT / "tasks" / "tasks.db"
     if db_path.exists():
         import sqlite3
@@ -62,18 +180,27 @@ def main():
         if blocked:
             issues.append(f"tasks.db 存在 {len(blocked)} 条 blocked 任务：{', '.join(r[0] for r in blocked[:5])}")
 
-    # 5. Check profile.md size (keep concise <= 40 non-empty lines)
-    prof_path = ROOT / "shared-memory" / "source" / "profile.md"
-    if prof_path.exists():
-        non_empty = [ln for ln in prof_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if len(non_empty) > 40:
-            issues.append(f"profile.md 已达 {len(non_empty)} 行（超过 40 行建议上限），建议蒸馏合并")
+    # 5. Zero-token meditate pre-audit of shared-memory source files
+    repo_roots = [Path(p) for p in args.repo_root] if args.repo_root else _discover_verify_repos(ROOT)
+    mem_findings = audit_memory_sources(ROOT / "shared-memory" / "source", repo_roots)
+    for item in mem_findings:
+        if item["severity"] == "critical" or item["kind"] == "bloat":
+            issues.append(item["detail"])
+    non_bloat_actionable = [f for f in mem_findings if f["severity"] == "actionable" and f["kind"] != "bloat"]
+    if len(non_bloat_actionable) >= MEDITATE_MIN_FINDINGS:
+        sample = "；".join(f["detail"] for f in non_bloat_actionable[:3])
+        issues.append(f"记忆预审发现 {len(non_bloat_actionable)} 条过时/重复漂移（达 meditate 蒸馏阈值 {MEDITATE_MIN_FINDINGS}）：{sample}")
 
-    # 6. Auto-enqueue weekly README.md docs-sync task if >= 3 new commits since last sync
+    # 6. Check stale placeholder model refs in routing_policy.json
+    pol_p = ROOT / "routing_policy.json"
+    if pol_p.exists() and "gemini-2.5-pro" in pol_p.read_text(encoding="utf-8", errors="ignore"):
+        issues.append("routing_policy.json 仍含旧占位模型名 gemini-2.5-pro，请改为 agy-neon")
+
+    # 7. Auto-enqueue weekly README.md docs-sync task if >= 3 new commits since last sync
     enqueued_docs_task = None
     try:
         import hub_config
-        default_repo = hub_config.default_repo()
+        default_repo = hub_config.get_default_repo()
     except Exception:
         default_repo = os.environ.get("AUTOLOOP_DEFAULT_REPO", "")
     repo_name = default_repo.split("/")[-1] if "/" in default_repo and "<your-" not in default_repo else ""
@@ -91,7 +218,7 @@ def main():
                 cnt_r = subprocess.run(["git", "rev-list", "--count", f"{last_sync}..{head_sha}"], cwd=mirror, text=True, capture_output=True)
                 new_commits = int(cnt_r.stdout.strip()) if cnt_r.returncode == 0 and cnt_r.stdout.strip().isdigit() else 0
                 if new_commits >= 3:
-                    import sqlite3, sys
+                    import sqlite3
                     sys.path.insert(0, str(ROOT / "bin"))
                     import tasks
                     conn = sqlite3.connect(str(db_path))
@@ -122,32 +249,14 @@ def main():
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
         "ok": len(issues) == 0,
         "issues": issues,
+        "memory_audit_count": len(mem_findings),
         "enqueued_docs_task": enqueued_docs_task,
     }
     with LOG_FILE.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-
-    # 5. Check 0-byte or corrupted UTF-8 shared-memory source files
-    sm_dir = ROOT / "shared-memory" / "source"
-    if sm_dir.exists():
-        for md in sorted(sm_dir.glob("*.md")):
-            try:
-                raw = md.read_bytes()
-                if len(raw.strip()) == 0:
-                    issues.append(f"共享记忆文件为空（0 字节）：{md.name}，请立即从备份恢复")
-                else:
-                    raw.decode("utf-8")
-            except UnicodeDecodeError:
-                issues.append(f"共享记忆文件编码损坏：{md.name}")
-
-    # 6. Check stale placeholder model refs in routing_policy.json
-    pol_p = ROOT / "routing_policy.json"
-    if pol_p.exists() and "gemini-2.5-pro" in pol_p.read_text(encoding="utf-8", errors="ignore"):
-        issues.append("routing_policy.json 仍含旧占位模型名 gemini-2.5-pro，请改为 agy-neon")
-
     if issues:
-        cli = Path("~/.local/bin/agent-autoloop")
+        cli = Path("~/.local/bin/agent-autoloop").expanduser()
         summary = "；".join(issues)
         if cli.exists():
             payload = json.dumps({

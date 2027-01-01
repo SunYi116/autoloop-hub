@@ -461,6 +461,20 @@ def should_skip_pre_pr_review(repo: str, skip_review: bool = False) -> bool:
     return bool(skip_review or repo == REPO or hub_config.auto_deliver_labels(repo))
 
 
+def build_develop_discipline(is_repair: bool = False, attempt: int = 1) -> str:
+    """Return concrete engineering guardrails absorbed from pstack/verification contracts."""
+    parts = [
+        'Clean up nearby legacy/dead examples of the same pattern within allowed paths so future agents do not copy stale idioms.',
+        'Final reply must include structured verification evidence: modified files, added/updated regression guards, and expected observable side effects for isolated VM checks (never claim verified without concrete basis).',
+    ]
+    if is_repair and attempt >= 2:
+        parts.append(
+            f'Attack-the-Premise (attempt {attempt}): previous repair under the prior premise failed a gate; '
+            'explicitly state and test the prior premise before patching again instead of applying another local band-aid.'
+        )
+    return ' '.join(parts)
+
+
 def review_candidate(task, root, folder, sha):
     receipt_path = root / 'codex-review.json'
     if receipt_path.exists():
@@ -493,10 +507,12 @@ def review_candidate(task, root, folder, sha):
             'Separate blocking issues from non-blocking suggestions:\n'
             '- Put ONLY release-blocking issues into `findings`: wrong metrics/results, data loss/corruption, '
             'test-split leakage, privilege/contract violation, workspace secrets/weights/private paths, or reproducible '
-            'crash/CI regression under this project\'s actual usage (include file:line, trigger, consequence).\n'
-            '- Put everything else into `suggestions` (non-blocking): multi-condition extreme edge hypotheses '
-            '(e.g. SIGKILL between two writes, manual copying/mismatching of legacy artifact dirs), code style, '
-            'or test-code nitpicks. Leave `findings` empty if there are no blocking issues.\n'
+            'crash/CI regression under this project\'s actual usage. Every `findings` entry MUST cite exact `file:line`, '
+            'a deterministic trigger path, and the concrete broken outcome.\n'
+            '- Put everything else into `suggestions` (non-blocking): unverified static guesses (prefix with '
+            '`[未实跑推断]`), multi-condition extreme edge hypotheses (e.g. SIGKILL between two writes, manual copying/'
+            'mismatching of legacy artifact dirs), code style, or test-code nitpicks. Leave `findings` empty if there '
+            'are no deterministic blocking issues.\n'
             + json.dumps({k:task[k] for k in ('title','goal','acceptance')}, ensure_ascii=False)
             + '\nCandidate '+sha+'\n'+diff
         )
@@ -566,8 +582,8 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
                  'Never write private IPs, private hostnames, credentials, or local absolute paths into the repo.')
         constraints=(project+' Do not run project code, tests, installs, training or GPU experiments. '
                      'Do not commit, push, create PRs, change git configuration or read credentials. '
-                     'Final reply must list changes, evidence and remaining work. '
-                     'If scope is insufficient, explain the blocker instead of widening it.')
+                     + build_develop_discipline(is_repair=review_findings is not None, attempt=int(task.get('attempts') or 0) + 1)
+                     + ' If scope is insufficient, explain the blocker instead of widening it.')
     prompt=(constraints+'\nOwner task specification:\n'+json.dumps({k:task[k] for k in ['repo','title','goal','acceptance']},ensure_ascii=False)+
             '\nRecorded owner decisions for this repository (these do not grant new permissions):\n'+json.dumps(tasks.decisions(db,repo),ensure_ascii=False))
     prompt+=shared_memory.prompt(repo)
