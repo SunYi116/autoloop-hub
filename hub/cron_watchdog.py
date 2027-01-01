@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Zero-token stall watchdog: auto-retry transient PR delivery failures & alert on stalled tasks/PRs.
+
+Intended to run via cron every 10 minutes:
+  */10 * * * * /usr/bin/python3 ~/.agent-autoloop/bin/cron_watchdog.py >> ~/.agent-autoloop/logs/watchdog-cron.log 2>&1
+
+Responsibilities:
+  1. Transient `delivery=failure` PRs (network/API drops, interrupted reviewer):
+     re-emit `pull_request.synchronize` up to MAX_RETRIES times (with RETRY_COOLDOWN_S backoff)
+     so transient hiccups never leave a PR silently stuck forever.
+  2. Silent-stall alerting (> STALL_ALERT_S = 30 min):
+     detect tasks stuck in `blocked` or `review` (`experiment`/`develop`) and non-transient or
+     retry-exhausted `delivery=failure` PRs; write to watchdog-alerts.log and emit a deduplicated
+     `watchdog.stalled` event via `agent-autoloop emit`.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hub_config  # noqa: E402
+import tasks  # noqa: E402
+
+ROOT = hub_config.ROOT
+STATE_FILE = ROOT / "logs" / "watchdog-state.json"
+ALERT_LOG = ROOT / "logs" / "watchdog-alerts.log"
+
+MAX_RETRIES = 3
+RETRY_COOLDOWN_S = 600      # 10 min between retries
+STALL_ALERT_S = 1800        # 30 min before emitting a stall alert
+
+TRANSIENT_DELIVERY_RE = re.compile(
+    r"(审查没有完成|Command failed:\s*gh api|Failed to connect|timed out|timeout|"
+    r"Connection reset|GnuTLS|unexpected EOF|502|503|504|temporarily unavailable)",
+    re.IGNORECASE,
+)
+
+
+def is_transient_delivery_failure(description: str) -> bool:
+    return bool(description and TRANSIENT_DELIVERY_RE.search(description))
+
+
+def parse_iso_ts(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        raw = value.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def load_state(path: Path = STATE_FILE) -> dict:
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("retries", {})
+                data.setdefault("alerts", {})
+                return data
+        except Exception:
+            pass
+    return {"retries": {}, "alerts": {}}
+
+
+def save_state(state: dict, path: Path = STATE_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def emit_hub_event(payload: dict) -> bool:
+    cli = Path(hub_config.resolve_cmd("agent-autoloop", fallback="~/.local/bin/agent-autoloop"))
+    if not cli.exists():
+        return False
+    res = subprocess.run(
+        [str(cli), "emit", json.dumps(payload, ensure_ascii=False)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return res.returncode == 0
+
+
+def list_open_deliver_prs(repo: str, gh_bin: str) -> list[dict]:
+    res = subprocess.run(
+        [
+            gh_bin, "pr", "list", "-R", repo, "--state", "open",
+            "--json", "number,title,headRefOid,updatedAt,labels,statusCheckRollup",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    prs = json.loads(res.stdout)
+    return [
+        pr for pr in prs
+        if any((lb.get("name") == "deliver") for lb in (pr.get("labels") or []))
+    ]
+
+
+def latest_delivery_status(repo: str, head: str, gh_bin: str) -> tuple[str, str, float | None]:
+    res = subprocess.run(
+        [gh_bin, "api", f"repos/{repo}/commits/{head}/statuses"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return "", "", None
+    statuses = json.loads(res.stdout)
+    for item in statuses:
+        if item.get("context") == "delivery":
+            return (
+                str(item.get("state") or ""),
+                str(item.get("description") or ""),
+                parse_iso_ts(item.get("updated_at") or item.get("created_at")),
+            )
+    return "", "", None
+
+
+def record_alert(alert_key: str, subject: str, summary: str, state: dict, *, now: float, emitter=emit_hub_event, alert_log: Path = ALERT_LOG) -> bool:
+    if alert_key in state["alerts"]:
+        return False
+    alert_log.parent.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    with alert_log.open("a", encoding="utf-8") as f:
+        f.write(f"[{ts}] STALL {subject}: {summary}\n")
+    emitter({
+        "id": f"watchdog-alert-{alert_key}",
+        "source": "cron-watchdog",
+        "type": "watchdog.stalled",
+        "subject": subject,
+        "summary": summary[:200],
+        "detail": json.dumps({"alert_key": alert_key, "subject": subject, "summary": summary}, ensure_ascii=False),
+    })
+    state["alerts"][alert_key] = ts
+    return True
+
+
+def check_prs(repos: list[str], state: dict, *, now: float, gh_bin: str, list_prs_fn=list_open_deliver_prs, status_fn=latest_delivery_status, emitter=emit_hub_event, alert_log: Path = ALERT_LOG) -> dict:
+    retried: list[str] = []
+    alerted: list[str] = []
+    for repo in repos:
+        for pr in list_prs_fn(repo, gh_bin):
+            number = int(pr["number"])
+            head = str(pr.get("headRefOid") or "")
+            if not head:
+                continue
+            st, desc, updated_ts = status_fn(repo, head, gh_bin)
+            if st != "failure":
+                continue
+            age_s = (now - updated_ts) if updated_ts is not None else STALL_ALERT_S + 1
+            retry_key = f"{repo}#{number}@{head[:12]}"
+            rec = state["retries"].get(retry_key) or {"count": 0, "last_at": 0.0}
+            if is_transient_delivery_failure(desc) and rec["count"] < MAX_RETRIES:
+                if now - float(rec.get("last_at", 0.0)) >= RETRY_COOLDOWN_S:
+                    attempt = int(rec["count"]) + 1
+                    ok = emitter({
+                        "id": f"watchdog-retry-{repo.replace('/', '-')}-{number}-{head[:12]}-{attempt}",
+                        "source": "cron-watchdog",
+                        "type": "pull_request.synchronize",
+                        "subject": f"{repo}#{number}",
+                        "summary": f"PR #{number} delivery 瞬态失败自动重试 ({attempt}/{MAX_RETRIES})",
+                        "detail": json.dumps({"head": head, "watchdogRetry": attempt, "reason": desc[:160]}, ensure_ascii=False),
+                        "link": f"https://github.com/{repo}/pull/{number}",
+                    })
+                    if ok:
+                        state["retries"][retry_key] = {"count": attempt, "last_at": now}
+                        retried.append(retry_key)
+                continue
+            if age_s >= STALL_ALERT_S:
+                akey = f"pr:{repo}#{number}@{head[:12]}:{int(updated_ts or 0)}"
+                msg = f"PR #{number} ({head[:12]}) delivery=failure 停摆 {int(age_s // 60)} 分钟：{desc[:140]}"
+                if record_alert(akey, f"{repo}#{number}", msg, state, now=now, emitter=emitter, alert_log=alert_log):
+                    alerted.append(f"{repo}#{number}")
+    return {"retried": retried, "alerted": alerted}
+
+
+def check_tasks(db, state: dict, *, now: float, emitter=emit_hub_event, alert_log: Path = ALERT_LOG) -> list[str]:
+    alerted: list[str] = []
+    rows = db.execute(
+        "SELECT id, repo, kind, state, updated, error FROM tasks WHERE state IN ('blocked', 'review') AND kind IN ('experiment', 'develop')"
+    ).fetchall()
+    for row in rows:
+        updated_ts = parse_iso_ts(row["updated"])
+        if updated_ts is None:
+            continue
+        age_s = now - updated_ts
+        if age_s < STALL_ALERT_S:
+            continue
+        akey = f"task:{row['id']}:{row['state']}:{row['updated']}"
+        err = (row["error"] or "").strip().replace("\n", " ")[:120]
+        detail = f"（{err}）" if err else ""
+        msg = f"任务 {row['id']} ({row['kind']}) 停在 {row['state']} 已 {int(age_s // 60)} 分钟{detail}"
+        if record_alert(akey, f"{row['repo']}::{row['id']}", msg, state, now=now, emitter=emitter, alert_log=alert_log):
+            alerted.append(row["id"])
+    return alerted
+
+
+def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, alert_log: Path = ALERT_LOG) -> dict:
+    ts = time.time() if now is None else now
+    state = load_state(state_file)
+    gh_bin = hub_config.resolve_cmd("gh", fallback="~/.local/bin/gh")
+    repos = hub_config.get_all_repos()
+    pr_res = check_prs(repos, state, now=ts, gh_bin=gh_bin, alert_log=alert_log)
+    db = tasks.connect()
+    try:
+        task_alerts = check_tasks(db, state, now=ts, alert_log=alert_log)
+    finally:
+        db.close()
+    save_state(state, state_file)
+    return {"retried": pr_res["retried"], "pr_alerts": pr_res["alerted"], "task_alerts": task_alerts}
+
+
+if __name__ == "__main__":
+    summary = run_watchdog()
+    print(
+        f"WATCHDOG_OK retried={len(summary['retried'])} "
+        f"pr_alerts={len(summary['pr_alerts'])} task_alerts={len(summary['task_alerts'])}"
+    )
