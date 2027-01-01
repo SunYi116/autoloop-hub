@@ -813,6 +813,19 @@ def execute(db, task):
     if not should_skip_pre_pr_review(repo, skip_review):
         review_candidate(task,root,folder,sha)
 
+    def _classify_candidate_lane(target_sha):
+        pol = hub_config.get_repo_policy(repo)
+        changed = []
+        if isinstance(pol.get('fast_lane'), dict) and pol['fast_lane'].get('enabled'):
+            try:
+                base_ref = command(GIT+['merge-base','origin/main',target_sha],folder)
+                changed = [p for p in command(GIT+['diff','--name-only',base_ref,target_sha,'--'],folder).splitlines() if p.strip()]
+            except Exception:
+                changed = []
+        info = lane_policy.classify_lane(repo, changed, pol)
+        skip_vm = bool(info['lane'] == 'fast' and isinstance(pol.get('fast_lane'), dict) and pol['fast_lane'].get('skip_vm_gate'))
+        return info, skip_vm
+
     def _run_vm_once(target_sha):
         telemetry.step(task,'checks')
         archive=root/'candidate.tar'
@@ -832,55 +845,51 @@ def execute(db, task):
         (root/'vm-result.json').write_text(json.dumps(record,indent=2), encoding='utf-8')
         return vm, record
 
-    vm, record = _run_vm_once(sha)
-    max_vm_repairs = hub_config.vm_repair_rounds(repo) if task.get('codex_develop') else 0
-    for vm_round in range(1, max_vm_repairs + 1):
-        if not (vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']):
-            break
-        checks_log = HOME / 'agent-ci' / 'runs' / str(record.get('id', '')) / 'checks.log'
-        tail_err = ''
-        if checks_log.exists():
-            lines = checks_log.read_text(encoding='utf-8', errors='replace').splitlines()
-            tail_err = '\n'.join(lines[-40:])[-2400:]
-        premise_note = (
-            '\n【第 2 轮前提证伪】上一轮 VM 定向修补仍未通过，请先显式证伪上一轮隐含假设再修复根因。'
-            if vm_round >= 2 else ''
-        )
-        vm_finding = (
-            f'隔离 CPU VM 检查失败（第 {vm_round}/{max_vm_repairs} 轮定向修复，vm={record.get("id")}, exit_code={record.get("exit_code")}）。'
-            '请根据以下 checks.log 尾部报错最小化修复并确保仓库检查命令全绿：' + premise_note + '\n'
-            + (tail_err or '未找到 checks.log，请核对隔离 CPU VM 环境依赖与单测。')
-        )
-        with db:
-            db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
-                       (identity, tasks.now(), 'running', f'隔离 VM 失败 ({record.get("id")})，自动交回 Codex 定向修复第 {vm_round}/{max_vm_repairs} 轮。'))
-        repair_task = {**task, 'attempts': int(task.get('attempts') or 0) + vm_round - 1}
-        sha_fixed, summary_fixed, extra_fixed = prepare(db, repair_task, root, folder, sha, resultfile, review_findings=[vm_finding])
-        if not sha_fixed:
-            break
-        sha, summary, extra = sha_fixed, summary_fixed, extra_fixed
-        temporary=checkpoint.with_suffix('.next')
-        temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
-        temporary.replace(checkpoint)
-        if not should_skip_pre_pr_review(repo, skip_review):
-            review_candidate(task, root, folder, sha)
+    lane_info, skip_vm_for_fast = _classify_candidate_lane(sha)
+    if skip_vm_for_fast:
+        record = {'id': 'fast-lane-skipped', 'exit_code': 0, 'disk_and_keys_removed': True}
+    else:
         vm, record = _run_vm_once(sha)
-    if vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']:
-        raise RuntimeError('Candidate VM checks failed. See vm-result.json and guest logs before retrying.')
+        max_vm_repairs = hub_config.vm_repair_rounds(repo) if task.get('codex_develop') else 0
+        for vm_round in range(1, max_vm_repairs + 1):
+            if not (vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']):
+                break
+            checks_log = HOME / 'agent-ci' / 'runs' / str(record.get('id', '')) / 'checks.log'
+            tail_err = ''
+            if checks_log.exists():
+                lines = checks_log.read_text(encoding='utf-8', errors='replace').splitlines()
+                tail_err = '\n'.join(lines[-40:])[-2400:]
+            premise_note = (
+                '\n【第 2 轮前提证伪】上一轮 VM 定向修补仍未通过，请先显式证伪上一轮隐含假设再修复根因。'
+                if vm_round >= 2 else ''
+            )
+            vm_finding = (
+                f'隔离 CPU VM 检查失败（第 {vm_round}/{max_vm_repairs} 轮定向修复，vm={record.get("id")}, exit_code={record.get("exit_code")}）。'
+                '请根据以下 checks.log 尾部报错最小化修复并确保仓库检查命令全绿：' + premise_note + '\n'
+                + (tail_err or '未找到 checks.log，请核对隔离 CPU VM 环境依赖与单测。')
+            )
+            with db:
+                db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                           (identity, tasks.now(), 'running', f'隔离 VM 失败 ({record.get("id")})，自动交回 Codex 定向修复第 {vm_round}/{max_vm_repairs} 轮。'))
+            repair_task = {**task, 'attempts': int(task.get('attempts') or 0) + vm_round - 1}
+            sha_fixed, summary_fixed, extra_fixed = prepare(db, repair_task, root, folder, sha, resultfile, review_findings=[vm_finding])
+            if not sha_fixed:
+                break
+            sha, summary, extra = sha_fixed, summary_fixed, extra_fixed
+            temporary=checkpoint.with_suffix('.next')
+            temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
+            temporary.replace(checkpoint)
+            if not should_skip_pre_pr_review(repo, skip_review):
+                review_candidate(task, root, folder, sha)
+            lane_info, _ = _classify_candidate_lane(sha)
+            vm, record = _run_vm_once(sha)
+        if vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']:
+            raise RuntimeError('Candidate VM checks failed. See vm-result.json and guest logs before retrying.')
     telemetry.step(task,'draft')
     # A previous interrupted publication is read back, never overwritten.
     if (command(GIT+['remote','get-url','origin'],folder)!=origin
             or command(GIT+['remote','get-url','--push','origin'],folder)!=origin):
         raise RuntimeError('Model changed remote configuration')
-    repo_policy = hub_config.get_repo_policy(repo)
-    committed_files = []
-    if isinstance(repo_policy.get('fast_lane'), dict) and repo_policy['fast_lane'].get('enabled'):
-        try:
-            base_ref = command(GIT+['merge-base','origin/main',sha],folder)
-            committed_files = [p for p in command(GIT+['diff','--name-only',base_ref,sha,'--'],folder).splitlines() if p.strip()]
-        except Exception:
-            committed_files = []
-    lane_info = lane_policy.classify_lane(repo, committed_files, repo_policy)
     extra['delivery_lane'] = lane_info['lane']
     delivery_labels = lane_info['labels']
     safe_repo = re.sub(r'[^A-Za-z0-9._-]+', '__', repo.strip('/')) or 'default'
@@ -897,8 +906,11 @@ def execute(db, task):
             body=root/'pr-body.md'
             clean_summary = summary.replace(str(folder) + '/', '').replace(str(folder), '.')
             lane_note = f'交付车道：{lane_info["lane"]}（{"; ".join(lane_info["reasons"])}）'
-            review_note=('隔离 CPU VM 检查通过，已自动挂载 '+' + '.join(delivery_labels)+' 进入交付闭环。'
-                         if delivery_labels else 'Codex 独立审查通过。CPU VM 检查通过。')
+            if skip_vm_for_fast:
+                review_note = '快车道已跳过隔离 VM，由 CI 与交付门禁复验（标签：' + ' + '.join(delivery_labels) + '）。'
+            else:
+                review_note=('隔离 CPU VM 检查通过，已自动挂载 '+' + '.join(delivery_labels)+' 进入交付闭环。'
+                             if delivery_labels else 'Codex 独立审查通过。CPU VM 检查通过。')
             body.write_text(task['goal']+'\n\n验收标准\n'+task['acceptance']+'\n\n执行报告\n'+clean_summary+'\n\n'+lane_note+'\n'+review_note, encoding='utf-8')
             pr=create_draft(repo,branch,task['title'],body,query,labels_override=delivery_labels)
     if pr['head']['sha']!=sha or (pr['head']['repo'] or {}).get('full_name')!=repo or pr['base']['ref']!='main' or (pr['state']!='open' and not pr.get('merged_at')):

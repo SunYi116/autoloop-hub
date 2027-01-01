@@ -424,6 +424,51 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                 tasks.ROOT = old_root
                 tasks.REPOSITORIES = old_repos
 
+    def test_ops_state_includes_experiment_lane_and_lint_backlog_count(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/repo-a",)
+                (root / "brain").mkdir(parents=True)
+                (root / "brain" / "lint-backlog.md").write_text(
+                    "# Backlog\n- [ ] Add guard A\n- [x] Done guard\n- [ ] Add guard B\n",
+                    encoding="utf-8",
+                )
+                db = tasks.connect()
+                tasks.add(
+                    db,
+                    {
+                        "id": "exp-1",
+                        "repo": "org/repo-a",
+                        "title": "GPU Sweep",
+                        "goal": "g",
+                        "acceptance": "a",
+                        "kind": "experiment",
+                        "spec": {"runner": "demo"},
+                    },
+                )
+                tasks.claim(db, kind="experiment")
+                with patch.object(hub_config, "get_all_repos", return_value=["org/repo-a"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/repo-a"):
+                    mise = scheduler_worker.build_mise(db, root)
+                self.assertEqual(mise["lint_backlog_count"], 2)
+                self.assertEqual(mise["experiment_lane"]["counts"]["running"], 1)
+                self.assertEqual(mise["experiment_lane"]["running"][0]["id"], "exp-1")
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_worker_fast_lane_skip_vm_gate_runs_before_vm_ci(self) -> None:
+        worker_src = (ROOT / "hub" / "worker.py").read_text(encoding="utf-8")
+        idx_classify = worker_src.index("lane_info, skip_vm_for_fast = _classify_candidate_lane(sha)")
+        idx_vm = worker_src.index("vm, record = _run_vm_once(sha)")
+        self.assertLess(idx_classify, idx_vm)
+        self.assertIn("'id': 'fast-lane-skipped'", worker_src)
+
 
 if __name__ == "__main__":
     unittest.main()

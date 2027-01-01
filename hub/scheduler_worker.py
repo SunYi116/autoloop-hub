@@ -120,6 +120,16 @@ def _resolve_backlog_files(root: Path, cfg: dict) -> list[Path]:
     return [root / "todos.md"]
 
 
+def _count_lint_backlog(root: Path) -> int:
+    backlog = root / "brain" / "lint-backlog.md"
+    if not backlog.is_file():
+        return 0
+    try:
+        return sum(1 for ln in backlog.read_text(encoding="utf-8", errors="replace").splitlines() if TODO_LINE_RE.match(ln))
+    except OSError:
+        return 0
+
+
 def _recent_watchdog_alerts(root: Path, limit: int = 5) -> list[str]:
     alert_log = root / "logs" / "watchdog-alerts.log"
     if not alert_log.is_file():
@@ -177,12 +187,22 @@ def build_mise(
         {"scope": r["scope"], "quote": brain_index.sanitize_brain_text(str(r["quote"]))[:160]}
         for r in db.execute("SELECT scope, quote FROM decisions WHERE active=1 ORDER BY created DESC LIMIT 12").fetchall()
     ]
+    exp_counts = {s: 0 for s in ("ready", "running", "review", "blocked")}
+    for row in db.execute("SELECT state, COUNT(*) AS c FROM tasks WHERE kind='experiment' GROUP BY state").fetchall():
+        if row["state"] in exp_counts:
+            exp_counts[row["state"]] = int(row["c"])
+    exp_running = [
+        {"id": r["id"], "repo": r["repo"], "title": r["title"]}
+        for r in db.execute("SELECT id, repo, title FROM tasks WHERE kind='experiment' AND state='running' LIMIT 4").fetchall()
+    ]
 
     core = {
         "enabled_repos": sorted(enabled_repos),
         "auto_enqueue_repos": list(sched_cfg.get("auto_enqueue_repos") or []),
         "proposal_only_repos": list(sched_cfg.get("proposal_only_repos") or []),
         "queue_counts": counts,
+        "experiment_lane": {"counts": exp_counts, "running": exp_running},
+        "lint_backlog_count": _count_lint_backlog(root),
         "max_parallel_workers": slots,
         "available_slots": max(0, slots - counts["running"]),
         "active_repos": active_repos,
