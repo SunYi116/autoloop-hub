@@ -39,6 +39,7 @@ RETRY_COOLDOWN_S = 600      # 10 min between retries
 STALL_ALERT_S = 1800        # 30 min before emitting a stall alert
 SELFHEAL_COOLDOWN_S = 86400 # 24 h dedup per error fingerprint
 MAX_SELFHEAL_PER_DAY = 3    # hard daily budget to prevent runaway self-heal loops
+POST_DEPLOY_ROLLBACK_WINDOW_S = 1800  # auto-rollback live bin/ if fresh traceback hits within 30 min of deploy
 
 TRANSIENT_DELIVERY_RE = re.compile(
     r"(审查没有完成|Command failed:\s*gh api|Failed to connect|timed out|timeout|"
@@ -68,7 +69,7 @@ _PRIVATE_IP_RE = re.compile(
 )
 _SECRET_TOKEN_RE = re.compile(
     r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|"
-    r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sl)_[A-Za-z0-9_-]{12,}\b|"
+    r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|sl)_[A-Za-z0-9_-]{12,}\b|"
     r"\bsk-(?:proj-)?[A-Za-z0-9_-]{12,}\b|"
     r"\bAKIA[0-9A-Z]{16}\b)",
     re.IGNORECASE,
@@ -510,6 +511,150 @@ def queue_selfheal_incidents(
     return queued
 
 
+def maybe_rollback_recent_deploy(
+    incidents: list[dict],
+    state: dict,
+    *,
+    now: float,
+    bin_dir: Path | None = None,
+    dry_run: bool = False,
+    rollback_runner=None,
+    alert_log: Path = ALERT_LOG,
+) -> str | None:
+    """Tier-3 runtime guard: if a hub traceback hits within 30 min of a deploy, auto-rollback live bin/."""
+    if not incidents:
+        return None
+    bdir = bin_dir if bin_dir is not None else (ROOT / "bin")
+    sha_file = bdir / "deployed_sha.txt"
+    if not sha_file.exists():
+        return None
+    try:
+        deploy_mtime = sha_file.stat().st_mtime
+        deployed_sha = sha_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not deployed_sha or (now - deploy_mtime) > POST_DEPLOY_ROLLBACK_WINDOW_S:
+        return None
+    state.setdefault("rolled_back_shas", {})
+    if deployed_sha in state["rolled_back_shas"]:
+        return None
+
+    manifest_file = bdir / "deployed_files.json"
+    deployed_names: set[str] = set()
+    if manifest_file.exists():
+        try:
+            loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                deployed_names = {str(x) for x in loaded}
+        except Exception:
+            pass
+    if deployed_names and not any(inc.get("module") in deployed_names for inc in incidents):
+        return None
+
+    if dry_run:
+        return deployed_sha
+
+    if rollback_runner is not None:
+        ok = bool(rollback_runner(deployed_sha))
+    else:
+        deployer = bdir / "safe_deploy_hub.py"
+        if not deployer.exists():
+            return None
+        res = subprocess.run(
+            [sys.executable, str(deployer), "--rollback", "--hub-root", str(ROOT)],
+            capture_output=True, text=True, timeout=60,
+        )
+        ok = res.returncode == 0
+    if ok:
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        state["rolled_back_shas"][deployed_sha] = ts
+        alert_log.parent.mkdir(parents=True, exist_ok=True)
+        mods = sorted({str(i.get("module")) for i in incidents if i.get("module")})
+        with alert_log.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] POST_DEPLOY_ROLLBACK sha={deployed_sha[:12]} modules={','.join(mods)}\n")
+        return deployed_sha
+    return None
+
+
+def latest_main_ci_runs(repo: str, gh_bin: str) -> list[dict]:
+    res = subprocess.run(
+        [
+            gh_bin, "run", "list", "-R", repo, "--branch", "main",
+            "--limit", "2", "--json", "headSha,status,conclusion,workflowName,url",
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    try:
+        data = json.loads(res.stdout)
+        return data if isinstance(data, list) else []
+    except ValueError:
+        return []
+
+
+def check_post_merge_main_ci(
+    db,
+    repos: list[str],
+    state: dict,
+    *,
+    now: float,
+    gh_bin: str,
+    runs_fn=latest_main_ci_runs,
+    dry_run: bool = False,
+) -> list[str]:
+    """Queue a clean `git revert` PR task when a newly merged commit turns `main` CI red."""
+    queued: list[str] = []
+    state.setdefault("reverted_shas", {})
+    for repo in repos:
+        runs = runs_fn(repo, gh_bin)
+        if len(runs) < 2:
+            continue
+        latest, prev = runs[0], runs[1]
+        if latest.get("status") != "completed" or latest.get("conclusion") != "failure":
+            continue
+        if prev.get("conclusion") != "success":
+            continue
+        sha = str(latest.get("headSha") or "").strip()
+        if not sha or sha == str(prev.get("headSha") or "").strip():
+            continue
+        key = f"{repo}@{sha[:12]}"
+        if key in state["reverted_shas"]:
+            continue
+        tid = f"revert-main-{sha[:12]}"
+        if db.execute("SELECT id FROM tasks WHERE id=?", (tid,)).fetchone():
+            state["reverted_shas"][key] = now
+            continue
+        if not dry_run:
+            tasks.add(
+                db,
+                {
+                    "id": tid,
+                    "title": f"auto-revert: main CI regression on {sha[:12]}",
+                    "goal": (
+                        f"Post-merge CI workflow `{latest.get('workflowName')}` failed on `main` commit `{sha}` "
+                        "after the preceding `main` run succeeded. Run `git revert --no-edit "
+                        f"{sha}` on a new branch, verify all tests and sanitize checks pass, and open a clean "
+                        "Revert PR labeled `deliver` for independent GPT/Gemini review and Squash auto-merge "
+                        "(never force-push `main`)."
+                    ),
+                    "acceptance": (
+                        f"Clean revert PR for `{sha[:12]}` passes CI, sanitize gate, and independent review, "
+                        "restoring `main` to green without rewriting git history."
+                    ),
+                    "priority": 0,
+                    "dependencies": [],
+                    "kind": "develop",
+                    "repo": repo,
+                    "spec": {},
+                },
+                source="watchdog-post-merge-revert",
+            )
+            state["reverted_shas"][key] = now
+        queued.append(tid)
+    return queued
+
+
 def check_tasks(db, state: dict, *, now: float, emitter=emit_hub_event, alert_log: Path = ALERT_LOG, dry_run: bool = False) -> list[str]:
     alerted: list[str] = []
     rows = db.execute(
@@ -545,6 +690,18 @@ def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, ale
     try:
         task_retried = auto_retry_transient_tasks(db, state, now=ts, dry_run=dry_run)
         selfheal_queued = queue_selfheal_incidents(db, state, now=ts, dry_run=dry_run)
+        # Collect recent hub tracebacks for Tier-3 post-deploy runtime rollback check
+        recent_incidents: list[dict] = []
+        ldir = ROOT / "logs"
+        for fname in ("watchdog-cron.log", "gpu-lane.log"):
+            fpath = ldir / fname
+            if fpath.exists():
+                try:
+                    recent_incidents.extend(extract_hub_tracebacks(fpath.read_text(encoding="utf-8", errors="ignore")[-16_000:], fname))
+                except OSError:
+                    pass
+        rolled_back = maybe_rollback_recent_deploy(recent_incidents, state, now=ts, dry_run=dry_run, alert_log=alert_log)
+        revert_queued = [] if dry_run else check_post_merge_main_ci(db, repos, state, now=ts, gh_bin=gh_bin, dry_run=dry_run)
         task_alerts = check_tasks(db, state, now=ts, alert_log=alert_log, dry_run=dry_run)
     finally:
         db.close()
@@ -555,13 +712,15 @@ def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, ale
         "retried": pr_res["retried"],
         "task_retried": task_retried,
         "selfheal_queued": selfheal_queued,
+        "rolled_back": rolled_back,
+        "revert_queued": revert_queued,
         "pr_alerts": pr_res["alerted"],
         "task_alerts": task_alerts,
     }
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Zero-token stall watchdog and Tier 1/2 self-healing trigger.")
+    ap = argparse.ArgumentParser(description="Zero-token stall watchdog and Tier 1/2/3 self-healing trigger.")
     ap.add_argument("--dry-run", action="store_true", help="Inspect state without mutating tasks, configs, or alerts")
     cli_args = ap.parse_args()
     summary = run_watchdog(dry_run=cli_args.dry_run)
@@ -569,5 +728,6 @@ if __name__ == "__main__":
     print(
         f"{prefix} synced_models={len(summary['synced_models'])} retried={len(summary['retried'])} "
         f"task_retried={len(summary['task_retried'])} selfheal={len(summary['selfheal_queued'])} "
+        f"rollback={1 if summary['rolled_back'] else 0} revert={len(summary['revert_queued'])} "
         f"pr_alerts={len(summary['pr_alerts'])} task_alerts={len(summary['task_alerts'])}"
     )
