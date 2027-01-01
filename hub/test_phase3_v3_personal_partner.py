@@ -721,6 +721,71 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             self.assertIn("[codex]", card["summary_md"])
             self.assertTrue(any(it["kind"] == "memory_funnel" for it in card["items"]))
 
+            # 4. Feishu digest/approval push: disabled -> noop; enabled -> sends via `im +messages-send --user-id --markdown -` & deduplicates
+            from unittest.mock import patch
+            import hub_config
+
+            sent_calls = []
+
+            def fake_send(cmd, **kwargs):
+                sent_calls.append((cmd, kwargs.get("input", "")))
+                class _R:
+                    returncode = 0
+                    stdout = "{}"
+                    stderr = ""
+                return _R()
+
+            with patch.object(hub_config, "feishu_chat_config", return_value={"enabled": False, "owner_open_ids": ["ou_1"]}):
+                r_off = scheduler_worker.push_digest_to_feishu(root, card["summary_md"], card, runner=fake_send)
+            self.assertFalse(r_off["sent"])
+            self.assertEqual(sent_calls, [])
+
+            with patch.object(hub_config, "feishu_chat_config", return_value={"enabled": True, "owner_open_ids": ["ou_1"], "lark_bin": "lark-cli"}):
+                r_on = scheduler_worker.push_digest_to_feishu(root, card["summary_md"], card, runner=fake_send)
+                r_dup = scheduler_worker.push_digest_to_feishu(root, card["summary_md"], card, runner=fake_send)
+            self.assertTrue(r_on["sent"])
+            self.assertFalse(r_dup["sent"])
+            self.assertEqual(r_dup["reason"], "duplicate_digest")
+            self.assertEqual(len(sent_calls), 1)
+            self.assertEqual(sent_calls[0][0][1:3], ["im", "+messages-send"])
+            self.assertIn("--user-id", sent_calls[0][0])
+            self.assertIn("--markdown", sent_calls[0][0])
+            self.assertIn("镜像教练", sent_calls[0][1])
+
+            # 5. Regression guards from PR #50 review:
+            #    (a) regex backreferences (`\1`, `\g<0>`) in health summary do not crash update_health_summary_in_now
+            upd_re = self_profile.update_health_summary_in_now(bdir, "2027-01-02", r"睡眠 7.5h (\1 \g<0>)")
+            self.assertTrue(upd_re["ok"])
+            self.assertIn(r"\1 \g<0>", now_p.read_text(encoding="utf-8"))
+
+            #    (b) _invoke_coach_model catches TimeoutExpired on first model, passes prompt via stdin, and falls back
+            import shutil
+            import subprocess
+            seen_cmds: list[tuple[list[str], str]] = []
+
+            def fake_run_fallback(cmd, **kwargs):
+                seen_cmds.append((list(cmd), str(kwargs.get("input") or "")))
+                if len(seen_cmds) == 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=120)
+                return subprocess.CompletedProcess(cmd, 0, stdout="fallback-codex-advice", stderr="")
+
+            with patch.object(shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                 patch.object(subprocess, "run", side_effect=fake_run_fallback):
+                fb_out = self_profile._invoke_coach_model("gemini", "-leading-dash prompt body")
+            self.assertEqual(fb_out, "fallback-codex-advice")
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertEqual(seen_cmds[0][1], "-leading-dash prompt body")
+            self.assertNotIn("-leading-dash prompt body", seen_cmds[0][0])
+
+            #    (c) push_digest_to_feishu catches OSError/TimeoutExpired cleanly
+            def boom_send(cmd, **kwargs):
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+
+            with patch.object(hub_config, "feishu_chat_config", return_value={"enabled": True, "owner_open_ids": ["ou_1"], "lark_bin": "lark-cli"}):
+                r_err = scheduler_worker.push_digest_to_feishu(root, card["summary_md"] + "\nnew", card, runner=boom_send)
+            self.assertFalse(r_err["sent"])
+            self.assertIn("TimeoutExpired", r_err["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

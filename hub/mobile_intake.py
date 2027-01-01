@@ -156,6 +156,7 @@ def ingest_mobile_payload(
             import self_profile  # noqa: E402
 
             bdir = harvest_collector.mkdir_private(Path(brain_dir))
+            harvest_collector.mkdir_private(bdir / "self")
             h_self_dir = harvest_collector.mkdir_private(bdir / "self" / "health")
             h_date = str(raw_metrics.get("date") or date_str).strip()
             if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", h_date):

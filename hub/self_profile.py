@@ -509,7 +509,7 @@ def update_health_summary_in_now(brain_dir: Path, date_str: str, summary_line: s
         re.S,
     )
     if pattern.search(raw):
-        new_raw = pattern.sub(block, raw, count=1)
+        new_raw = pattern.sub(lambda _m: block, raw, count=1)
     else:
         lines = raw.splitlines()
         insert_at = 1 if lines and lines[0].startswith("#") else 0
@@ -524,30 +524,44 @@ def update_health_summary_in_now(brain_dir: Path, date_str: str, summary_line: s
 
 def _invoke_coach_model(recommended_model: str, prompt: str) -> str:
     """Invoke Codex (daily) or Gemini with Codex fallback (weekly/quarterly) for Mirror Coach."""
+    import os
     import shutil
     import subprocess
     import hub_config  # noqa: E402
+
+    def _build_cmd(bin_path: str, extra_args: list[str]) -> list[str]:
+        if os.name == "nt" and Path(bin_path).suffix.lower() not in {".exe", ".cmd", ".bat", ".com"}:
+            return [sys.executable, bin_path, *extra_args]
+        return [bin_path, *extra_args]
 
     def _run_agy() -> str:
         bin_path = shutil.which("agy-ask") or str(Path.home() / ".local" / "bin" / "agy-ask")
         if not Path(bin_path).exists() and not shutil.which("agy-ask"):
             return ""
-        proc = subprocess.run(
-            [bin_path, "--review", prompt],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=120, check=False, **hub_config.subprocess_kwargs(),
-        )
+        try:
+            proc = subprocess.run(
+                _build_cmd(bin_path, ["--review"]),
+                input=prompt,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=120, check=False, **hub_config.subprocess_kwargs(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
         return (proc.stdout or "").strip() if proc.returncode == 0 else ""
 
     def _run_codex() -> str:
         bin_path = shutil.which("codex-worker") or str(Path.home() / ".local" / "bin" / "codex-worker")
         if not Path(bin_path).exists() and not shutil.which("codex-worker"):
             return ""
-        proc = subprocess.run(
-            [bin_path, "--mode", "review", prompt],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=150, check=False, **hub_config.subprocess_kwargs(),
-        )
+        try:
+            proc = subprocess.run(
+                _build_cmd(bin_path, ["--mode", "review"]),
+                input=prompt,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=150, check=False, **hub_config.subprocess_kwargs(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
         return (proc.stdout or "").strip() if proc.returncode == 0 else ""
 
     if recommended_model == "gemini":

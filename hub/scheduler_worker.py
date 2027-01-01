@@ -580,6 +580,70 @@ def _load_fresh_state_md(root: Path | None, filename: str, *, max_age_hours: flo
         return ""
 
 
+def push_digest_to_feishu(
+    root: Path,
+    summary_md: str,
+    batch_card: dict,
+    *,
+    force_push: bool = False,
+    runner=None,
+) -> dict:
+    """Push evening/morning digest (with Mirror Coach advice & owner approval items) to domestic Feishu DM.
+
+    Fail-closed & zero-spam:
+      - Requires `feishu_chat.enabled=true` and non-empty `owner_open_ids`.
+      - Deduplicates by SHA-256 content hash (`state/last_feishu_digest_hash.txt`) + Feishu `--idempotency-key`.
+    """
+    fcfg = hub_config.feishu_chat_config()
+    owners = [str(x).strip() for x in (fcfg.get("owner_open_ids") or []) if str(x).strip()]
+    if not force_push and (not fcfg.get("enabled") or not owners):
+        return {"sent": False, "reason": "feishu_chat_disabled_or_no_owner"}
+    if not owners:
+        return {"sent": False, "reason": "no_owner_open_id"}
+    clean_md = brain_index.sanitize_brain_text(str(summary_md or "")).strip()[:3800]
+    if not clean_md:
+        return {"sent": False, "reason": "empty_summary"}
+
+    content_hash = hashlib.sha256(clean_md.encode("utf-8")).hexdigest()[:16]
+    hash_file = Path(root) / "state" / "last_feishu_digest_hash.txt"
+    if not force_push and hash_file.is_file():
+        try:
+            if hash_file.read_text(encoding="utf-8").strip() == content_hash:
+                return {"sent": False, "reason": "duplicate_digest", "hash": content_hash}
+        except OSError:
+            pass
+
+    lark_bin = os.path.expanduser(str(fcfg.get("lark_bin") or "~/.local/bin/lark-cli"))
+    run_fn = runner or subprocess.run
+    try:
+        proc = run_fn(
+            [
+                lark_bin, "im", "+messages-send",
+                "--user-id", owners[0],
+                "--markdown", "-",
+                "--idempotency-key", f"autoloop-digest-{content_hash}",
+                "--as", "bot",
+            ],
+            input=clean_md,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+            **hub_config.subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"sent": False, "reason": f"send_error:{type(exc).__name__}", "hash": content_hash}
+    if proc.returncode != 0:
+        return {"sent": False, "reason": f"send_failed:{(proc.stderr or proc.stdout).strip()[:160]}", "hash": content_hash}
+    hash_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = hash_file.with_suffix(".txt.tmp")
+    tmp.write_text(content_hash + "\n", encoding="utf-8")
+    tmp.replace(hash_file)
+    return {"sent": True, "hash": content_hash, "items_count": len(batch_card.get("items") or [])}
+
+
 def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | None = None) -> dict:
     """Build one consolidated Chinese digest + numbered batch-approval card with state digests & redline protection."""
     qc = mise.get("queue_counts") or {}
@@ -1177,12 +1241,20 @@ def run_scheduler_cycle(
         digest_path = root / "state" / "latest_ops_digest.md"
         digest_path.parent.mkdir(parents=True, exist_ok=True)
         final_digest = digest_written or batch_card["summary_md"]
-        if digest_written and "#### 镜像教练" in batch_card["summary_md"] and "镜像教练" not in digest_written:
-            coach_part = batch_card["summary_md"].split("#### 镜像教练", 1)[1].split("#### 待你一次批复", 1)[0].strip()
-            final_digest = digest_written.rstrip() + "\n\n#### 镜像教练" + ("\n" + coach_part if coach_part else "")
+        coach_hdr = "#### 镜像教练（带真实事件锚点）"
+        approval_hdr = "#### 待你一次批复（括号内为推荐项；标 [红线] 项不参与全按推荐）"
+        if digest_written and coach_hdr in batch_card["summary_md"] and "镜像教练" not in digest_written:
+            coach_part = batch_card["summary_md"].split(coach_hdr, 1)[1].split(approval_hdr, 1)[0].strip()
+            final_digest = digest_written.rstrip() + "\n\n" + coach_hdr + ("\n" + coach_part if coach_part else "")
+        if digest_written and batch_card["items"] and approval_hdr in batch_card["summary_md"] and "待你一次批复" not in digest_written:
+            approval_part = batch_card["summary_md"].split(approval_hdr, 1)[1].strip()
+            final_digest = final_digest.rstrip() + "\n\n" + approval_hdr + ("\n" + approval_part if approval_part else "")
         tmp_d = digest_path.with_suffix(".md.tmp")
         tmp_d.write_text(final_digest.rstrip() + "\n", encoding="utf-8")
         tmp_d.replace(digest_path)
+        out["feishu_push"] = push_digest_to_feishu(root, final_digest, batch_card)
+    elif not dry_run and batch_card["items"]:
+        out["feishu_push"] = push_digest_to_feishu(root, batch_card["summary_md"], batch_card)
     return out
 
 
