@@ -201,27 +201,35 @@ def add(db, value, source='Owner submitted task'):
         db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(identity,now(),'ready',source))
     return identity
 
-def claim(db, *, kind=None, accept=None):
-    """Claim the next ready task. The experiment lane is independent of the plan/develop slot.
+def claim(db, *, kind=None, accept=None, max_running=1, exclude_repos=None):
+    """Claim the next ready task. The experiment lane is independent of the plan/develop slots.
 
+    max_running controls concurrent non-experiment worker slots (default 1).
+    exclude_repos optionally skips repositories that already have an active worker to avoid conflicts.
     accept, if given, is called with each dependency-ready row and may skip it.
     """
     if kind is not None and kind not in KINDS:
         raise ValueError('Invalid queue kind')
     lane = "kind='experiment'" if kind == 'experiment' else "kind!='experiment'"
+    slot_limit = 1 if kind == 'experiment' else max(1, int(max_running or 1))
+    blocked_repos = set(exclude_repos or ())
     db.execute('BEGIN IMMEDIATE')
     try:
-        # Plan and develop share one running slot. An orphaned running task never holds it for long:
-        # plan_worker and worker.py recover their own kind's orphans on every run.
-        if db.execute(f"SELECT 1 FROM tasks WHERE state='running' AND {lane}").fetchone():
+        running_rows = db.execute(f"SELECT id, repo FROM tasks WHERE state='running' AND {lane}").fetchall()
+        if len(running_rows) >= slot_limit:
             db.commit()
             return None
+        active_repos = {r['repo'] for r in running_rows}
         candidates = db.execute(
             f"SELECT * FROM tasks WHERE state='ready' AND {lane} AND (? IS NULL OR kind=?) ORDER BY priority,created,id",
             (kind, kind),
         ).fetchall()
         for row in candidates:
             if not_yet(row):
+                continue
+            if row['repo'] in blocked_repos:
+                continue
+            if slot_limit > 1 and row['repo'] in active_repos and not hub_config.allow_same_repo_parallel(row['repo']):
                 continue
             deps = [db.execute('SELECT state FROM tasks WHERE id=?',(x,)).fetchone()[0] for x in json.loads(row['dependencies'])]
             if any(x!='done' for x in deps):

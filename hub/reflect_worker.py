@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Post-merge & post-task automatic reflection worker (inspired by poteto/brainmaxxing reflect).
+
+Captures lessons from tasks/PRs that experienced review rejections or repair turns into
+concise (<50 lines) single-topic markdown notes under `<root>/brain/lessons/`, routes
+enforceable items into `<root>/brain/lint-backlog.md`, and rebuilds `brain/index.md`
+mechanically at zero token cost.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import time
+
+_SELF_DIR = Path(__file__).resolve().parent
+for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+
+import brain_index  # noqa: E402
+import hub_config  # noqa: E402
+
+ROOT = hub_config.ROOT
+SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slugify(text: str, fallback: str = "lesson") -> str:
+    s = SLUG_RE.sub("-", str(text or "").lower()).strip("-")
+    return (s[:48].strip("-") or fallback)
+
+
+def _load_state(path: Path) -> dict:
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {"reflected": {}}
+
+
+def _save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _is_structural_candidate(findings: list[str], changed_files: list[str]) -> bool:
+    blob = " ".join(findings).lower()
+    if any(k in blob for k in ("test", "lint", "leak", "path", "schema", "sha", "contract", "单测", "守卫", "泄露", "路径", "合同")):
+        return True
+    return any(f.startswith(("tests/", "scripts/", "hub/test_")) for f in changed_files)
+
+
+def reflect_merged_commit(
+    root: Path,
+    repo: str,
+    sha: str,
+    *,
+    commit_subject: str = "",
+    changed_files: list[str] | None = None,
+    repair_turns: int = 0,
+    findings: list[str] | None = None,
+    force: bool = False,
+) -> dict:
+    """Idempotently capture a concise post-merge lesson note when a merge had friction or findings."""
+    root = Path(root)
+    state_path = root / "state" / "reflect_state.json"
+    state = _load_state(state_path)
+    key = f"{repo}@{sha[:12]}"
+    if not force and key in state.get("reflected", {}):
+        return {"status": "skipped_duplicate", "key": key}
+
+    clean_findings = [brain_index.sanitize_brain_text(f).strip() for f in (findings or []) if str(f).strip()]
+    clean_files = [str(f).replace("\\", "/").lstrip("./") for f in (changed_files or []) if str(f).strip()]
+    clean_subject = brain_index.sanitize_brain_text(commit_subject or f"merge {sha[:12]}").strip()
+
+    # Durability & noise filter: only emit a durable note when there were actual repair turns or findings.
+    if not force and repair_turns <= 0 and not clean_findings:
+        state.setdefault("reflected", {})[key] = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "note": ""}
+        _save_state(state_path, state)
+        return {"status": "skipped_clean_merge", "key": key}
+
+    brain_dir = root / "brain"
+    lessons_dir = brain_dir / "lessons"
+    lessons_dir.mkdir(parents=True, exist_ok=True)
+    date_str = time.strftime("%Y-%m-%d", time.gmtime())
+    short_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:6]
+    slug = _slugify(clean_subject, fallback="merge-lesson")
+    note_path = lessons_dir / f"{date_str}-{slug}-{short_hash}.md"
+
+    structural = _is_structural_candidate(clean_findings, clean_files)
+    lines = [
+        f"# {clean_subject[:80]}",
+        "",
+        f"- Repo: `{repo}` (`{sha[:12]}`)",
+        f"- Repair turns: `{int(repair_turns)}`",
+        f"- Structural enforcement candidate: `{'yes' if structural else 'review'}`",
+    ]
+    if clean_files:
+        lines.append(f"- Files: {', '.join(f'`{f}`' for f in clean_files[:8])}")
+    if clean_findings:
+        lines.append("")
+        lines.append("## Findings / Friction")
+        for item in clean_findings[:6]:
+            lines.append(f"- {item[:180]}")
+    lines.append("")
+    lines.append("## Next Structural Action")
+    if structural:
+        lines.append("- Encode the root cause as a static guard or regression test with a clear replacement hint, then delete redundant prose rules.")
+    else:
+        lines.append("- Verify whether this recurs across >= 2 tasks before promoting into a lint rule or skill update.")
+
+    note_path.write_text("\n".join(lines[:48]) + "\n", encoding="utf-8")
+
+    backlog_updated = False
+    if structural and clean_findings:
+        backlog_path = brain_dir / "lint-backlog.md"
+        existing = backlog_path.read_text(encoding="utf-8") if backlog_path.is_file() else "# Lint & Structural Guard Backlog\n\n"
+        marker = f"({repo}@{sha[:12]})"
+        if marker not in existing:
+            entry = f"- [ ] {clean_findings[0][:140]} {marker} -> [[lessons/{note_path.stem}]]\n"
+            backlog_path.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
+            backlog_updated = True
+
+    idx_result = brain_index.rebuild_brain_index(brain_dir)
+    state.setdefault("reflected", {})[key] = {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "note": f"lessons/{note_path.stem}",
+        "backlog_updated": backlog_updated,
+    }
+    _save_state(state_path, state)
+    return {
+        "status": "written",
+        "key": key,
+        "note_path": str(note_path),
+        "backlog_updated": backlog_updated,
+        "index": idx_result,
+    }
+
+
+def reflect_recent_tasks(root: Path, *, limit: int = 20) -> list[dict]:
+    """Scan recently finished tasks in tasks.db that had retries/review findings and reflect them."""
+    root = Path(root)
+    db_path = root / "tasks" / "tasks.db"
+    if not db_path.is_file():
+        return []
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    results: list[dict] = []
+    try:
+        rows = conn.execute(
+            "SELECT id, repo, title, attempts, result, updated FROM tasks "
+            "WHERE state IN ('done', 'review') ORDER BY updated DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        for row in rows:
+            try:
+                res = json.loads(row["result"] or "{}")
+            except json.JSONDecodeError:
+                res = {}
+            head = str(res.get("head") or row["id"])
+            attempts = int(row["attempts"] or 0)
+            recovery = str(res.get("recovery") or "").strip()
+            findings = []
+            if recovery:
+                findings.append(recovery)
+            arb = res.get("gemini_arbiter")
+            if isinstance(arb, dict) and arb.get("reason"):
+                findings.append(f"Arbiter {arb.get('verdict', '')}: {arb.get('reason')}")
+            if attempts > 1 or findings:
+                out = reflect_merged_commit(
+                    root,
+                    str(row["repo"] or hub_config.get_default_repo()),
+                    head,
+                    commit_subject=str(row["title"] or row["id"]),
+                    repair_turns=max(0, attempts - 1),
+                    findings=findings,
+                )
+                results.append(out)
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Automatically reflect completed tasks/merges into brain vault.")
+    ap.add_argument("--root", default=str(ROOT), help="Autoloop hub root directory")
+    ap.add_argument("--limit", type=int, default=20, help="Recent completed tasks to inspect")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    args = ap.parse_args(argv)
+
+    outcomes = reflect_recent_tasks(Path(args.root), limit=args.limit)
+    written = [o for o in outcomes if o.get("status") == "written"]
+    payload = {"inspected": len(outcomes), "written": len(written), "outcomes": outcomes}
+    if args.as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"[reflect_worker] inspected={len(outcomes)} written={len(written)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

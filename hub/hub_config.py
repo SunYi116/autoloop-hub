@@ -88,9 +88,50 @@ def get_repo_policy(repo: str | None = None) -> dict:
     policy.setdefault("forbidden_files", [])
     policy.setdefault("pinned_files", {})
     policy.setdefault("verify_commands", [])
+    policy.setdefault("sandbox_test_commands", [])
+    policy.setdefault("allow_same_repo_parallel", False)
+    policy.setdefault("fast_lane", {"enabled": False})
     policy.setdefault("memory_doc", "")
     policy["auto_deliver_labels"] = auto_deliver_labels(target)
     return policy
+
+
+def max_parallel_workers() -> int:
+    """Maximum concurrent non-experiment worker slots (default 1 for backwards compatibility; cap 6)."""
+    env_val = (os.environ.get("AUTOLOOP_MAX_PARALLEL_WORKERS") or "").strip()
+    raw = env_val if env_val else load_hub_config().get("max_parallel_workers", 1)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 1
+    return max(1, min(6, val))
+
+
+def allow_same_repo_parallel(repo: str) -> bool:
+    explicit = (load_hub_config().get("repos") or {}).get(repo) or {}
+    return bool(explicit.get("allow_same_repo_parallel", False))
+
+
+def sandbox_test_commands(repo: str) -> list[str]:
+    """Allowlisted CPU/read-only test commands models may self-run inside an offline sandbox."""
+    explicit = (load_hub_config().get("repos") or {}).get(repo) or {}
+    raw = explicit.get("sandbox_test_commands")
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return []
+
+
+def scheduler_config() -> dict:
+    """Configuration for the autonomous non-coding scheduler_worker.py."""
+    raw = load_hub_config().get("scheduler")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    cfg.setdefault("enabled", False)
+    cfg.setdefault("backlog_files", ["todos.md"])
+    cfg.setdefault("target_queue_depth", max(2, max_parallel_workers()))
+    cfg.setdefault("max_spawn_per_cycle", 2)
+    cfg.setdefault("max_daily_tasks", 12)
+    cfg.setdefault("cooldown_seconds", 300)
+    return cfg
 
 
 def vm_profile(repo: str) -> str:

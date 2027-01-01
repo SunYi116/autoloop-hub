@@ -153,6 +153,7 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
       },
     };
   };
+  const isFastLanePr = (prObj: any) => has(prObj, "fast-lane");
   const guarded: DeliveryIO = {
     ...io,
     attestReviewOnly: true,
@@ -177,6 +178,9 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
           current.head.repo?.full_name !== repo) throw new Error("等待隔离 VM 检查时 PR 已变化");
       if (!has(current, "deliver") || has(current, "deliver-review"))
         throw new Error("等待隔离 VM 检查时交付标记已变化");
+      if (isFastLanePr(current) && Boolean(repoPolicy.fast_lane?.enabled) && Boolean(repoPolicy.fast_lane?.skip_vm_gate)) {
+        return merge(current, config);
+      }
       const { statuses } = await rawApi(`commits/${head}/status?per_page=100`);
       const vm = statuses.find((item: any) => item.context === "isolated-vm-cpu");
       if (vm?.state === "success") return merge(current, config);

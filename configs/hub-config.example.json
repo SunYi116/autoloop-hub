@@ -9,6 +9,15 @@
     "email": ""
   },
   "gpu_lease": "locks/gpu.lock",
+  "max_parallel_workers": 2,
+  "scheduler": {
+    "enabled": false,
+    "backlog_files": ["todos.md"],
+    "target_queue_depth": 2,
+    "max_spawn_per_cycle": 2,
+    "max_daily_tasks": 12,
+    "cooldown_seconds": 300
+  },
   "experiment_runners": {},
   "selfheal_repo": "",
   "codex_provider": {
@@ -58,6 +67,15 @@
       "pinned_files": {},
       "vm_profile": "",
       "verify_commands": [],
+      "sandbox_test_commands": [],
+      "allow_same_repo_parallel": false,
+      "fast_lane": {
+        "enabled": false,
+        "skip_vm_gate": false,
+        "allowed_paths": ["docs/**", "*.md", "tests/**", "hub/test_*.py", "configs/*.example.*", "skills/**"],
+        "max_files": 6,
+        "labels": ["deliver", "autofix", "fast-lane"]
+      },
       "memory_doc": "",
       "auto_deliver_labels": ["deliver", "autofix"]
     }

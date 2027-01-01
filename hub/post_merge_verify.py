@@ -177,6 +177,17 @@ def main():
                     run([sys.executable, str(ROOT / "bin" / "publish_shared_memory.py")], timeout=60)
             except Exception as exc:
                 print(f"[post_merge_verify] WARN shared-memory publish failed: {exc}", file=sys.stderr)
+        try:
+            import reflect_worker
+            subj = run([GIT, "log", "-n", "1", "--pretty=format:%s"], cwd=MIRROR, timeout=15).stdout.strip()
+            changed = [
+                ln.strip()
+                for ln in run([GIT, "diff-tree", "--no-commit-id", "--name-only", "-r", head_sha], cwd=MIRROR, timeout=15).stdout.splitlines()
+                if ln.strip()
+            ]
+            reflect_worker.reflect_merged_commit(ROOT, REPO, head_sha, commit_subject=subj, changed_files=changed)
+        except Exception as exc:
+            print(f"[post_merge_verify] WARN reflect_worker failed: {exc}", file=sys.stderr)
         print(f"[post_merge_verify] OK repo={REPO} sha={head_sha[:12]}")
         return 0
 
