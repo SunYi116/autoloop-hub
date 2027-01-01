@@ -334,10 +334,10 @@ def run_model(task, root, folder, before, prompt):
         call=telemetry.start('codex-task',TASK_MODEL,task.get('id'))
         try:
             with stdout.open('w') as out, stem.with_suffix('.stderr').open('w') as err:
-                run=sp.run([str(CODEX),'exec','--ignore-user-config','--disable','memories','--skip-git-repo-check',
+                run=sp.run([str(CODEX),'exec','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories','--skip-git-repo-check',
                             '--sandbox','workspace-write' if before else 'read-only','-m',TASK_MODEL,'--json',
                             '-c',f'model_reasoning_effort="{DEVELOP_REASONING_EFFORT}"','-c','approval_policy="never"','-o',str(output),'-'],
-                           input=prompt,text=True,cwd=folder,stdout=out,stderr=err,
+                           input=prompt,text=True,cwd=folder,env=hub_config.codex_provider_env(),stdout=out,stderr=err,
                            timeout=MODEL_TIMEOUT if attempt==1 else MODEL_RETRY_TIMEOUT)
         except sp.TimeoutExpired as error:
             if attempt==2:
@@ -444,10 +444,10 @@ def review_candidate(task, root, folder, sha):
         status = None
         try:
             with stdout.open('w') as out, stderr.open('w') as err:
-                run = sp.run([str(CODEX),'exec','--ignore-user-config','--disable','memories',
+                run = sp.run([str(CODEX),'exec','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories',
                               '--sandbox','read-only','-m',TASK_MODEL,'--json','--output-schema',str(schema),
                               '-c','model_reasoning_effort="high"','-c','approval_policy="never"',
-                              '-o',str(report),'-'],input=prompt,text=True,cwd=folder,
+                              '-o',str(report),'-'],input=prompt,text=True,cwd=folder,env=hub_config.codex_provider_env(),
                              stdout=out,stderr=err,timeout=300)
             if run.returncode:
                 diagnostic = stderr.read_text(encoding='utf-8') + stdout.read_text(encoding='utf-8')
