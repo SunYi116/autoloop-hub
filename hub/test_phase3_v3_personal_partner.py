@@ -786,6 +786,131 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             self.assertFalse(r_err["sent"])
             self.assertIn("TimeoutExpired", r_err["reason"])
 
+    def test_mobile_image_ocr_vlm_redaction_fallback_and_size_caps(self) -> None:
+        tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td) / "harvest"
+
+            # 1. VLM OCR succeeds, redacts secrets, drops raw base64 (never written to disk)
+            res_ok = mobile_intake.ingest_mobile_payload(
+                hdir,
+                {
+                    "kind": "image_ocr",
+                    "source_app": "ios-screenshot",
+                    "title": "截屏笔记",
+                    "image_base64": f"data:image/png;base64,{tiny_png_b64}",
+                    "fallback_text": "rough ios ocr",
+                },
+                ocr_fn=lambda b64, mime: (f"精准正文：今天气温 -1°C，Authorization: Bearer secret_vlm_777\n摘要：降温注意保暖", "vlm-test"),
+            )
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["kind"], "image_ocr")
+            body_ok = Path(res_ok["path"]).read_text(encoding="utf-8")
+            self.assertIn("精准正文：今天气温 -1°C", body_ok)
+            self.assertIn("OCR-Engine: `vlm-test`", body_ok)
+            self.assertNotIn("secret_vlm_777", body_ok)
+            self.assertNotIn(tiny_png_b64, body_ok)
+
+            # 2. VLM fails/returns empty -> gracefully falls back to fallback_text
+            res_fb = mobile_intake.ingest_mobile_payload(
+                hdir,
+                {
+                    "kind": "image_ocr",
+                    "source_app": "ios-screenshot",
+                    "image_base64": tiny_png_b64,
+                    "fallback_text": "离线兜底文本",
+                },
+                ocr_fn=lambda b64, mime: ("", "timeout"),
+            )
+            fb_body = Path(res_fb["path"]).read_text(encoding="utf-8")
+            self.assertIn("离线兜底文本", fb_body)
+            self.assertIn("OCR-Engine: `fallback`", fb_body)
+
+            # 3. Invalid base64 rejected fast
+            with self.assertRaises(ValueError):
+                mobile_intake.ingest_mobile_payload(
+                    hdir,
+                    {"kind": "image_ocr", "image_base64": "!!!not-base64!!!"},
+                    ocr_fn=lambda b64, mime: ("ok", "m"),
+                )
+
+            # 4. HTTP handler allows larger image_ocr body while still enforcing max_body_bytes on non-image share
+            handler = mobile_intake.make_handler(
+                hdir,
+                "tok_vlm_1",
+                max_body_bytes=256,
+                max_image_body_bytes=4096,
+                max_per_minute=10,
+                ocr_fn=lambda b64, mime: ("清晰识别结果", "vlm-http"),
+            )
+            srv = mobile_intake.HTTPServer(("127.0.0.1", 0), handler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                url = f"http://127.0.0.1:{port}/v1/mobile/intake"
+                # Oversized `share` (>256B) still gets 413
+                big_share = json.dumps({"kind": "share", "text": "x" * 400}).encode("utf-8")
+                with self.assertRaises(urllib.error.HTTPError) as ctx413:
+                    urllib.request.urlopen(urllib.request.Request(url, data=big_share, headers={"Authorization": "Bearer tok_vlm_1"}, method="POST"))
+                self.assertEqual(ctx413.exception.code, 413)
+
+                # Larger `image_ocr` (>256B, <=4096B) succeeds with 200
+                img_payload = json.dumps({"kind": "image_ocr", "image_base64": tiny_png_b64, "title": "t" * 200}).encode("utf-8")
+                self.assertGreater(len(img_payload), 256)
+                with urllib.request.urlopen(urllib.request.Request(url, data=img_payload, headers={"Authorization": "Bearer tok_vlm_1"}, method="POST")) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body_resp = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body_resp.get("ocr_engine"), "vlm-http")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 5. run_vision_ocr disabled guard + primary->fallback model failover with list content
+            from unittest.mock import patch
+
+            txt_off, err_off = mobile_intake.run_vision_ocr(tiny_png_b64, cfg={"enabled": False})
+            self.assertEqual((txt_off, err_off), ("", "vision_ocr_disabled"))
+
+            seen_models: list[str] = []
+
+            class _FakeResp:
+                def __init__(self, payload: dict) -> None:
+                    self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+                def read(self) -> bytes:
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            def fake_urlopen(req, timeout=30):
+                body = json.loads(req.data.decode("utf-8"))
+                seen_models.append(body["model"])
+                if body["model"] == "m-primary":
+                    return _FakeResp({"choices": [{"message": {"content": ""}}]})
+                return _FakeResp({"choices": [{"message": {"content": [{"type": "text", "text": "多模态回退成功"}]}}]})
+
+            with patch.dict(os.environ, {"TEST_VLM_KEY": "k_test_only"}, clear=False), \
+                 patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+                txt_vlm, used_model = mobile_intake.run_vision_ocr(
+                    tiny_png_b64,
+                    cfg={
+                        "enabled": True,
+                        "base_url": "https://example.invalid/v1",
+                        "model": "m-primary",
+                        "fallback_models": ["m-fallback"],
+                        "env_key": "TEST_VLM_KEY",
+                        "timeout_seconds": 15,
+                    },
+                )
+            self.assertEqual(seen_models, ["m-primary", "m-fallback"])
+            self.assertEqual(used_model, "m-fallback")
+            self.assertEqual(txt_vlm, "多模态回退成功")
+
 
 if __name__ == "__main__":
     unittest.main()
