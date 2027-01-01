@@ -106,11 +106,84 @@ def emit_hub_event(payload: dict) -> bool:
     return res.returncode == 0
 
 
+def discover_active_codex_models(codex_home: Path | None = None) -> list[str]:
+    """Read Codex CLI's live models_cache.json and return supported model slugs ordered by priority."""
+    home = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    cache = home / "models_cache.json"
+    if not cache.exists():
+        return []
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        return []
+    listed = [m for m in models if isinstance(m, dict) and m.get("slug") and m.get("visibility") == "list"]
+    pool = listed or [m for m in models if isinstance(m, dict) and m.get("slug")]
+    pool.sort(key=lambda m: (int(m.get("priority", 999)) if str(m.get("priority", "")).isdigit() else 999, str(m.get("slug"))))
+    seen: list[str] = []
+    for item in pool:
+        slug = str(item["slug"]).strip()
+        if slug and slug not in seen:
+            seen.append(slug)
+    return seen
+
+
+def sync_codex_models(*, codex_home: Path | None = None, rules_path: Path | None = None) -> list[str]:
+    """Auto-heal stale Codex model names in config.toml and rules.json using live models_cache.json."""
+    home = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    active = discover_active_codex_models(home)
+    if not active:
+        return []
+    preferred = active[0]
+    valid = set(active)
+    changes: list[str] = []
+
+    cfg_toml = home / "config.toml"
+    if cfg_toml.exists():
+        try:
+            raw = cfg_toml.read_text(encoding="utf-8")
+            m = re.search(r'^(model\s*=\s*")([^"]+)(")', raw, flags=re.MULTILINE)
+            if m and m.group(2) not in valid:
+                old = m.group(2)
+                updated = raw[:m.start()] + f'{m.group(1)}{preferred}{m.group(3)}' + raw[m.end():]
+                tmp = cfg_toml.with_suffix(".toml.tmp")
+                tmp.write_text(updated, encoding="utf-8")
+                tmp.replace(cfg_toml)
+                changes.append(f"config.toml:{old}->{preferred}")
+        except Exception:
+            pass
+
+    rpath = rules_path if rules_path is not None else (ROOT / "rules.json")
+    if rpath.exists():
+        try:
+            data = json.loads(rpath.read_text(encoding="utf-8"))
+            agents = data.get("agents") if isinstance(data, dict) else None
+            dirty = False
+            if isinstance(agents, dict):
+                for name, spec in agents.items():
+                    if not isinstance(spec, dict) or spec.get("use") != "codex":
+                        continue
+                    old = str(spec.get("model") or "").strip()
+                    if old and old not in valid:
+                        spec["model"] = preferred
+                        changes.append(f"rules.json:{name}:{old}->{preferred}")
+                        dirty = True
+            if dirty:
+                tmp = rpath.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                tmp.replace(rpath)
+        except Exception:
+            pass
+    return changes
+
+
 def trigger_delivery_retry(repo: str, number: int, reason: str) -> bool:
     cli = Path(hub_config.resolve_cmd("agent-autoloop", fallback="~/.local/bin/agent-autoloop"))
     if not cli.exists():
         return False
-    repo_cfg = hub_config.get_repo_config(repo)
+    repo_cfg = hub_config.get_repo_policy(repo)
     rule_name = str(repo_cfg.get("delivery_rule") or "").strip() or None
     res = subprocess.run(
         build_delivery_run_command(cli, repo, number, reason, rule_name=rule_name),
@@ -235,6 +308,7 @@ def check_tasks(db, state: dict, *, now: float, emitter=emit_hub_event, alert_lo
 def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, alert_log: Path = ALERT_LOG) -> dict:
     ts = time.time() if now is None else now
     state = load_state(state_file)
+    synced_models = sync_codex_models()
     gh_bin = hub_config.resolve_cmd("gh", fallback="~/.local/bin/gh")
     repos = hub_config.get_all_repos()
     pr_res = check_prs(repos, state, now=ts, gh_bin=gh_bin, alert_log=alert_log)
@@ -244,12 +318,17 @@ def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, ale
     finally:
         db.close()
     save_state(state, state_file)
-    return {"retried": pr_res["retried"], "pr_alerts": pr_res["alerted"], "task_alerts": task_alerts}
+    return {
+        "synced_models": synced_models,
+        "retried": pr_res["retried"],
+        "pr_alerts": pr_res["alerted"],
+        "task_alerts": task_alerts,
+    }
 
 
 if __name__ == "__main__":
     summary = run_watchdog()
     print(
-        f"WATCHDOG_OK retried={len(summary['retried'])} "
+        f"WATCHDOG_OK synced_models={len(summary['synced_models'])} retried={len(summary['retried'])} "
         f"pr_alerts={len(summary['pr_alerts'])} task_alerts={len(summary['task_alerts'])}"
     )

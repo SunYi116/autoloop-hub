@@ -37,6 +37,53 @@ class WatchdogTests(unittest.TestCase):
         custom = cron_watchdog.build_delivery_run_command(bin_path, "org/demo-repo", 97, "r", rule_name="Custom Rule")
         self.assertEqual(custom[2], "Custom Rule")
 
+    def test_trigger_delivery_retry_reads_repo_policy_and_calls_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cli = Path(tmp) / "agent-autoloop"
+            fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            seen = []
+            def fake_sub(cmd, **_kw):
+                seen.append(cmd)
+                return type("R", (), {"returncode": 0})()
+            with patch.object(cron_watchdog.hub_config, "resolve_cmd", return_value=str(fake_cli)), \
+                 patch.object(cron_watchdog.hub_config, "get_repo_policy", return_value={"delivery_rule": "Deliver Demo"}), \
+                 patch.object(cron_watchdog.subprocess, "run", side_effect=fake_sub):
+                ok = cron_watchdog.trigger_delivery_retry("org/demo", 12, "transient")
+            self.assertTrue(ok)
+            self.assertEqual(seen[0], [str(fake_cli), "run", "Deliver Demo", "--subject", "org/demo#12", "--reason", "transient"])
+
+    def test_sync_codex_models_updates_stale_toml_and_rules_without_touching_claude(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_home = Path(tmp) / ".codex"
+            codex_home.mkdir()
+            (codex_home / "models_cache.json").write_text(json.dumps({
+                "models": [
+                    {"slug": "gpt-hidden", "priority": 1, "visibility": "hide"},
+                    {"slug": "gpt-next-gen", "priority": 2, "visibility": "list"},
+                    {"slug": "gpt-prev-gen", "priority": 3, "visibility": "list"},
+                ]
+            }), encoding="utf-8")
+            cfg = codex_home / "config.toml"
+            cfg.write_text('model = "gpt-retired"\nmodel_reasoning_effort = "medium"\n', encoding="utf-8")
+            rules = Path(tmp) / "rules.json"
+            rules.write_text(json.dumps({
+                "agents": {
+                    "codex": {"use": "codex", "model": "gpt-retired"},
+                    "codex-ok": {"use": "codex", "model": "gpt-prev-gen"},
+                    "claude": {"use": "claude", "model": "claude-opus-5-5"},
+                }
+            }), encoding="utf-8")
+            changes = cron_watchdog.sync_codex_models(codex_home=codex_home, rules_path=rules)
+            self.assertEqual(changes, [
+                "config.toml:gpt-retired->gpt-next-gen",
+                "rules.json:codex:gpt-retired->gpt-next-gen",
+            ])
+            self.assertIn('model = "gpt-next-gen"', cfg.read_text(encoding="utf-8"))
+            updated_rules = json.loads(rules.read_text(encoding="utf-8"))
+            self.assertEqual(updated_rules["agents"]["codex"]["model"], "gpt-next-gen")
+            self.assertEqual(updated_rules["agents"]["codex-ok"]["model"], "gpt-prev-gen")
+            self.assertEqual(updated_rules["agents"]["claude"]["model"], "claude-opus-5-5")
+
     def test_transient_delivery_failure_retries_up_to_cap_then_alerts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -127,6 +174,51 @@ class WatchdogTests(unittest.TestCase):
                 )
             finally:
                 db.close()
+
+    def test_delivery_dynamic_model_patcher_is_idempotent(self):
+        import sys as _sys
+        scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+        if scripts_dir not in _sys.path:
+            _sys.path.insert(0, scripts_dir)
+        import patch_delivery_dynamic_model as pdm
+
+        sample_policy = (
+            'import { createHash } from "node:crypto";\n'
+            'const DEFAULT_MODEL = "gpt-6.2-sol";\n'
+            'export function reviewCovers(r, reviewers, e) { return reviewers.every(({ command, model = DEFAULT_MODEL }) => !!model); }\n'
+            'export function reviewSignature(reviewers) { const model = DEFAULT_MODEL; return model; }\n'
+        )
+        p1 = pdm.patch_review_policy_text(sample_policy)
+        self.assertIn("export function resolveDefaultCodexModel(", p1)
+        self.assertNotIn('DEFAULT_MODEL = "gpt-6.2-sol"', p1)
+        self.assertEqual(pdm.patch_review_policy_text(p1), p1)
+
+        sample_review = (
+            'import { reviewCovers, reviewSignature, selectReview, type SharedPolicy } from "./review-policy.ts";\n'
+            'export function codexCommand(output: string, effort: string,\n'
+            '  model = "gpt-6.2-sol",\n'
+            '  options: { ephemeral?: boolean; resume?: string } = {},\n'
+            ') {}\n'
+            'const SESSION_GONE_RE = /session/i;\n'
+            '  const { command, model = "gpt-6.2-sol" } = reviewer;\n'
+            '  const makeArgv = (resume?: string) =>\n'
+            '    command ?? [\n'
+            '      findProgram("codex", inTheApp),\n'
+            '      ...codexCommand(output, effort, model, { ephemeral: !session.persist, resume }),\n'
+            '    ];\n'
+            '    if (!activeResume || command || !SESSION_GONE_RE.test(errText)) throw error;\n'
+            '    if (session.repo && session.prNumber !== undefined) {\n'
+            '      clearReviewSlot(session.repo, session.prNumber, session.slot, session.sessionDir);\n'
+            '    }\n'
+            '    activeResume = undefined;\n'
+            '    result = await execReviewerProcess(makeArgv(undefined), snapshotDir, changesFile, input.prompt);\n'
+            '  const reviewers = selectReview(config, agent, required, policy);\n'
+            '    const model = reviewer.model ?? "gpt-6.2-sol";\n'
+        )
+        r1 = pdm.patch_review_text(sample_review)
+        self.assertIn("MODEL_UNSUPPORTED_RE", r1)
+        self.assertIn("resolveDefaultCodexModel(reviewer.model)", r1)
+        self.assertEqual(pdm.patch_review_text(r1), r1)
 
 
 if __name__ == "__main__":

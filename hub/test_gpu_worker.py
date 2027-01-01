@@ -216,6 +216,32 @@ class RunnerConfigTests(unittest.TestCase):
                 err = gpu_worker.run_preflight({'min_disk_gb': 15}, hosts_path=hp)
                 self.assertIn('low disk space', err or '')
 
+    def test_preflight_passes_remote_vendor_and_ld_library_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hp = Path(tmp) / 'hosts.json'
+            hp.write_text(json.dumps({
+                'gpus': {'gpu0': {'ssh': ['ssh-gpu']}},
+                'demo_runner': {
+                    'remote_python': '/opt/py/bin/python',
+                    'remote_base': '/srv/exp',
+                    'remote_vendor': '/srv/onnx:/srv/vendor',
+                    'remote_ld_library_path': '/srv/cuda/lib',
+                    'preflight_imports': ['onnxruntime'],
+                },
+            }), encoding='utf-8')
+            calls = []
+            def fake_run(cmd, **_kw):
+                calls.append(cmd)
+                if any('df -BG' in str(c) for c in cmd):
+                    return type('R', (), {'returncode': 0, 'stdout': 'Avail\n50G\n', 'stderr': ''})()
+                return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+            with patch.object(gpu_worker.subprocess, 'run', side_effect=fake_run):
+                err = gpu_worker.run_preflight({'runner': 'demo-runner', 'min_disk_gb': 15}, hosts_path=hp)
+            self.assertIsNone(err)
+            imp_cmd = ' '.join(calls[-1])
+            self.assertIn('PYTHONPATH=/srv/onnx:/srv/vendor:/srv/exp/eval_pkgs:$PYTHONPATH', imp_cmd)
+            self.assertIn('LD_LIBRARY_PATH=/srv/cuda/lib:$LD_LIBRARY_PATH', imp_cmd)
+
 
 if __name__ == '__main__':
     unittest.main()
