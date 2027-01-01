@@ -19,11 +19,30 @@ class WatchdogTests(unittest.TestCase):
         self.assertTrue(cron_watchdog.is_transient_delivery_failure("Failed to connect to github.com port 443: timed out"))
         self.assertFalse(cron_watchdog.is_transient_delivery_failure("审查清单第 1、2 条还没有写处理决定。"))
 
+    def test_build_emit_command_uses_named_flags(self):
+        bin_path = Path("/usr/local/bin/agent-autoloop")
+        cmd = cron_watchdog.build_emit_command(
+            bin_path,
+            {"type": "pull_request.synchronize", "id": "w-1", "subject": "o/r#9", "summary": "retry", "detail": "{}", "link": "https://example.com"},
+        )
+        self.assertEqual(cmd[:3], [str(bin_path), "emit", "pull_request.synchronize"])
+        self.assertIn("--subject", cmd)
+        self.assertIn("o/r#9", cmd)
+        self.assertIn("--id", cmd)
+
+    def test_build_delivery_run_command_targets_repo_rule_and_subject(self):
+        bin_path = Path("/usr/local/bin/agent-autoloop")
+        cmd = cron_watchdog.build_delivery_run_command(bin_path, "org/demo-repo", 97, "transient retry")
+        self.assertEqual(cmd, [str(bin_path), "run", "交付 · demo-repo", "--subject", "org/demo-repo#97", "--reason", "transient retry"])
+        custom = cron_watchdog.build_delivery_run_command(bin_path, "org/demo-repo", 97, "r", rule_name="Custom Rule")
+        self.assertEqual(custom[2], "Custom Rule")
+
     def test_transient_delivery_failure_retries_up_to_cap_then_alerts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             alert_log = root / "alerts.log"
             state = {"retries": {}, "alerts": {}}
+            retried_calls = []
             emitted = []
             now = 1_800_000_000.0
             head = "a" * 40
@@ -35,6 +54,10 @@ class WatchdogTests(unittest.TestCase):
             def fake_status(_repo, _head, _gh):
                 return "failure", "审查没有完成：transient reset", now - 3600
 
+            def fake_retry(repo, number, reason):
+                retried_calls.append((repo, number, reason))
+                return True
+
             def fake_emit(payload):
                 emitted.append(payload)
                 return True
@@ -44,16 +67,17 @@ class WatchdogTests(unittest.TestCase):
                 t = now + i * (cron_watchdog.RETRY_COOLDOWN_S + 5)
                 res = cron_watchdog.check_prs(
                     ["org/repo"], state, now=t, gh_bin="gh",
-                    list_prs_fn=fake_list, status_fn=fake_status, emitter=fake_emit, alert_log=alert_log,
+                    list_prs_fn=fake_list, status_fn=fake_status, retry_fn=fake_retry, emitter=fake_emit, alert_log=alert_log,
                 )
                 self.assertEqual(res["retried"], [f"org/repo#97@{head[:12]}"])
                 self.assertEqual(res["alerted"], [])
+            self.assertEqual(len(retried_calls), cron_watchdog.MAX_RETRIES)
 
             # 4th pass exhausts retries and emits exactly one deduplicated stall alert
             t4 = now + 4 * (cron_watchdog.RETRY_COOLDOWN_S + 5)
             res4 = cron_watchdog.check_prs(
                 ["org/repo"], state, now=t4, gh_bin="gh",
-                list_prs_fn=fake_list, status_fn=fake_status, emitter=fake_emit, alert_log=alert_log,
+                list_prs_fn=fake_list, status_fn=fake_status, retry_fn=fake_retry, emitter=fake_emit, alert_log=alert_log,
             )
             self.assertEqual(res4["retried"], [])
             self.assertEqual(res4["alerted"], ["org/repo#97"])
@@ -62,7 +86,7 @@ class WatchdogTests(unittest.TestCase):
             # 5th pass does not duplicate the alert
             res5 = cron_watchdog.check_prs(
                 ["org/repo"], state, now=t4 + 600, gh_bin="gh",
-                list_prs_fn=fake_list, status_fn=fake_status, emitter=fake_emit, alert_log=alert_log,
+                list_prs_fn=fake_list, status_fn=fake_status, retry_fn=fake_retry, emitter=fake_emit, alert_log=alert_log,
             )
             self.assertEqual(res5["alerted"], [])
 
