@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hub"))
+sys.path.insert(0, str(ROOT / "memory"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import cron_watchdog
@@ -208,6 +209,66 @@ class SelfHealTests(unittest.TestCase):
                     self.assertIn("git revert --no-edit bad0000000001111", row["goal"])
                 finally:
                     db.close()
+
+    def test_tier1_retries_review_unavailable_and_worker_salvages_completed_stdout(self):
+        import worker
+
+        # 1. Watchdog Tier-1 matches Chinese review_unavailable error and diagnosis.kind,
+        # while still refusing real review_failed findings or code tracebacks.
+        self.assertTrue(
+            cron_watchdog.is_transient_task_error(
+                "Codex独立审查尚未完成，候选提交已保留且未提交草稿PR，当前不具备安全推进条件。"
+            )
+        )
+        self.assertTrue(
+            cron_watchdog.is_transient_task_error(
+                "unknown localized hold message",
+                json.dumps({"diagnosis": {"kind": "review_unavailable"}}),
+            )
+        )
+        self.assertFalse(
+            cron_watchdog.is_transient_task_error(
+                "Codex 审查提出问题：real bug",
+                json.dumps({"diagnosis": {"kind": "review_failed"}}),
+            )
+        )
+        self.assertFalse(
+            cron_watchdog.is_transient_task_error(
+                "AttributeError: broken",
+                json.dumps({"diagnosis": {"kind": "review_unavailable"}}),
+            )
+        )
+
+        # 2. Worker salvages valid completed JSON agent_message emitted before TimeoutExpired
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout_file = Path(tmp) / "codex-review-1.stdout"
+            stdout_file.write_text(
+                "\n".join([
+                    json.dumps({"type": "item.started", "item": {"id": "1", "type": "reasoning"}}),
+                    json.dumps({
+                        "type": "item.completed",
+                        "item": {
+                            "id": "2",
+                            "type": "agent_message",
+                            "text": json.dumps({"findings": ["file.py:10 real bug"], "suggestions": ["minor style"]}),
+                        },
+                    }),
+                ]),
+                encoding="utf-8",
+            )
+            salvaged = worker._salvage_review_stdout(stdout_file)
+            self.assertEqual(salvaged, {"findings": ["file.py:10 real bug"], "suggestions": ["minor style"]})
+
+            bad_stdout = Path(tmp) / "incomplete.stdout"
+            bad_stdout.write_text('{"type":"item.started"}\n', encoding="utf-8")
+            self.assertIsNone(worker._salvage_review_stdout(bad_stdout))
+
+        # 3. Single-gate pre-PR review skips repos with auto-delivery labels enabled
+        with patch.object(worker.hub_config, "auto_deliver_labels", return_value=["deliver", "autofix"]):
+            self.assertTrue(worker.should_skip_pre_pr_review("org/demo-repo", False))
+        with patch.object(worker.hub_config, "auto_deliver_labels", return_value=[]):
+            self.assertFalse(worker.should_skip_pre_pr_review("org/no-delivery-repo", False))
+            self.assertTrue(worker.should_skip_pre_pr_review("org/no-delivery-repo", True))
 
 
 if __name__ == "__main__":
