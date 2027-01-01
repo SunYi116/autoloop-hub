@@ -298,7 +298,10 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.harvest_dir).expanduser().resolve(), max_items=args.max_items
         )
         res = build_mirror_coach_brief(bdir, anchors, cadence=args.cadence)
-    print(json.dumps(res, ensure_ascii=False, indent=2))
+    try:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    except UnicodeEncodeError:
+        print(json.dumps(res, ensure_ascii=True, indent=2))
     return 0
 
 

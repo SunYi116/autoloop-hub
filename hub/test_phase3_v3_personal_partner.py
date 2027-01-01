@@ -153,6 +153,22 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
                 "--json",
             ])
             self.assertEqual(rc, 0)
+            # Regression guard: Windows cp1252 stdout must not raise UnicodeEncodeError
+            import io
+            from unittest.mock import patch
+            cp1252_out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+            with patch.object(sys, "stdout", cp1252_out):
+                self.assertEqual(
+                    harvest_collector.main([
+                        "--harvest-dir", str(hdir),
+                        "--state", str(state_path),
+                        "--brain-dir", str(bdir),
+                        "--coach-cadence", "daily",
+                        "--json",
+                    ]),
+                    0,
+                )
+                self.assertEqual(self_profile.main(["--brain-dir", str(bdir), "coach", "--harvest-dir", str(hdir)]), 0)
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE((bdir / "self").stat().st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE((bdir / "self" / "identity.md").stat().st_mode), 0o600)

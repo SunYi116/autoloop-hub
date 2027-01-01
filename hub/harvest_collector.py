@@ -518,9 +518,13 @@ def main(argv: list[str] | None = None) -> int:
             payload["mirror_coach"] = self_profile.build_mirror_coach_brief(bdir, anchors, cadence=args.coach_cadence)
 
     if args.as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
     else:
-        print(f"[harvest_collector] local={local_res['total']} exports={exp_res['imported']} rotated={len(rotated)}")
+        text = f"[harvest_collector] local={local_res['total']} exports={exp_res['imported']} rotated={len(rotated)}"
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(json.dumps(payload, ensure_ascii=True, indent=2) if args.as_json else text.encode("ascii", "replace").decode("ascii"))
     return 0
 
 
