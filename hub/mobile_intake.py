@@ -17,12 +17,14 @@ import base64
 from collections import deque
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -73,9 +75,11 @@ def mobile_intake_config() -> dict:
 def _clean_base64_image(raw_b64: str, default_mime: str = "image/jpeg") -> tuple[str, str]:
     s = str(raw_b64 or "").strip()
     mime = str(default_mime or "image/jpeg").strip().lower()
-    if s.startswith("data:") and ";base64," in s[:64]:
-        hdr, s = s.split(";base64,", 1)
-        cand_mime = hdr[5:].strip().lower()
+    head_low = s[:64].lower()
+    if head_low.startswith("data:") and ";base64," in head_low:
+        idx = head_low.index(";base64,")
+        cand_mime = head_low[5:idx].strip()
+        s = s[idx + len(";base64,") :]
         if cand_mime in ALLOWED_IMAGE_MIMES:
             mime = cand_mime
     if mime not in ALLOWED_IMAGE_MIMES:
@@ -101,10 +105,17 @@ def run_vision_ocr(image_b64: str, *, mime: str = "image/jpeg", cfg: dict | None
     env_key = str(vcfg.get("env_key") or "").strip()
     api_key = (os.environ.get(env_key) or "").strip() if env_key else ""
     primary = str(vcfg.get("model") or "").strip()
-    fallbacks = [str(m).strip() for m in (vcfg.get("fallback_models") or []) if str(m).strip()]
+    raw_fb = vcfg.get("fallback_models")
+    fallbacks = (
+        [str(m).strip() for m in raw_fb if str(m).strip()]
+        if isinstance(raw_fb, (list, tuple))
+        else []
+    )
     models = [m for m in [primary, *fallbacks] if m]
     if not base_url or not api_key or not models:
         return "", "vision_ocr_unconfigured"
+    if not base_url.lower().startswith(("https://", "http://")):
+        return "", "vision_ocr_invalid_url"
 
     norm_mime, clean_b64 = _clean_base64_image(image_b64, default_mime=mime)
     url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
@@ -124,16 +135,24 @@ def run_vision_ocr(image_b64: str, *, mime: str = "image/jpeg", cfg: dict | None
                 ],
             }],
         }, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-            method="POST",
-        )
         try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+                data = json.loads(resp.read(1048576).decode("utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                last_err = f"malformed_response:{model}"
+                continue
+            choices = data.get("choices")
+            first = choices[0] if isinstance(choices, list) and choices else None
+            msg = first.get("message") if isinstance(first, dict) else None
+            if not isinstance(msg, dict):
+                last_err = f"malformed_choice:{model}"
+                continue
             raw_content = msg.get("content")
             if isinstance(raw_content, list):
                 content = "\n".join(
@@ -146,7 +165,7 @@ def run_vision_ocr(image_b64: str, *, mime: str = "image/jpeg", cfg: dict | None
             if content:
                 return content, model
             last_err = f"empty_content:{model}"
-        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, json.JSONDecodeError, ValueError) as exc:
             last_err = f"{model}:{type(exc).__name__}"
     return "", last_err
 
@@ -331,15 +350,17 @@ class _RateLimiter:
     def __init__(self, max_per_minute: int) -> None:
         self.limit = max(1, int(max_per_minute))
         self.hits: deque[float] = deque()
+        self._lock = threading.Lock()
 
     def allow(self, now_ts: float | None = None) -> bool:
         now = time.time() if now_ts is None else float(now_ts)
-        while self.hits and (now - self.hits[0]) >= 60.0:
-            self.hits.popleft()
-        if len(self.hits) >= self.limit:
-            return False
-        self.hits.append(now)
-        return True
+        with self._lock:
+            while self.hits and (now - self.hits[0]) >= 60.0:
+                self.hits.popleft()
+            if len(self.hits) >= self.limit:
+                return False
+            self.hits.append(now)
+            return True
 
 
 def make_handler(
@@ -449,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         max_per_minute=int(cfg.get("max_per_minute") or 30),
         vision_ocr_cfg=cfg.get("vision_ocr"),
     )
-    server = HTTPServer((str(cfg.get("bind") or "127.0.0.1"), int(cfg.get("port") or 13358)), handler)
+    server = ThreadingHTTPServer((str(cfg.get("bind") or "127.0.0.1"), int(cfg.get("port") or 13358)), handler)
     print(f"[mobile_intake] listening on {cfg.get('bind')}:{cfg.get('port')}")
     try:
         server.serve_forever()

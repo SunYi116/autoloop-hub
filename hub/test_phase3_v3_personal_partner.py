@@ -866,20 +866,33 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-            # 5. run_vision_ocr disabled guard + primary->fallback model failover with list content
+            # 5. run_vision_ocr disabled guard, URL scheme validation, IncompleteRead/malformed JSON failover
+            import http.client
             from unittest.mock import patch
 
             txt_off, err_off = mobile_intake.run_vision_ocr(tiny_png_b64, cfg={"enabled": False})
             self.assertEqual((txt_off, err_off), ("", "vision_ocr_disabled"))
 
+            with patch.dict(os.environ, {"TEST_VLM_KEY": "k_test_only"}, clear=False):
+                txt_bad_url, err_bad_url = mobile_intake.run_vision_ocr(
+                    tiny_png_b64,
+                    cfg={
+                        "enabled": True,
+                        "base_url": "file:///etc/passwd",
+                        "model": "m-primary",
+                        "env_key": "TEST_VLM_KEY",
+                    },
+                )
+            self.assertEqual((txt_bad_url, err_bad_url), ("", "vision_ocr_invalid_url"))
+
             seen_models: list[str] = []
 
             class _FakeResp:
-                def __init__(self, payload: dict) -> None:
+                def __init__(self, payload) -> None:
                     self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-                def read(self) -> bytes:
-                    return self._raw
+                def read(self, amt: int = -1) -> bytes:
+                    return self._raw if amt < 0 else self._raw[:amt]
 
                 def __enter__(self):
                     return self
@@ -890,24 +903,26 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             def fake_urlopen(req, timeout=30):
                 body = json.loads(req.data.decode("utf-8"))
                 seen_models.append(body["model"])
-                if body["model"] == "m-primary":
-                    return _FakeResp({"choices": [{"message": {"content": ""}}]})
+                if body["model"] == "m-incomplete":
+                    raise http.client.IncompleteRead(b"partial")
+                if body["model"] == "m-malformed":
+                    return _FakeResp({"choices": [None]})
                 return _FakeResp({"choices": [{"message": {"content": [{"type": "text", "text": "多模态回退成功"}]}}]})
 
             with patch.dict(os.environ, {"TEST_VLM_KEY": "k_test_only"}, clear=False), \
                  patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
                 txt_vlm, used_model = mobile_intake.run_vision_ocr(
-                    tiny_png_b64,
+                    f"DATA:IMAGE/PNG;BASE64,{tiny_png_b64}",
                     cfg={
                         "enabled": True,
                         "base_url": "https://example.invalid/v1",
-                        "model": "m-primary",
-                        "fallback_models": ["m-fallback"],
+                        "model": "m-incomplete",
+                        "fallback_models": ["m-malformed", "m-fallback"],
                         "env_key": "TEST_VLM_KEY",
                         "timeout_seconds": 15,
                     },
                 )
-            self.assertEqual(seen_models, ["m-primary", "m-fallback"])
+            self.assertEqual(seen_models, ["m-incomplete", "m-malformed", "m-fallback"])
             self.assertEqual(used_model, "m-fallback")
             self.assertEqual(txt_vlm, "多模态回退成功")
 
