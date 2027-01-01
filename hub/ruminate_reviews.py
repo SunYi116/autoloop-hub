@@ -8,7 +8,6 @@ for structural enforcement (lint rules, static guards, or unit tests).
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 import datetime
 import json
 import os
@@ -17,6 +16,7 @@ import re
 import sqlite3
 import sys
 import time
+import urllib.parse
 
 ROOT = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (Path.home() / ".agent-autoloop"))
 
@@ -24,10 +24,10 @@ REDACT_PATTERNS = (
     re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
     re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"),
     re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)"),
-    re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{16,})"),
+    re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant|proj)?-?[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9_-]+|cli_[a-f0-9]{16})"),
 )
 LEADING_INDEX_RE = re.compile(r"^\s*(?:\d+[\.\)]\s*|[-*]\s*)+")
-HASH_OR_NUM_RE = re.compile(r"(?:\b[0-9a-f]{7,40}\b|#\d+|:\d+\b|\b\d{4}-\d{2}-\d{2}(?:T[\d:+-Z]+)?\b)", re.I)
+HASH_OR_NUM_RE = re.compile(r"(?:\b[0-9a-f]{7,40}\b|#\d+|:\d+\b|\b\d{4}-\d{2}-\d{2}(?:T[\d:+Z-]+)?\b)", re.I)
 NOISE_DETAIL_RE = re.compile(r"^(?:Codex|Opus)\s+正在修复提交\s+[0-9a-f]{7,40}\s+的独立审查意见", re.I)
 
 
@@ -109,6 +109,8 @@ def collect_repair_findings(root: Path, *, cutoff_ts: float) -> tuple[int, list[
             data = json.loads(req_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        if not isinstance(data, dict):
+            continue
         scanned += 1
         repo = str(data.get("repo") or "unknown")
         pr_num = data.get("number")
@@ -130,7 +132,11 @@ def collect_db_failures(root: Path, *, cutoff_ts: float) -> tuple[int, list[dict
         return 0, []
     items: list[dict] = []
     scanned = 0
-    conn = sqlite3.connect(str(db_path))
+    uri = f"file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error:
+        conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     try:
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}

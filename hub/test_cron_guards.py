@@ -239,6 +239,13 @@ class TestReviewRumination(unittest.TestCase):
             self.assertNotIn("正在修复提交", md)
             self.assertNotIn("One-off typo", md)
 
+    def test_timestamp_normalization_does_not_swallow_following_paths_or_words(self):
+        fp1 = ruminate_reviews.normalize_finding_key("2026-12-30T12:00:00Z/foo/bar.py failed")
+        fp2 = ruminate_reviews.normalize_finding_key("2026-12-30T12:00:00Z/baz/qux.py failed")
+        self.assertIn("foo bar py", fp1)
+        self.assertIn("baz qux py", fp2)
+        self.assertNotEqual(fp1, fp2)
+
 
 class TestNeatFreakMemoryAudit(unittest.TestCase):
     def test_audit_detects_stale_paths_duplicates_and_applies_meditate_threshold(self):
