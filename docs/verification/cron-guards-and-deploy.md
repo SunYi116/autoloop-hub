@@ -7,7 +7,7 @@
 - 5 点金丝雀安全热更新与一键回滚（`scripts/safe_deploy_hub.py`）
 
 ## How to trigger
-- 定时任务按 `crontab` 零 Token 运行；手工排障可运行 `cron_neat_freak_check.py --audit-memory`、`ruminate_reviews.py --days 30`、`cron_watchdog.py --dry-run` 或 `safe_deploy_hub.py --dry-run`。
+- 定时任务按 `crontab` 零 Token 运行；手工排障可运行 `cron_neat_freak_check.py --audit-memory`、`ruminate_reviews.py --days 30`、`cron_watchdog.py --dry-run` 或 `scripts/safe_deploy_hub.py --dry-run`。
 
 ## Verification commands & side effects
 ```bash

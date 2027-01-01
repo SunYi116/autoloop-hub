@@ -200,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     enqueued_docs_task = None
     try:
         import hub_config
-        default_repo = hub_config.default_repo()
+        default_repo = hub_config.get_default_repo()
     except Exception:
         default_repo = os.environ.get("AUTOLOOP_DEFAULT_REPO", "")
     repo_name = default_repo.split("/")[-1] if "/" in default_repo and "<your-" not in default_repo else ""
