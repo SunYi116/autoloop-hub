@@ -599,6 +599,27 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             self.assertIn("端侧推理框架", now_txt)
             self.assertIn("哲学书", now_txt)
 
+            # 3. ios-daily-sync preserves leading minus sign (-1°C), writes single overwrite snapshot, and adds 1 concise line to now.md
+            mobile_intake.ingest_mobile_payload(
+                hdir,
+                {
+                    "kind": "share",
+                    "source_app": "ios-daily-sync",
+                    "title": "每日全量生活与状态同步",
+                    "text": "[天气]\n-1°C，大部晴朗无云\n[日历]\n考试\n[提醒]\n复习\n[Apple Music]\nThe Last Waltz\n",
+                },
+            )
+            tri3 = self_profile.run_harvest_triage(hdir, bdir, state_path=root / "tri_state.json")
+            self.assertEqual(tri3["counts"]["self_or_preference_candidate"], 1)
+            daily_snap = bdir / "self" / "ios-daily-latest.md"
+            self.assertTrue(daily_snap.is_file())
+            self.assertIn("-1°C，大部晴朗无云", daily_snap.read_text(encoding="utf-8"))
+            self.assertIn("The Last Waltz", daily_snap.read_text(encoding="utf-8"))
+            self_profile.auto_refresh_self_files(bdir, today_str="2027-01-02")
+            now_after = (bdir / "self" / "now.md").read_text(encoding="utf-8")
+            self.assertIn("天气 -1°C，大部晴朗无云", now_after)
+            self.assertIn("音乐 The Last Waltz", now_after)
+
 
 if __name__ == "__main__":
     unittest.main()

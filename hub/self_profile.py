@@ -325,7 +325,11 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
                     harvest_collector.write_private_text(h_out, h_doc)
                     written.append(h_out.relative_to(bdir.resolve()).as_posix())
                 # Compact 1-line summary candidate for `now.md`
-                compact_parts = [ln.lstrip("- ").strip()[:48] for ln in clipped[:6] if ln.lstrip("- ").strip()]
+                compact_parts = [
+                    (ln[2:].strip() if ln.startswith("- ") else ln.strip())[:48]
+                    for ln in clipped[:6]
+                    if (ln[2:].strip() if ln.startswith("- ") else ln.strip())
+                ]
                 summary_line = f"健康数据同步({rec_date})：" + " | ".join(compact_parts)
                 cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
                 c_out = (cdir / f"{rec_date}-ios-health-{file_hash}.md").resolve()
@@ -338,21 +342,74 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
                 written.append(c_out.relative_to(bdir.resolve()).as_posix())
                 counts["self_or_preference_candidate"] = counts.get("self_or_preference_candidate", 0) + 1
             else:
-                compact_lines = [ln.lstrip("- ").strip()[:220] for ln in body_lines if ln.lstrip("- ").strip()][:4]
-                if compact_lines:
+                def _strip_bullet(line: str) -> str:
+                    s = line.strip()
+                    return s[2:].strip() if s.startswith("- ") else s
+
+                is_daily_sync = "| app: `ios-daily-sync`" in mraw[:260].lower() or any(
+                    ln.strip() == "- Title: 每日全量生活与状态同步" for ln in body_lines[:3]
+                )
+                if is_daily_sync:
+                    # Single-file overwrite snapshot (zero accumulation) preserving full weather/calendar/reminders/music/OCR.
+                    self_dir = harvest_collector.mkdir_private(bdir / "self")
+                    daily_out = (self_dir / "ios-daily-latest.md").resolve()
+                    if daily_out.parent != self_dir.resolve():
+                        raise ValueError("Unsafe ios-daily-latest path")
+                    snap_body = [ln for ln in body_lines if not ln.startswith("- Title:")][:44]
+                    harvest_collector.write_private_text(
+                        daily_out,
+                        f"# iOS Daily Snapshot ({rec_date})\n\n" + "\n".join(snap_body) + "\n",
+                    )
+                    written.append(daily_out.relative_to(bdir.resolve()).as_posix())
+                    # Parse section buckets for a clean 1-line summary in now.md (preserving leading minus signs like `-1°C`).
+                    sec_map: dict[str, list[str]] = {}
+                    cur_sec = ""
+                    for ln in snap_body:
+                        s = _strip_bullet(ln)
+                        if not s:
+                            continue
+                        if s.startswith("[") and s.endswith("]") and len(s) <= 32:
+                            cur_sec = s[1:-1]
+                            sec_map.setdefault(cur_sec, [])
+                        elif cur_sec:
+                            sec_map[cur_sec].append(s)
+                    bits: list[str] = []
+                    if sec_map.get("天气"):
+                        bits.append(f"天气 {sec_map['天气'][0][:30]}")
+                    if sec_map.get("日历"):
+                        bits.append("日历 " + "/".join(x[:14] for x in sec_map["日历"][:3]))
+                    if sec_map.get("提醒"):
+                        bits.append("提醒 " + "/".join(x[:14] for x in sec_map["提醒"][:3]))
+                    music_key = next((k for k in sec_map if "music" in k.lower()), "")
+                    if music_key and sec_map.get(music_key):
+                        bits.append("音乐 " + "/".join(x[:16] for x in sec_map[music_key][:2]))
+                    one_line = f"日常同步({rec_date})：" + (" | ".join(bits) if bits else "已更新 ios-daily-latest")
                     cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
-                    c_out = (cdir / f"{rec_date}-ios-mobile-{file_hash}.md").resolve()
+                    c_out = (cdir / f"{rec_date}-ios-daily-{file_hash}.md").resolve()
                     if c_out.parent != cdir.resolve():
                         raise ValueError(f"Unsafe candidate output path for mobile file: {mfp.name!r}")
-                    snippet_m = "\n".join(f"- {u}" for u in compact_lines)
                     harvest_collector.write_private_text(
                         c_out,
-                        f"# Self/Preference Candidate (ios-mobile)\n- Date: `{rec_date}`\n\n{snippet_m}\n",
+                        f"# Self/Preference Candidate (ios-daily)\n- Date: `{rec_date}`\n\n- {one_line[:240]}\n",
                     )
                     written.append(c_out.relative_to(bdir.resolve()).as_posix())
                     counts["self_or_preference_candidate"] = counts.get("self_or_preference_candidate", 0) + 1
                 else:
-                    counts["discard"] = counts.get("discard", 0) + 1
+                    compact_lines = [_strip_bullet(ln)[:220] for ln in body_lines if _strip_bullet(ln)][:4]
+                    if compact_lines:
+                        cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
+                        c_out = (cdir / f"{rec_date}-ios-mobile-{file_hash}.md").resolve()
+                        if c_out.parent != cdir.resolve():
+                            raise ValueError(f"Unsafe candidate output path for mobile file: {mfp.name!r}")
+                        snippet_m = "\n".join(f"- {u}" for u in compact_lines)
+                        harvest_collector.write_private_text(
+                            c_out,
+                            f"# Self/Preference Candidate (ios-mobile)\n- Date: `{rec_date}`\n\n{snippet_m}\n",
+                        )
+                        written.append(c_out.relative_to(bdir.resolve()).as_posix())
+                        counts["self_or_preference_candidate"] = counts.get("self_or_preference_candidate", 0) + 1
+                    else:
+                        counts["discard"] = counts.get("discard", 0) + 1
             seen_ids.add(msig)
 
     if state_path:
