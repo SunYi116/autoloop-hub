@@ -620,6 +620,172 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             self.assertIn("天气 -1°C，大部晴朗无云", now_after)
             self.assertIn("音乐 The Last Waltz", now_after)
 
+    def test_health_full_direct_archive_mirror_coach_execution_and_weekly_funnel_in_digest(self) -> None:
+        import memory_funnel
+        import scheduler_worker
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hdir = root / "harvest"
+            bdir = root / "brain"
+            sdir = root / "state"
+            self_profile.ensure_self_scaffold(bdir)
+            now_p = bdir / "self" / "now.md"
+            now_p.write_text("# Now\n\n- 手动保留主线内容\n", encoding="utf-8")
+
+            # 1. Direct brain_dir archiving on kind=health_full + idempotent now.md 1-line summary
+            res_hf = mobile_intake.ingest_mobile_payload(
+                hdir,
+                {
+                    "kind": "health_full",
+                    "source_app": "ios-health",
+                    "date": "2027-01-02",
+                    "metrics": {
+                        "sleep_hours": 7.4,
+                        "steps": 9200,
+                        "resting_heart_rate": 58,
+                        "hrv_ms": 62,
+                        "spo2": "99%",
+                    },
+                },
+                brain_dir=bdir,
+            )
+            self.assertEqual(res_hf.get("health_archive"), "self/health/2027-01-02.md")
+            self.assertTrue(res_hf.get("now_summary_updated"))
+            hf_path = bdir / "self" / "health" / "2027-01-02.md"
+            self.assertTrue(hf_path.is_file())
+            self.assertIn("hrv_ms: 62", hf_path.read_text(encoding="utf-8"))
+            now_txt = now_p.read_text(encoding="utf-8")
+            self.assertIn("手动保留主线内容", now_txt)
+            self.assertIn("睡眠 7.4", now_txt)
+            self.assertIn("步数 9200", now_txt)
+            # Re-posting updated health_full replaces the marker block in place (never duplicates)
+            mobile_intake.ingest_mobile_payload(
+                hdir,
+                {"kind": "health_full", "date": "2027-01-02", "sleep_hours": 8.0, "steps": 10500},
+                brain_dir=bdir,
+            )
+            now_txt2 = now_p.read_text(encoding="utf-8")
+            self.assertEqual(now_txt2.count(self_profile.HEALTH_SUMMARY_START), 1)
+            self.assertIn("睡眠 8.0", now_txt2)
+            self.assertIn("手动保留主线内容", now_txt2)
+
+            # 2. Mirror Coach execution: 0 anchors -> skip LLM; real anchor -> daily codex / weekly gemini
+            called_models: list[str] = []
+
+            def fake_exec(model: str, prompt: str) -> str:
+                called_models.append(model)
+                return f"[{model}] 锚点建议：把边界条件写在第一句，避免多轮返工。"
+
+            c_empty = self_profile.run_mirror_coach(bdir, hdir, sdir, cadence="daily", executor=fake_exec)
+            self.assertTrue(c_empty["skipped_llm"])
+            self.assertEqual(called_models, [])
+            self.assertEqual(c_empty["output_md"], "今日无特别建议。")
+
+            # Add one real friction record in harvest
+            (hdir / "2027-01-02-mac-agy.jsonl").write_text(
+                json.dumps({
+                    "session_id": "s-fric-1",
+                    "source": "agy",
+                    "user_turns": 6,
+                    "friction_hits": 2,
+                    "turns": [{"role": "user", "text": "不对，又返工了，下次先确认边界"}],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            c_daily = self_profile.run_mirror_coach(bdir, hdir, sdir, cadence="daily", executor=fake_exec)
+            self.assertFalse(c_daily["skipped_llm"])
+            self.assertEqual(c_daily["model"], "codex")
+            self.assertIn("[codex]", (sdir / "latest_mirror_coach_daily.md").read_text(encoding="utf-8"))
+
+            c_weekly = self_profile.run_mirror_coach(bdir, hdir, sdir, cadence="weekly", executor=fake_exec)
+            self.assertEqual(c_weekly["model"], "gemini")
+            self.assertEqual(called_models, ["codex", "gemini"])
+
+            # 3. Weekly neat-freak memory funnel execution -> proposal file -> surfaced in digest batch card
+            noop_f = memory_funnel.run_weekly_neat_freak_funnel(root, executor=lambda p: "SHOULD_NOT_RUN")
+            self.assertEqual(noop_f["status"], "noop")
+            memory_funnel.capture_correction_candidate(root, "academic-ppt", "封面不要写副标题，全用蓝海军风")
+            prop_f = memory_funnel.run_weekly_neat_freak_funnel(
+                root, executor=lambda p: "- 建议更新 `brain/preferences/academic-ppt.md`：封面无副标题"
+            )
+            self.assertEqual(prop_f["status"], "proposed")
+            self.assertTrue((sdir / "latest_memory_funnel_proposal.md").is_file())
+
+            card = scheduler_worker.render_batched_digest_card(
+                {"queue_counts": {"ready": 0}, "experiment_counts": {}, "open_prs": []},
+                {"enqueued": [], "promoted_guards": [], "retried": [], "reprioritized": []},
+                root=root,
+            )
+            self.assertIn("镜像教练", card["summary_md"])
+            self.assertIn("[codex]", card["summary_md"])
+            self.assertTrue(any(it["kind"] == "memory_funnel" for it in card["items"]))
+
+            # 4. Feishu digest/approval push: disabled -> noop; enabled -> sends via `im +messages-send --user-id --markdown -` & deduplicates
+            from unittest.mock import patch
+            import hub_config
+
+            sent_calls = []
+
+            def fake_send(cmd, **kwargs):
+                sent_calls.append((cmd, kwargs.get("input", "")))
+                class _R:
+                    returncode = 0
+                    stdout = "{}"
+                    stderr = ""
+                return _R()
+
+            with patch.object(hub_config, "feishu_chat_config", return_value={"enabled": False, "owner_open_ids": ["ou_1"]}):
+                r_off = scheduler_worker.push_digest_to_feishu(root, card["summary_md"], card, runner=fake_send)
+            self.assertFalse(r_off["sent"])
+            self.assertEqual(sent_calls, [])
+
+            with patch.object(hub_config, "feishu_chat_config", return_value={"enabled": True, "owner_open_ids": ["ou_1"], "lark_bin": "lark-cli"}):
+                r_on = scheduler_worker.push_digest_to_feishu(root, card["summary_md"], card, runner=fake_send)
+                r_dup = scheduler_worker.push_digest_to_feishu(root, card["summary_md"], card, runner=fake_send)
+            self.assertTrue(r_on["sent"])
+            self.assertFalse(r_dup["sent"])
+            self.assertEqual(r_dup["reason"], "duplicate_digest")
+            self.assertEqual(len(sent_calls), 1)
+            self.assertEqual(sent_calls[0][0][1:3], ["im", "+messages-send"])
+            self.assertIn("--user-id", sent_calls[0][0])
+            self.assertIn("--markdown", sent_calls[0][0])
+            self.assertIn("镜像教练", sent_calls[0][1])
+
+            # 5. Regression guards from PR #50 review:
+            #    (a) regex backreferences (`\1`, `\g<0>`) in health summary do not crash update_health_summary_in_now
+            upd_re = self_profile.update_health_summary_in_now(bdir, "2027-01-02", r"睡眠 7.5h (\1 \g<0>)")
+            self.assertTrue(upd_re["ok"])
+            self.assertIn(r"\1 \g<0>", now_p.read_text(encoding="utf-8"))
+
+            #    (b) _invoke_coach_model catches TimeoutExpired on first model, passes prompt via stdin, and falls back
+            import shutil
+            import subprocess
+            seen_cmds: list[tuple[list[str], str]] = []
+
+            def fake_run_fallback(cmd, **kwargs):
+                seen_cmds.append((list(cmd), str(kwargs.get("input") or "")))
+                if len(seen_cmds) == 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=120)
+                return subprocess.CompletedProcess(cmd, 0, stdout="fallback-codex-advice", stderr="")
+
+            with patch.object(shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                 patch.object(subprocess, "run", side_effect=fake_run_fallback):
+                fb_out = self_profile._invoke_coach_model("gemini", "-leading-dash prompt body")
+            self.assertEqual(fb_out, "fallback-codex-advice")
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertEqual(seen_cmds[0][1], "-leading-dash prompt body")
+            self.assertNotIn("-leading-dash prompt body", seen_cmds[0][0])
+
+            #    (c) push_digest_to_feishu catches OSError/TimeoutExpired cleanly
+            def boom_send(cmd, **kwargs):
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+
+            with patch.object(hub_config, "feishu_chat_config", return_value={"enabled": True, "owner_open_ids": ["ou_1"], "lark_bin": "lark-cli"}):
+                r_err = scheduler_worker.push_digest_to_feishu(root, card["summary_md"] + "\nnew", card, runner=boom_send)
+            self.assertFalse(r_err["sent"])
+            self.assertIn("TimeoutExpired", r_err["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

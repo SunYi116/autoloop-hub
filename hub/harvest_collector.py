@@ -74,7 +74,7 @@ def mkdir_private(path: Path) -> Path:
 
 def write_private_text(path: Path, content: str) -> None:
     mkdir_private(path.parent)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
     tmp.write_text(content, encoding="utf-8")
     chmod_private(tmp, is_dir=False)
     tmp.replace(path)

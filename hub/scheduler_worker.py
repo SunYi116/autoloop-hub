@@ -565,7 +565,86 @@ def promote_recurring_lint_tasks(
     return promoted_ids, downgraded
 
 
-def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
+def _load_fresh_state_md(root: Path | None, filename: str, *, max_age_hours: float = 36.0) -> str:
+    if root is None:
+        return ""
+    fp = Path(root) / "state" / filename
+    if not fp.is_file() or fp.is_symlink():
+        return ""
+    try:
+        age = time.time() - fp.stat().st_mtime
+        if age > max_age_hours * 3600.0:
+            return ""
+        return brain_index.sanitize_brain_text(fp.read_text(encoding="utf-8", errors="replace")).strip()
+    except OSError:
+        return ""
+
+
+def push_digest_to_feishu(
+    root: Path,
+    summary_md: str,
+    batch_card: dict,
+    *,
+    force_push: bool = False,
+    runner=None,
+) -> dict:
+    """Push evening/morning digest (with Mirror Coach advice & owner approval items) to domestic Feishu DM.
+
+    Fail-closed & zero-spam:
+      - Requires `feishu_chat.enabled=true` and non-empty `owner_open_ids`.
+      - Deduplicates by SHA-256 content hash (`state/last_feishu_digest_hash.txt`) + Feishu `--idempotency-key`.
+    """
+    fcfg = hub_config.feishu_chat_config()
+    owners = [str(x).strip() for x in (fcfg.get("owner_open_ids") or []) if str(x).strip()]
+    if not force_push and (not fcfg.get("enabled") or not owners):
+        return {"sent": False, "reason": "feishu_chat_disabled_or_no_owner"}
+    if not owners:
+        return {"sent": False, "reason": "no_owner_open_id"}
+    clean_md = brain_index.sanitize_brain_text(str(summary_md or "")).strip()[:3800]
+    if not clean_md:
+        return {"sent": False, "reason": "empty_summary"}
+
+    content_hash = hashlib.sha256(clean_md.encode("utf-8")).hexdigest()[:16]
+    hash_file = Path(root) / "state" / "last_feishu_digest_hash.txt"
+    if not force_push and hash_file.is_file():
+        try:
+            if hash_file.read_text(encoding="utf-8").strip() == content_hash:
+                return {"sent": False, "reason": "duplicate_digest", "hash": content_hash}
+        except OSError:
+            pass
+
+    lark_bin = os.path.expanduser(str(fcfg.get("lark_bin") or "~/.local/bin/lark-cli"))
+    run_fn = runner or subprocess.run
+    try:
+        proc = run_fn(
+            [
+                lark_bin, "im", "+messages-send",
+                "--user-id", owners[0],
+                "--markdown", "-",
+                "--idempotency-key", f"autoloop-digest-{content_hash}",
+                "--as", "bot",
+            ],
+            input=clean_md,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+            **hub_config.subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"sent": False, "reason": f"send_error:{type(exc).__name__}", "hash": content_hash}
+    if proc.returncode != 0:
+        return {"sent": False, "reason": f"send_failed:{(proc.stderr or proc.stdout).strip()[:160]}", "hash": content_hash}
+    hash_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = hash_file.with_suffix(".txt.tmp")
+    tmp.write_text(content_hash + "\n", encoding="utf-8")
+    tmp.replace(hash_file)
+    return {"sent": True, "hash": content_hash, "items_count": len(batch_card.get("items") or [])}
+
+
+def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | None = None) -> dict:
     """Build one consolidated Chinese digest + numbered batch-approval card with state digests & redline protection."""
     qc = mise.get("queue_counts") or {}
     exp_c = (mise.get("experiment_lane") or {}).get("counts") or {}
@@ -633,6 +712,18 @@ def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
     for gid in cycle_result.get("promoted_guards") or []:
         _add_item("lint_promotion", "", f"高频教训升格守卫 `{gid}`", "同类问题复现 >= 2 次，已自动建低优守卫任务。", state_anchor=gid)
 
+    funnel_md = _load_fresh_state_md(root, "latest_memory_funnel_proposal.md", max_age_hours=168.0)
+    if funnel_md:
+        f_first = " ".join(ln.strip("#- ").strip() for ln in funnel_md.splitlines() if ln.strip())[:160]
+        _add_item(
+            "memory_funnel",
+            "",
+            "周度 neat-freak 个人记忆精编提案",
+            f_first or "详见 state/latest_memory_funnel_proposal.md",
+            options=["A: 采纳并同步三机 (推荐)", "B: 稍后手动编辑", "C: 跳过本批"],
+            state_anchor=hashlib.sha256(funnel_md.encode("utf-8")).hexdigest()[:12],
+        )
+
     lines = [
         "### Autoloop 值班主管聚合简报",
         f"- 队列：ready={qc.get('ready', 0)} | running={qc.get('running', 0)} | review={qc.get('review', 0)} | blocked={qc.get('blocked', 0)} | done={qc.get('done', 0)}",
@@ -643,6 +734,16 @@ def render_batched_digest_card(mise: dict, cycle_result: dict) -> dict:
     if open_prs:
         pr_bits = ", ".join(f"{p.get('repo', '').split('/')[-1]}#{p.get('number')}" for p in open_prs[:6])
         lines.append(f"- 开放 PR（{len(open_prs)}）：{pr_bits}")
+
+    coach_daily = _load_fresh_state_md(root, "latest_mirror_coach_daily.md", max_age_hours=36.0)
+    coach_weekly = _load_fresh_state_md(root, "latest_mirror_coach_weekly.md", max_age_hours=168.0)
+    if coach_daily or coach_weekly:
+        lines.append("")
+        lines.append("#### 镜像教练（带真实事件锚点）")
+        if coach_daily:
+            lines.append(coach_daily[:600])
+        if coach_weekly:
+            lines.append(coach_weekly[:900])
     if items:
         lines.append("")
         lines.append("#### 待你一次批复（括号内为推荐项；标 [红线] 项不参与全按推荐）")
@@ -1128,7 +1229,7 @@ def run_scheduler_cycle(
         "skipped": skipped,
         "daily_count": state["daily_count"],
     }
-    batch_card = render_batched_digest_card(mise, out)
+    batch_card = render_batched_digest_card(mise, out, root=root)
     out["batch_card"] = batch_card
     if not dry_run and (digest_mode or batch_card["items"]):
         card_path = root / "state" / "latest_batch_card.json"
@@ -1136,6 +1237,24 @@ def run_scheduler_cycle(
         tmp_c = card_path.with_suffix(".json.tmp")
         tmp_c.write_text(json.dumps(batch_card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp_c.replace(card_path)
+    if not dry_run and digest_mode:
+        digest_path = root / "state" / "latest_ops_digest.md"
+        digest_path.parent.mkdir(parents=True, exist_ok=True)
+        final_digest = digest_written or batch_card["summary_md"]
+        coach_hdr = "#### 镜像教练（带真实事件锚点）"
+        approval_hdr = "#### 待你一次批复（括号内为推荐项；标 [红线] 项不参与全按推荐）"
+        if digest_written and coach_hdr in batch_card["summary_md"] and "镜像教练" not in digest_written:
+            coach_part = batch_card["summary_md"].split(coach_hdr, 1)[1].split(approval_hdr, 1)[0].strip()
+            final_digest = digest_written.rstrip() + "\n\n" + coach_hdr + ("\n" + coach_part if coach_part else "")
+        if digest_written and batch_card["items"] and approval_hdr in batch_card["summary_md"] and "待你一次批复" not in digest_written:
+            approval_part = batch_card["summary_md"].split(approval_hdr, 1)[1].strip()
+            final_digest = final_digest.rstrip() + "\n\n" + approval_hdr + ("\n" + approval_part if approval_part else "")
+        tmp_d = digest_path.with_suffix(".md.tmp")
+        tmp_d.write_text(final_digest.rstrip() + "\n", encoding="utf-8")
+        tmp_d.replace(digest_path)
+        out["feishu_push"] = push_digest_to_feishu(root, final_digest, batch_card)
+    elif not dry_run and batch_card["items"]:
+        out["feishu_push"] = push_digest_to_feishu(root, batch_card["summary_md"], batch_card)
     return out
 
 

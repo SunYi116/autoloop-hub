@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -44,7 +45,8 @@ def mobile_intake_config() -> dict:
     cfg.setdefault("port", 13358)
     cfg.setdefault("token_env", "AUTOLOOP_MOBILE_TOKEN")
     cfg.setdefault("harvest_dir", "harvest")
-    cfg.setdefault("max_body_bytes", 65536)
+    cfg.setdefault("brain_dir", "brain")
+    cfg.setdefault("max_body_bytes", 262144)
     cfg.setdefault("max_per_minute", 30)
     return cfg
 
@@ -61,7 +63,35 @@ def verify_bearer_token(auth_header: str, expected_token: str) -> bool:
     return bool(provided) and hmac.compare_digest(provided, exp)
 
 
-def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | None = None) -> dict:
+def _build_health_now_summary(raw_metrics: dict[str, object]) -> str:
+    """Build a crisp 1-line energy/sleep summary for `brain/self/now.md` from full health metrics."""
+    picks: list[str] = []
+    aliases = (
+        ("睡眠", ("sleep_hours", "sleep", "sleep_duration_hours", "睡眠时长")),
+        ("步数", ("steps", "step_count", "步数")),
+        ("静息心率", ("resting_heart_rate", "rhr", "静息心率")),
+        ("HRV", ("hrv", "hrv_ms", "心率变异性")),
+        ("活动能量", ("active_energy", "active_energy_kcal", "活动能量")),
+        ("锻炼", ("exercise_minutes", "锻炼分钟")),
+    )
+    low_map = {str(k).lower(): v for k, v in raw_metrics.items() if v is not None}
+    for label, keys in aliases:
+        for k in keys:
+            if k in low_map and not isinstance(low_map[k], (list, dict)):
+                val = " ".join(harvest_collector.sanitize_private_text(str(low_map[k])).split())[:24]
+                if val:
+                    picks.append(f"{label} {val}")
+                    break
+    return " · ".join(picks[:5])
+
+
+def ingest_mobile_payload(
+    harvest_dir: Path,
+    payload: dict,
+    *,
+    brain_dir: Path | None = None,
+    now_ts: float | None = None,
+) -> dict:
     """Validate, sanitize, and write one mobile intake payload to `<harvest_dir>/mobile/` with 0700/0600 permissions."""
     if not isinstance(payload, dict):
         raise ValueError("payload must be a JSON object")
@@ -76,6 +106,8 @@ def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | N
 
     source_app = harvest_collector.sanitize_private_text(str(payload.get("source_app") or "ios"))[:32]
     lines: list[str] = [f"# Mobile Intake ({kind})", f"- Date: `{date_str}` | App: `{source_app}`"]
+    health_archive_rel = ""
+    now_summary_updated = False
 
     if kind == "health_summary":
         # Strictly whitelist aggregate fields only; never persist raw granular health time-series.
@@ -120,6 +152,25 @@ def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | N
             safe_line = harvest_collector.sanitize_private_text(f"- {k}: {v}")
             lines.append(safe_line)
         fingerprint_src = json.dumps(lines[2:], ensure_ascii=False)
+        if brain_dir is not None:
+            import self_profile  # noqa: E402
+
+            bdir = harvest_collector.mkdir_private(Path(brain_dir))
+            harvest_collector.mkdir_private(bdir / "self")
+            h_self_dir = harvest_collector.mkdir_private(bdir / "self" / "health")
+            h_date = str(raw_metrics.get("date") or date_str).strip()
+            if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", h_date):
+                h_date = date_str
+            health_md_path = h_self_dir / f"{h_date}.md"
+            harvest_collector.write_private_text(
+                health_md_path,
+                f"# Apple Health Full ({h_date})\n" + "\n".join(lines[1:]).rstrip() + "\n",
+            )
+            health_archive_rel = f"self/health/{h_date}.md"
+            one_liner = _build_health_now_summary(raw_metrics)
+            if one_liner:
+                upd = self_profile.update_health_summary_in_now(bdir, h_date, one_liner)
+                now_summary_updated = bool(upd.get("updated"))
     else:
         title = " ".join(harvest_collector.sanitize_private_text(str(payload.get("title") or "")).split())[:120]
         url = harvest_collector.sanitize_private_text(str(payload.get("url") or "")).strip()[:300]
@@ -138,7 +189,11 @@ def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | N
     fname = f"{date_str}-ios-{kind}-{h}.md"
     out_path = mobile_dir / fname
     harvest_collector.write_private_text(out_path, "\n".join(lines).rstrip() + "\n")
-    return {"ok": True, "kind": kind, "file": f"mobile/{fname}", "path": str(out_path)}
+    res = {"ok": True, "kind": kind, "file": f"mobile/{fname}", "path": str(out_path)}
+    if health_archive_rel:
+        res["health_archive"] = health_archive_rel
+        res["now_summary_updated"] = now_summary_updated
+    return res
 
 
 class _RateLimiter:
@@ -156,7 +211,14 @@ class _RateLimiter:
         return True
 
 
-def make_handler(harvest_dir: Path, expected_token: str, *, max_body_bytes: int = 65536, max_per_minute: int = 30):
+def make_handler(
+    harvest_dir: Path,
+    expected_token: str,
+    *,
+    brain_dir: Path | None = None,
+    max_body_bytes: int = 262144,
+    max_per_minute: int = 30,
+):
     limiter = _RateLimiter(max_per_minute)
 
     class MobileIntakeHandler(BaseHTTPRequestHandler):
@@ -195,8 +257,11 @@ def make_handler(harvest_dir: Path, expected_token: str, *, max_body_bytes: int 
             raw = self.rfile.read(length)
             try:
                 payload = json.loads(raw.decode("utf-8"))
-                res = ingest_mobile_payload(harvest_dir, payload)
-                self._send_json(200, {"ok": True, "kind": res["kind"], "file": res["file"]})
+                res = ingest_mobile_payload(harvest_dir, payload, brain_dir=brain_dir)
+                out = {"ok": True, "kind": res["kind"], "file": res["file"]}
+                if res.get("health_archive"):
+                    out["health_archive"] = res["health_archive"]
+                self._send_json(200, out)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)[:160]})
 
@@ -220,10 +285,13 @@ def main(argv: list[str] | None = None) -> int:
 
     raw_hdir = Path(os.path.expanduser(str(cfg.get("harvest_dir") or "harvest")))
     hdir = raw_hdir if raw_hdir.is_absolute() else (hub_config.ROOT / raw_hdir)
+    raw_bdir = Path(os.path.expanduser(str(cfg.get("brain_dir") or "brain")))
+    bdir = raw_bdir if raw_bdir.is_absolute() else (hub_config.ROOT / raw_bdir)
     handler = make_handler(
         hdir,
         token,
-        max_body_bytes=int(cfg.get("max_body_bytes") or 65536),
+        brain_dir=bdir,
+        max_body_bytes=int(cfg.get("max_body_bytes") or 262144),
         max_per_minute=int(cfg.get("max_per_minute") or 30),
     )
     server = HTTPServer((str(cfg.get("bind") or "127.0.0.1"), int(cfg.get("port") or 13358)), handler)

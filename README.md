@@ -264,12 +264,12 @@ remember list
 | `python3 hub/gpu_worker.py` | GPU 实验车道：每 2 分钟一轮，持有 GPU 租约（`gpu_lease`，默认 `locks/gpu.lock`）时一次只跑一个 `kind: experiment` 任务；支持启动前磁盘/依赖预检（`run_preflight()`）、按 `experiment_runners` 执行，常规批次可按策略自动验收（`should_auto_accept()`），终测进台账 `review` 等本人拍板；与规划/开发运行位互不阻塞 |
 | `python3 hub/cron_watchdog.py [--dry-run]` | 零 Token 停摆看门狗与三级自愈入口：动态模型同步、Tier-1 瞬时自动重试、Tier-2 脱敏 Traceback 自愈排队、Tier-3 部署后 30 分钟自动回滚及合入后 `main` CI 回归自动排入 `git revert` 修复任务单 |
 | `python3 hub/ruminate_reviews.py [--days 30] [--min-count 2]` | 零 Token 离线审查退回反刍：扫描 `repairs/` 与 `tasks.db` 历史，聚合同类高频退回并输出脱敏的候选静态守卫/单测清单 |
-| `python3 hub/scheduler_worker.py [--digest] [--deterministic] [--dry-run]` | DeepSeek 驱动值班主管（默认走 DeepSeek、Codex 只读兜底，零耗 Gemini）：生成 `ops-state.json`，经 Python 硬护栏执行 5 个白名单动作（建单/调优/安全重试/中文简报/升级拍板），支持模糊需求 4 行反问对齐、`lint-backlog.md` 复现 ≥2 次自动升格守卫任务及聚合批量批复卡（`全按推荐` / `1A 2B 3跳过`），科研仓自动降级为 `plan` 草案 |
+| `python3 hub/scheduler_worker.py [--digest] [--deterministic] [--dry-run]` | DeepSeek 驱动值班主管（默认走 DeepSeek、Codex 只读兜底，零耗 Gemini）：生成 `ops-state.json`，经 Python 硬护栏执行 5 个白名单动作（建单/调优/安全重试/中文简报/升级拍板），支持模糊需求 4 行反问对齐、`lint-backlog.md` 复现 ≥2 次自动升格守卫任务及聚合批量批复卡（`全按推荐` / `1A 2B 3跳过`），科研仓自动降级为 `plan` 草案；`--digest` 或存在待批复项时自动汇总镜像教练建议与周度记忆精编提案并去重推送至国内飞书私聊 |
 | `python3 hub/reflect_worker.py` / `python3 hub/brain_index.py [--check]` | 合入后自动反思与闭环检索（写 `<50` 行脱敏教训卡片 + 追加 `lint-backlog.md` + 重建 `brain/index.md` 纯 `[[wikilink]]` 索引；`worker.py` / `plan_worker.py` 开工前按仓库作用域检索 `brain/lessons/`，硬隔离个人目录） |
 | `python3 hub/ops_inbox.py add\|routine ...` | 统一多端收件箱入口（AGY / Codex / 飞书 / `todos.md` 通用）：写入带 `[owner/repo]` 或 `[routine]` 的待办，或直接入队 `kind='routine'` 非代码日常任务（自动按 `.pptx`/`.docx`/`.pdf`/MN5 推理 `mac-desktop` vs `linux-text` 能力标签） |
 | `python3 hub/routine_worker.py [--capability ...]` | 非代码日常车道执行器（`locks/routine.lock`，独立于 GitHub PR 与 KVM VM，受 `hub-config.json` 中 `routine.enabled` 开关控制）：按节点能力标签领取 `kind='routine'`，按需加载 `brain/preferences/` 与作品索引并输出统一 4 行收口交付卡 |
 | `python3 hub/feishu_ops_chat.py [--once-json ...]` | 飞书双向多轮对话与传文件 Agent（监听 `im.message.receive_v1`，`feishu_chat.enabled=true` 且**必须配置 `owner_open_ids` 白名单**，空名单 fail-closed 拒收）：支持滑动多轮记忆、`text`/`post`/`file`/`image` 附件受控落盘与大小/磁盘前置校验、`message_id` 幂等去重及批量批复 |
-| `python3 hub/brain_sync.py [--no-push] [--force]` / `python3 hub/memory_funnel.py` | 温层私有 Git 脑库零冲突同步（默认 `brain_sync.enabled=false` 关闭；白名单暂存纯文本笔记与技能，强制忽略 `brain/index.md`/二进制/凭据，校验 `add`/`commit`/`push` 返回码）+ 两级 `neat-freak` 个人记忆漏斗 |
+| `python3 hub/brain_sync.py [--no-push] [--force]` / `python3 hub/memory_funnel.py [run-weekly]` | 温层私有 Git 脑库零冲突同步（默认 `brain_sync.enabled=false` 关闭；白名单暂存纯文本笔记与技能，强制忽略 `brain/index.md`/二进制/凭据，校验 `add`/`commit`/`push` 返回码）+ 两级 `neat-freak` 个人记忆漏斗（`run-weekly` 调 Gemini/Codex 生成周度精编提案写入 `latest_memory_funnel_proposal.md` 并汇入聚合卡） |
 | `python3 hub/repo_sync.py [--force] [--dry-run] [--json]` | 全账号 GitHub 仓库自动发现与统一纳管（默认 `repo_sync.enabled=false` 关闭）：通过 `gh repo list` 自动把新仓库按安全默认边界（`proposal_only` + `auto_deliver_labels=false`）写入 `hub-config.json`（绝不覆盖已有仓库自定义配置），并输出统一台账 `state/repos-inventory.json` 供值班主管全景纳管 |
 | `python3 hub/harvest_collector.py --harvest-dir <dir>` | v3.0 全本地 Agent（AGY / Codex / Claude Code）与网页导出包 `exports/` 零 Token 增量采集器（剥离大段工具输出、脱敏写入主机独立 JSONL、自动 14 天轮转，并提取高摩擦锚点供镜像教练复盘） |
 | `python3 hub/self_profile.py --brain-dir <dir> init\|load` | v3.0 活人物画像（`brain/self/{identity.md,now.md,timeline/}`，严格私有隔离、永不注入工程 PR 链路）+ 夜间 4 路分流 + 镜像教练（0 锚点不硬凑、日评走 Codex / 周季复盘走 Gemini） |
@@ -310,14 +310,14 @@ autoloop-hub/
 │   ├── hub_config.py            # 统一读取 hub-config.json + 跨平台文件锁与路径解析
 │   ├── tasks.py / worker.py / plan_worker.py / scheduler_worker.py / lane_policy.py
 │   ├── ops_inbox.py / routine_worker.py / feishu_ops_chat.py / brain_sync.py / memory_funnel.py
-│   ├── harvest_collector.py / self_profile.py / mobile_intake.py
+│   ├── harvest_collector.py / self_profile.py / mobile_intake.py / repo_sync.py
 │   ├── autofix.py / delivery-autofix.ts / delivery-entry.py / reviews.py
 │   ├── gemini_bridge.py / gemini_arbiter.py / claude_bridge.py
 │   ├── post_merge_verify.py / reflect_worker.py / brain_index.py
 │   ├── cron_quota_resume.py / cron_neat_freak_check.py / ruminate_reviews.py
 │   ├── cron_pr_batch_claude_digest.py / cron_experiment_archive_guard.py / cron_watchdog.py
 │   ├── gpu_worker.py / ai_router.py / quotas.py / telemetry.py / monitor_data.py / receipt_triage.py
-│   └── test_tasks.py / test_cron_guards.py / test_autonomous_loop.py / test_phase2_personal_hub.py / test_gpu_worker.py / test_watchdog.py / test_selfheal.py
+│   └── test_tasks.py / test_cron_guards.py / test_autonomous_loop.py / test_phase2_personal_hub.py / test_phase3_v3_personal_partner.py / test_repo_sync.py / test_gpu_worker.py / test_watchdog.py / test_selfheal.py
 ├── configs/                     # 脱敏配置模板（复制后按本机环境与项目填写）
 │   ├── collab-config.example.json
 │   ├── hub-config.example.json  # 个人仓库、白名单、高危审查路径、合入核实命令
