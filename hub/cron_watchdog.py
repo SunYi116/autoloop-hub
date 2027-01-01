@@ -51,9 +51,19 @@ TRANSIENT_TASK_ERROR_RE = re.compile(
     r"(GPU runner exited without a final receipt|Connection reset|Connection refused|"
     r"Broken pipe|timed out|timeout|temporarily unavailable|502|503|504|"
     r"ssh: connect to host|kex_exchange_identification|Could not resolve hostname|"
-    r"gpu busy|Network is unreachable)",
+    r"gpu busy|Network is unreachable|"
+    r"Codex独立审查尚未完成|Codex 未完成独立审查|审查没有完成|review_unavailable|隔离检查机忙)",
     re.IGNORECASE,
 )
+
+TRANSIENT_DIAGNOSIS_KINDS = frozenset({
+    "review_unavailable",
+    "model_network",
+    "checkout",
+    "github_read",
+    "github_publish",
+    "interrupted",
+})
 
 HUB_CODE_ERROR_RE = re.compile(
     r"\b(AttributeError|TypeError|NameError|KeyError|ImportError|ModuleNotFoundError|"
@@ -80,10 +90,21 @@ def is_transient_delivery_failure(description: str) -> bool:
     return bool(description and TRANSIENT_DELIVERY_RE.search(description))
 
 
-def is_transient_task_error(error: str) -> bool:
-    if not error or HUB_CODE_ERROR_RE.search(error) or "Traceback (most recent call last):" in error:
+def is_transient_task_error(error: str, result_json: str = "") -> bool:
+    if error and (HUB_CODE_ERROR_RE.search(error) or "Traceback (most recent call last):" in error):
         return False
-    return bool(TRANSIENT_TASK_ERROR_RE.search(error))
+    if error and TRANSIENT_TASK_ERROR_RE.search(error):
+        return True
+    if result_json:
+        try:
+            payload = json.loads(result_json)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            diag = payload.get("diagnosis")
+            if isinstance(diag, dict) and str(diag.get("kind") or "") in TRANSIENT_DIAGNOSIS_KINDS:
+                return True
+    return False
 
 
 def sanitize_incident_text(text: str) -> str:
@@ -370,12 +391,13 @@ def auto_retry_transient_tasks(db, state: dict, *, now: float, dry_run: bool = F
     retried: list[str] = []
     state.setdefault("task_retries", {})
     rows = db.execute(
-        "SELECT id, repo, kind, state, updated, error FROM tasks WHERE state='blocked' AND kind IN ('experiment', 'develop')"
+        "SELECT id, repo, kind, state, updated, error, result FROM tasks WHERE state='blocked' AND kind IN ('experiment', 'develop')"
     ).fetchall()
     for row in rows:
         tid = str(row["id"])
         err = str(row["error"] or "")
-        if not is_transient_task_error(err):
+        res_json = str(row["result"] or "")
+        if not is_transient_task_error(err, res_json):
             continue
         rec = state["task_retries"].get(tid) or {"count": 0, "last_at": 0.0}
         if int(rec.get("count", 0)) >= MAX_RETRIES:
