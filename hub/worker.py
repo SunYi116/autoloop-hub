@@ -1334,9 +1334,12 @@ def run_queue(db, *, develop_only=False, max_slots=1, slot_idx=0):
         except ValueError:
             pass  # Optional proposals stay in the ledger unless the owner already opted in.
     if result.get('pr'):
-        receipt('PR 已提交 · '+task['title'],
-                '改动已通过隔离 CPU 检查。PR 合入后台账会自动转为完成，依赖它的任务随后自动领取。\n'+result['pr'],
-                task['id'])
+        if hub_config.attention_only_feishu():
+            _safe_print('PR 已提交（attention_only 静默留档，由交付与值班主管跟进）：' + result['pr'])
+        else:
+            receipt('PR 已提交 · '+task['title'],
+                    '改动已通过隔离 CPU 检查。PR 合入后台账会自动转为完成，依赖它的任务随后自动领取。\n'+result['pr'],
+                    task['id'])
     else:
         print('任务报告已交到台账。')
     if result.get('paused_downstream'):

@@ -175,6 +175,19 @@ def routine_config() -> dict:
     return cfg
 
 
+def attention_only_feishu() -> bool:
+    """When True, suppress routine FYI/merge/review-suggestion Feishu notice cards; only emit attention-needed asks."""
+    env_val = (os.environ.get("AUTOLOOP_ATTENTION_ONLY_FEISHU") or "").strip().lower()
+    if env_val in ("1", "true", "yes"):
+        return True
+    if env_val in ("0", "false", "no"):
+        return False
+    notif = load_hub_config().get("notifications")
+    if isinstance(notif, dict) and "attention_only" in notif:
+        return bool(notif["attention_only"])
+    return False
+
+
 def separate_plan_lane() -> bool:
     """When True, plan_worker uses its own locks/plan.lock and independent plan lane.
 

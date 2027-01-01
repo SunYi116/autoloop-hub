@@ -228,6 +228,22 @@ class TestWorkerImprovements(unittest.TestCase):
             self.assertIn('model_providers.custom_gw.base_url="https://example.invalid/v1"', cmd)
             self.assertIn('model_providers.custom_gw.env_key="CUSTOM_GW_KEY"', cmd)
 
+    def test_attention_only_feishu_suppresses_routine_pr_and_delivery_notices(self) -> None:
+        import os
+        from unittest.mock import patch
+        import hub_config
+
+        with patch.dict(os.environ, {"AUTOLOOP_ATTENTION_ONLY_FEISHU": "1"}, clear=False):
+            self.assertTrue(hub_config.attention_only_feishu())
+        with patch.dict(os.environ, {"AUTOLOOP_ATTENTION_ONLY_FEISHU": "0"}, clear=False):
+            self.assertFalse(hub_config.attention_only_feishu())
+
+        worker_src = (ROOT / "hub" / "worker.py").read_text(encoding="utf-8")
+        self.assertIn("if hub_config.attention_only_feishu():", worker_src)
+        delivery_src = (ROOT / "hub" / "delivery-autofix.ts").read_text(encoding="utf-8")
+        self.assertIn("attentionOnlyFeishu", delivery_src)
+        self.assertIn("has(issue, \"deliver-attended\") || attentionOnlyFeishu", delivery_src)
+
 
 from test_autonomous_loop import TestAutonomousFactoryV2  # noqa: E402, F401
 

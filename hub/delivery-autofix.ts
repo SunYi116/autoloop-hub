@@ -87,6 +87,9 @@ const hubCfg = loadHubConfig();
 const repo: string = process.argv[2] || process.env.AUTOLOOP_DEFAULT_REPO || hubCfg.default_repo || "<your-github>/<your-repo>";
 const repoOwner: string = process.env.AUTOLOOP_GITHUB_OWNER || hubCfg.owner || repo.split("/")[0] || "<your-github>";
 const trustedOwnerId: number = Number(process.env.AUTOLOOP_OWNER_ID || hubCfg.owner_id || 0);
+const attentionOnlyFeishu: boolean =
+  /^(?:1|true|yes)$/i.test(String(process.env.AUTOLOOP_ATTENTION_ONLY_FEISHU ?? "").trim()) ||
+  Boolean(hubCfg?.notifications?.attention_only);
 const repoPolicy: any = (hubCfg.repos && hubCfg.repos[repo]) || {};
 const pythonCmd: string = process.env.AUTOLOOP_PYTHON || (process.platform === "win32" ? "python" : "python3");
 type Context = Parameters<typeof subjectNumber>[1] & { answers?: unknown[] };
@@ -306,7 +309,7 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
       return "审查后 PR 已更新，旧结论未用于新提交；等待当前提交重新审查。";
     return (result.findings?.length && result.head &&
       repair(number, pr, result.findings, "review", result.head))
-      || deliveryReceipt(number, result, has(issue, "deliver-attended"), repo);
+      || deliveryReceipt(number, result, has(issue, "deliver-attended") || attentionOnlyFeishu, repo);
   } catch (error) {
     if (error instanceof DeliverySuperseded) return error.message;
     const pr = await guarded.api(`pulls/${number}`);
@@ -351,7 +354,7 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
         }
         await status(guarded, affected, `delivery-owner/${number}`, "success", note);
         const resumed = await deliver(repo, number, guarded);
-        return `Gemini 仲裁无需继续审查，已自动放行推进合并：${arb.reason}\n` + deliveryReceipt(number, resumed, has(issue, "deliver-attended"), repo);
+        return `Gemini 仲裁无需继续审查，已自动放行推进合并：${arb.reason}\n` + deliveryReceipt(number, resumed, has(issue, "deliver-attended") || attentionOnlyFeishu, repo);
       }
       if (arb.verdict === "MUST_FIX" && items.length) {
         const repaired = repair(number, pr, items, "review", pr.head.sha);
