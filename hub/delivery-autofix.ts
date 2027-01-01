@@ -10,6 +10,62 @@ import { ledger } from "../app/plugins/delivery/review-ledger.ts";
 export const KEPT_OVERRIDE_PREFIX = "不改，原因：";
 const UNHANDLED_PREFIXES = ["审查清单第", "审查清单已出", "连续两轮审查"] as const;
 
+const DEFAULT_FAST_LANE_PATHS = ["docs/**", "*.md", "tests/**", "hub/test_*.py", "configs/*.example.*", "skills/**"];
+
+function globMatches(filePath: string, pattern: string): boolean {
+  const norm = filePath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  const pat = pattern.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  const toRegex = (p: string) => {
+    let re = "^";
+    for (let i = 0; i < p.length; i++) {
+      if (p[i] === "*" && p[i + 1] === "*") {
+        if (p[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 2;
+        } else {
+          re += ".*";
+          i += 1;
+        }
+      } else if (p[i] === "*") {
+        re += "[^/]*";
+      } else if (p[i] === "?") {
+        re += "[^/]";
+      } else {
+        re += p[i].replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      }
+    }
+    return new RegExp(re + "$");
+  };
+  if (toRegex(pat).test(norm)) return true;
+  if (!pat.includes("/")) {
+    const base = norm.split("/").pop() ?? norm;
+    if (toRegex(pat).test(base)) return true;
+  }
+  return false;
+}
+
+export function isFastLaneFilesSafe(changedFiles: string[], policy: any): boolean {
+  const fastCfg = policy?.fast_lane;
+  if (!fastCfg?.enabled || !fastCfg?.skip_vm_gate) return false;
+  if (!Array.isArray(changedFiles) || changedFiles.length === 0) return false;
+  const maxFiles = typeof fastCfg.max_files === "number" ? fastCfg.max_files : 6;
+  if (maxFiles <= 0 || changedFiles.length > maxFiles) return false;
+  const strictPatterns: string[] = [
+    ...(Array.isArray(policy?.high_risk_paths) ? policy.high_risk_paths : []),
+    ...(Array.isArray(policy?.blocked_paths) ? policy.blocked_paths : []),
+    ...(Array.isArray(policy?.forbidden_files) ? policy.forbidden_files : []),
+    ...Object.keys(policy?.pinned_files ?? {}),
+  ];
+  const allowedFast: string[] = Array.isArray(fastCfg.allowed_paths) && fastCfg.allowed_paths.length
+    ? fastCfg.allowed_paths
+    : DEFAULT_FAST_LANE_PATHS;
+  for (const fp of changedFiles) {
+    if (strictPatterns.some((pat) => globMatches(fp, pat))) return false;
+    if (!allowedFast.some((pat) => globMatches(fp, pat))) return false;
+  }
+  return true;
+}
+
 export function isUnhandledChecklistRefusal(message: string): boolean {
   return UNHANDLED_PREFIXES.some((prefix) => message.startsWith(prefix));
 }
@@ -179,7 +235,13 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
       if (!has(current, "deliver") || has(current, "deliver-review"))
         throw new Error("等待隔离 VM 检查时交付标记已变化");
       if (isFastLanePr(current) && Boolean(repoPolicy.fast_lane?.enabled) && Boolean(repoPolicy.fast_lane?.skip_vm_gate)) {
-        return merge(current, config);
+        const prFiles = await rawApi(`pulls/${current.number}/files?per_page=100`);
+        const fileList = Array.isArray(prFiles)
+          ? prFiles.map((f: any) => String(f?.filename ?? "")).filter(Boolean)
+          : [];
+        if (fileList.length > 0 && fileList.length < 100 && isFastLaneFilesSafe(fileList, repoPolicy)) {
+          return merge(current, config);
+        }
       }
       const { statuses } = await rawApi(`commits/${head}/status?per_page=100`);
       const vm = statuses.find((item: any) => item.context === "isolated-vm-cpu");

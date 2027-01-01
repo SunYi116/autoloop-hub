@@ -45,14 +45,21 @@ REPO_TAG_RE = re.compile(r"^\[(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\]\s*(?P<
 SCHEDULED_MARK_RE = re.compile(r"<!--\s*scheduled:([A-Za-z0-9_-]+)\s*-->")
 ALLOWED_ACTIONS = frozenset({"create_task", "reprioritize", "retry_task", "post_digest", "escalate_card"})
 REDLINE_KEYWORD_RE = re.compile(
-    r"\b(?:gpu|experiment|scale_up|frozen|contract|redline|secret|credential|rotate|permission|delete\s+data)\b"
+    r"\b(?:gpu|experiment|scale_up[a-z0-9_]*|frozen|contract|redline|secret|credential|rotate|permission|delete\s+data)\b"
     r"|实验主线|新开实验|冻结配置|红线|改合同|改方案|轮换密钥|删数据|停服|权限",
     re.I,
 )
-NON_RETRYABLE_BLOCK_RE = re.compile(
-    r"\b(?:scope|redline|owner_decision|permission|auth|login)\b|越界|红线|人工拍板|登录",
-    re.I,
-)
+SAFE_RETRY_KINDS = frozenset({
+    "checkout",
+    "github_read",
+    "github_publish",
+    "model_network",
+    "review_unavailable",
+    "interrupted",
+    "worker",
+    "format",
+    "ops_retry",
+})
 
 
 def parse_backlog_markdown(path: Path, default_repo: str) -> list[dict]:
@@ -181,7 +188,7 @@ def build_mise(
     ]
     recent_blocked = [
         {"id": r["id"], "repo": r["repo"], "title": r["title"], "error": brain_index.sanitize_brain_text(str(r["error"] or ""))[:140]}
-        for r in db.execute("SELECT id, repo, title, error FROM tasks WHERE state='blocked' ORDER BY updated DESC LIMIT 6").fetchall()
+        for r in db.execute("SELECT id, repo, title, error FROM tasks WHERE state='blocked' AND kind!='experiment' ORDER BY updated DESC LIMIT 6").fetchall()
     ]
     decisions = [
         {"scope": r["scope"], "quote": brain_index.sanitize_brain_text(str(r["quote"]))[:160]}
@@ -323,7 +330,7 @@ def _deepseek_planner(mise: dict, max_spawn: int) -> dict:
 
 def _codex_readonly_planner(mise: dict, max_spawn: int) -> dict:
     """Fallback read-only Codex CLI planner (zero Gemini usage, hardened sandbox env)."""
-    codex_bin = hub_config.resolve_cmd("codex", fallback="~/.local/bin/codex")
+    codex_bin = hub_config.find_codex_binary() or hub_config.resolve_cmd("codex", fallback="~/.local/bin/codex")
     model = hub_config.resolve_codex_model()
     with tempfile.TemporaryDirectory(prefix="autoloop-ops-") as td:
         out_path = Path(td) / "ops.json"
@@ -340,6 +347,7 @@ def _codex_readonly_planner(mise: dict, max_spawn: int) -> dict:
                 input=_ops_prompt(mise, max_spawn),
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 env=hub_config.sandbox_subprocess_env(),
                 timeout=120,
@@ -401,13 +409,13 @@ def _normalize_actions(planned: dict) -> list[dict]:
     return []
 
 
-def _enforce_repo_and_redline_guard(repo: str, kind: str, title: str, goal: str, cfg: dict) -> tuple[str, str | None]:
+def _enforce_repo_and_redline_guard(repo: str, kind: str, title: str, goal: str, cfg: dict, acceptance: str = "") -> tuple[str, str | None]:
     """Hard Python guardrail: never auto-develop proposal-only repos or redline/architecture requests."""
     if kind not in ("develop", "plan"):
         return "", f"disallowed_kind:{kind}"
     proposal_only = set(cfg.get("proposal_only_repos") or [])
     auto_enqueue = set(cfg.get("auto_enqueue_repos") or [])
-    blob = f"{title}\n{goal}"
+    blob = f"{title}\n{goal}\n{acceptance}"
     if REDLINE_KEYWORD_RE.search(blob):
         return "plan", "downgraded_redline_to_plan"
     if repo in proposal_only:
@@ -415,6 +423,21 @@ def _enforce_repo_and_redline_guard(repo: str, kind: str, title: str, goal: str,
     if auto_enqueue and repo not in auto_enqueue:
         return "plan", "downgraded_outside_auto_enqueue"
     return kind, None
+
+
+def _is_safely_retryable_row(row) -> bool:
+    """Explicit allowlist check: only retry blocked non-experiment tasks whose diagnosis.kind/hold is transient."""
+    if not row or row["state"] != "blocked" or row["kind"] == "experiment":
+        return False
+    try:
+        res = json.loads(row["result"] or "{}")
+    except json.JSONDecodeError:
+        res = {}
+    if not isinstance(res, dict):
+        return False
+    diag = res.get("diagnosis") if isinstance(res.get("diagnosis"), dict) else {}
+    kind = str(diag.get("kind") or res.get("hold") or "").strip().lower()
+    return kind in SAFE_RETRY_KINDS
 
 
 def run_scheduler_cycle(
@@ -433,6 +456,8 @@ def run_scheduler_cycle(
     root = Path(root)
     now_ts = time.time() if now is None else float(now)
     cfg = hub_config.scheduler_config()
+    if not force and not digest_mode and not cfg.get("enabled", False):
+        return {"status": "disabled", "enqueued": []}
     target_depth = max(1, int(cfg.get("target_queue_depth") or max(2, hub_config.max_parallel_workers())))
     max_spawn = max(1, min(5, int(cfg.get("max_spawn_per_cycle") or 2)))
     max_daily = max(1, int(cfg.get("max_daily_tasks") or 12))
@@ -465,7 +490,12 @@ def run_scheduler_cycle(
             return {"status": "idle_cooldown", "mise_hash": mise["mise_hash"], "enqueued": []}
 
     budget_left = max(0, max_daily - state["daily_count"])
-    allowed_spawn = min(max_spawn, max(1, target_depth - queued), budget_left) if not force else max_spawn
+    if force:
+        allowed_spawn = min(max_spawn, budget_left)
+    elif digest_mode and (not cfg.get("enabled", False) or queued >= target_depth):
+        allowed_spawn = 0
+    else:
+        allowed_spawn = min(max_spawn, max(0, target_depth - queued), budget_left)
     plan_fn = planner or (_fallback_deterministic_plan if deterministic else _default_planner)
     planned = plan_fn(mise, max(0, allowed_spawn))
     actions = _normalize_actions(planned)
@@ -508,7 +538,9 @@ def run_scheduler_cycle(
             if not title or not goal or not acceptance:
                 skipped.append({"title": title, "reason": "incomplete_fields"})
                 continue
-            eff_kind, guard_note = _enforce_repo_and_redline_guard(repo, str(act.get("kind") or "develop"), title, goal, cfg)
+            eff_kind, guard_note = _enforce_repo_and_redline_guard(
+                repo, str(act.get("kind") or "develop"), title, goal, cfg, acceptance=acceptance
+            )
             if not eff_kind:
                 skipped.append({"title": title, "reason": guard_note or "disallowed_kind"})
                 continue
@@ -538,7 +570,7 @@ def run_scheduler_cycle(
                 continue
             enqueued.append(tid)
             t_idx = act.get("todo_index")
-            if isinstance(t_idx, int) and 0 <= t_idx < len(todo_refs):
+            if type(t_idx) is int and 0 <= t_idx < len(todo_refs):
                 ref = todo_refs[t_idx]
                 mark_todo_scheduled(Path(ref["file"]), int(ref["line"]), tid)
 
@@ -570,8 +602,8 @@ def run_scheduler_cycle(
 
         elif action_name == "retry_task":
             tid = str(act.get("task_id") or "").strip()
-            row = db.execute("SELECT id, state, error FROM tasks WHERE id=?", (tid,)).fetchone() if tid else None
-            if not row or row["state"] != "blocked" or NON_RETRYABLE_BLOCK_RE.search(str(row["error"] or "")):
+            row = db.execute("SELECT id, kind, state, result, error FROM tasks WHERE id=?", (tid,)).fetchone() if tid else None
+            if not _is_safely_retryable_row(row):
                 skipped.append({"task_id": tid, "reason": "not_safely_retryable"})
                 continue
             if not dry_run:
@@ -590,7 +622,9 @@ def run_scheduler_cycle(
                 if not dry_run:
                     digest_path = root / "state" / "latest_ops_digest.md"
                     digest_path.parent.mkdir(parents=True, exist_ok=True)
-                    digest_path.write_text(digest_written + "\n", encoding="utf-8")
+                    tmp_d = digest_path.with_suffix(".md.tmp")
+                    tmp_d.write_text(digest_written + "\n", encoding="utf-8")
+                    tmp_d.replace(digest_path)
 
         elif action_name == "escalate_card":
             escalations.append({
@@ -631,15 +665,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     args = ap.parse_args(argv)
 
-    with closing(tasks.connect()) as db:
-        result = run_scheduler_cycle(
-            db,
-            Path(args.root),
-            deterministic=args.deterministic,
-            digest_mode=args.digest,
-            dry_run=args.dry_run,
-            force=args.force,
-        )
+    target_root = Path(args.root).expanduser().resolve()
+    old_tasks_root = tasks.ROOT
+    tasks.ROOT = target_root / "tasks"
+    try:
+        with closing(tasks.connect()) as db:
+            result = run_scheduler_cycle(
+                db,
+                target_root,
+                deterministic=args.deterministic,
+                digest_mode=args.digest,
+                dry_run=args.dry_run,
+                force=args.force,
+            )
+    finally:
+        tasks.ROOT = old_tasks_root
     if args.as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:

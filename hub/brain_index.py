@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
+import tempfile
 
 ROOT = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (Path.home() / ".agent-autoloop"))
 DEFAULT_BRAIN_DIR = ROOT / "brain"
@@ -21,7 +21,7 @@ SECRET_PATTERNS = (
     re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
     re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"),
     re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)"),
-    re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"),
+    re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant|proj)?-?[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9_-]+|cli_[a-f0-9]{16})"),
 )
 
 
@@ -83,9 +83,10 @@ def rebuild_brain_index(brain_dir: Path, *, check_only: bool = False) -> dict:
     changed = current != rendered
     if changed and not check_only:
         brain_dir.mkdir(parents=True, exist_ok=True)
-        tmp = index_path.with_suffix(".md.tmp")
-        tmp.write_text(rendered, encoding="utf-8")
-        tmp.replace(index_path)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=brain_dir, prefix=".index-", suffix=".tmp", delete=False) as tf:
+            tf.write(rendered)
+            tmp_path = Path(tf.name)
+        tmp_path.replace(index_path)
     return {
         "brain_dir": str(brain_dir),
         "note_count": len(links),

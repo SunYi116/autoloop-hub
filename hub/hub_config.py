@@ -139,13 +139,20 @@ def scheduler_config() -> dict:
 
 
 def separate_plan_lane() -> bool:
-    """When True, plan_worker uses its own locks/plan.lock and independent plan lane."""
+    """When True, plan_worker uses its own locks/plan.lock and independent plan lane.
+
+    Automatically enabled whenever max_parallel_workers() > 1 unless explicitly disabled,
+    so parallel worker-slot locks never diverge from plan_worker's lock file.
+    """
     env_val = (os.environ.get("AUTOLOOP_SEPARATE_PLAN_LANE") or "").strip().lower()
     if env_val in ("1", "true", "yes"):
         return True
     if env_val in ("0", "false", "no"):
         return False
-    return bool(load_hub_config().get("separate_plan_lane", False))
+    cfg = load_hub_config()
+    if "separate_plan_lane" in cfg:
+        return bool(cfg["separate_plan_lane"])
+    return max_parallel_workers() > 1
 
 
 def vm_repair_rounds(repo: str) -> int:
@@ -183,12 +190,16 @@ _SANDBOX_SECRET_PREFIXES = (
 
 
 def sandbox_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Build hardened env for sandboxed model execution: disable GPUs and strip unrelated secrets."""
+    """Build hardened env for sandboxed model execution: disable GPUs and strip unrelated secrets.
+
+    Preserves OPENAI_API_KEY when no custom codex_provider is configured so standard Codex CLI
+    API-key authentication keeps working; when a custom codex_provider is active, keeps only its env_key.
+    """
     env = codex_provider_env(base_env)
     prov = get_codex_provider()
-    keep_key = prov.get("env_key") if prov else ""
+    keep_keys = {prov["env_key"]} if (prov and prov.get("env_key")) else {"OPENAI_API_KEY"}
     for key in list(env.keys()):
-        if keep_key and key == keep_key:
+        if key in keep_keys:
             continue
         upper = key.upper()
         if any(upper == pref or upper.startswith(pref) for pref in _SANDBOX_SECRET_PREFIXES):

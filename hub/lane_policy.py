@@ -21,10 +21,17 @@ DEFAULT_FAST_LANE_MAX_FILES = 6
 DEFAULT_FAST_LANE_LABELS = ("deliver", "autofix", "fast-lane")
 
 
+def _norm_rel(path: str) -> str:
+    s = str(path).replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
 def classify_lane(repo: str, changed_files: list[str], policy: dict | None = None) -> dict:
     """Classify a candidate change into 'fast' or 'strict' delivery lane."""
     pol = dict(policy) if isinstance(policy, dict) else hub_config.get_repo_policy(repo)
-    files = [str(f).replace("\\", "/").lstrip("./") for f in (changed_files or []) if str(f).strip()]
+    files = [_norm_rel(f) for f in (changed_files or []) if str(f).strip()]
     base_labels = list(pol.get("auto_deliver_labels") or hub_config.auto_deliver_labels(repo))
 
     fast_cfg = pol.get("fast_lane") if isinstance(pol.get("fast_lane"), dict) else {}
@@ -42,8 +49,9 @@ def classify_lane(repo: str, changed_files: list[str], policy: dict | None = Non
             "labels": base_labels,
         }
 
-    max_files = int(fast_cfg.get("max_files") or DEFAULT_FAST_LANE_MAX_FILES)
-    if len(files) > max_files:
+    raw_max = fast_cfg.get("max_files")
+    max_files = DEFAULT_FAST_LANE_MAX_FILES if raw_max is None else int(raw_max)
+    if max_files <= 0 or len(files) > max_files:
         return {
             "lane": "strict",
             "reasons": [f"changed file count ({len(files)}) exceeds fast_lane max_files ({max_files})"],

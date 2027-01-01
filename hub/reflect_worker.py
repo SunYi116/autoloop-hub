@@ -76,17 +76,16 @@ def reflect_merged_commit(
     state_path = root / "state" / "reflect_state.json"
     state = _load_state(state_path)
     key = f"{repo}@{sha[:12]}"
-    if not force and key in state.get("reflected", {}):
+    clean_findings = [" ".join(brain_index.sanitize_brain_text(f).split()) for f in (findings or []) if str(f).strip()]
+    clean_files = [str(f).replace("\\", "/").lstrip("./") for f in (changed_files or []) if str(f).strip()]
+    clean_subject = " ".join(brain_index.sanitize_brain_text(commit_subject or f"merge {sha[:12]}").split())
+
+    prev = state.get("reflected", {}).get(key)
+    if not force and isinstance(prev, dict) and prev.get("note"):
         return {"status": "skipped_duplicate", "key": key}
 
-    clean_findings = [brain_index.sanitize_brain_text(f).strip() for f in (findings or []) if str(f).strip()]
-    clean_files = [str(f).replace("\\", "/").lstrip("./") for f in (changed_files or []) if str(f).strip()]
-    clean_subject = brain_index.sanitize_brain_text(commit_subject or f"merge {sha[:12]}").strip()
-
-    # Durability & noise filter: only emit a durable note when there were actual repair turns or findings.
+    # Durability & noise filter: skip clean merges without poisoning reflect_state against later friction lookup.
     if not force and repair_turns <= 0 and not clean_findings:
-        state.setdefault("reflected", {})[key] = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "note": ""}
-        _save_state(state_path, state)
         return {"status": "skipped_clean_merge", "key": key}
 
     brain_dir = root / "brain"
@@ -128,7 +127,9 @@ def reflect_merged_commit(
         marker = f"({repo}@{sha[:12]})"
         if marker not in existing:
             entry = f"- [ ] {clean_findings[0][:140]} {marker} -> [[lessons/{note_path.stem}]]\n"
-            backlog_path.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
+            tmp_b = backlog_path.with_suffix(".md.tmp")
+            tmp_b.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
+            tmp_b.replace(backlog_path)
             backlog_updated = True
 
     idx_result = brain_index.rebuild_brain_index(brain_dir)

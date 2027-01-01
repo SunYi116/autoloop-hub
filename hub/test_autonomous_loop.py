@@ -67,10 +67,12 @@ class TestAutonomousFactoryV2(unittest.TestCase):
         # Touches runtime code outside fast allowlist -> strict
         self.assertEqual(lane_policy.classify_lane("org/repo", ["README.md", "hub/worker.py"], policy)["lane"], "strict")
 
-        # Ensure delivery-autofix.ts wires fast-lane opt-in skip_vm_gate safely
+        # Ensure delivery-autofix.ts re-verifies PR changed files before allowing fast-lane VM skip
         ts_src = (ROOT / "hub" / "delivery-autofix.ts").read_text(encoding="utf-8")
         self.assertIn("isFastLanePr", ts_src)
         self.assertIn("skip_vm_gate", ts_src)
+        self.assertIn("isFastLaneFilesSafe", ts_src)
+        self.assertIn("pulls/${current.number}/files?per_page=100", ts_src)
 
     def test_sandbox_self_test_authorization_is_opt_in_and_explicit(self) -> None:
         w_off = worker.build_develop_discipline(is_repair=False, attempt=1, sandbox_tests=[])
@@ -238,9 +240,14 @@ class TestAutonomousFactoryV2(unittest.TestCase):
     def test_post_merge_reflect_and_brain_wikilink_index_redacts_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Clean merge with zero friction -> skipped without creating noisy note
+            # Clean merge with zero friction -> skipped without poisoning reflect_state
             clean = reflect_worker.reflect_merged_commit(root, "org/repo-a", "1111aaaa2222bbbb", commit_subject="docs: typo")
             self.assertEqual(clean["status"], "skipped_clean_merge")
+            # Subsequent call with real friction on the same SHA must still write a note
+            upgraded = reflect_worker.reflect_merged_commit(
+                root, "org/repo-a", "1111aaaa2222bbbb", commit_subject="docs: typo", repair_turns=1, findings=["fixed broken link"]
+            )
+            self.assertEqual(upgraded["status"], "written")
 
             # Merge with review findings -> writes <50 line sanitized note, updates lint-backlog, rebuilds index.md
             lan_ip = ".".join(["192", "168", "1", "99"])
@@ -308,6 +315,14 @@ class TestAutonomousFactoryV2(unittest.TestCase):
         self.assertNotIn("DEEPSEEK_API_KEY", env)
         self.assertEqual(env["GW_CUSTOM_KEY"], "keep-this-provider-key")
 
+        # Without a custom codex_provider, standard OPENAI_API_KEY must be preserved
+        base_openai = {**base, "OPENAI_API_KEY": "sk-standard-codex-key"}
+        with patch.object(hub_config, "load_hub_config", return_value={}):
+            env2 = hub_config.sandbox_subprocess_env(base_openai)
+        self.assertEqual(env2["OPENAI_API_KEY"], "sk-standard-codex-key")
+        self.assertNotIn("GH_TOKEN", env2)
+        self.assertEqual(env2["CUDA_VISIBLE_DEVICES"], "")
+
     def test_separate_plan_lane_decouples_plan_lock_and_develop_claim(self) -> None:
         import plan_worker
 
@@ -323,18 +338,25 @@ class TestAutonomousFactoryV2(unittest.TestCase):
 
                 with patch.object(hub_config, "separate_plan_lane", return_value=True):
                     self.assertEqual(plan_worker.plan_lock_path().name, "plan.lock")
-                    t_plan = tasks.claim(db, kind="plan", separate_plan_lane=True)
+                    t_plan = tasks.claim(db, kind="plan", separate_plan_lane=True, worker_pid=55501)
                     self.assertEqual(t_plan["id"], "p1")
-                    # With separate_plan_lane=True, running plan task does NOT block develop claim
-                    t_dev = tasks.claim(db, kind="develop", max_running=1, separate_plan_lane=True)
+                    self.assertEqual(json.loads(t_plan["result"])["worker_pid"], 55501)
+                    # Running plan task must NOT be recovered by worker.py when separate_plan_lane=True
+                    self.assertEqual(worker.recover_orphaned_running(db, develop_only=False, max_slots=2, separate_plan_lane=True), [])
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='p1'").fetchone()["state"], "running")
+                    # With separate_plan_lane=True, kind=None claims only develop and never steals plan
+                    t_dev = tasks.claim(db, kind=None, max_running=2, separate_plan_lane=True, worker_pid=55502, worker_slot=1)
                     self.assertEqual(t_dev["id"], "d1")
+                    self.assertEqual(json.loads(t_dev["result"])["worker_pid"], 55502)
+                    self.assertEqual(json.loads(t_dev["result"])["worker_slot"], 1)
                 db.close()
             finally:
                 tasks.ROOT = old_root
                 tasks.REPOSITORIES = old_repos
 
     def test_ops_manager_deepseek_default_redline_downgrade_and_5_actions(self) -> None:
-        self.assertEqual(hub_config.scheduler_config()["provider"], "deepseek")
+        with patch.object(hub_config, "load_hub_config", return_value={}):
+            self.assertEqual(hub_config.scheduler_config()["provider"], "deepseek")
         with tempfile.TemporaryDirectory() as td:
             old_root = tasks.ROOT
             old_repos = tasks.REPOSITORIES
@@ -344,7 +366,7 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                 tasks.REPOSITORIES = ("org/eng-repo", "org/research-repo")
                 todos = root / "todos.md"
                 todos.write_text(
-                    "- [ ] [org/research-repo] Update scale_up training contract | needs plan\n"
+                    "- [ ] [org/eng-repo] Update scale_up_prod training contract | needs plan\n"
                     "- [ ] [org/eng-repo] Tidy CLI help text | safe quick fix\n",
                     encoding="utf-8",
                 )
@@ -352,9 +374,20 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                 tasks.add(db, {"id": "r-ready", "repo": "org/eng-repo", "title": "Ready", "goal": "g", "acceptance": "a", "kind": "develop", "priority": 3})
                 tasks.add(db, {"id": "b-transient", "repo": "org/eng-repo", "title": "Blocked net", "goal": "g", "acceptance": "a", "kind": "develop"})
                 tasks.add(db, {"id": "b-scope", "repo": "org/eng-repo", "title": "Blocked scope", "goal": "g", "acceptance": "a", "kind": "develop"})
+                tasks.add(db, {"id": "b-decision", "repo": "org/eng-repo", "title": "Blocked decision", "goal": "g", "acceptance": "a", "kind": "plan"})
                 with db:
-                    db.execute("UPDATE tasks SET state='blocked', error='transient timeout' WHERE id='b-transient'")
-                    db.execute("UPDATE tasks SET state='blocked', error='scope violation: blocked path' WHERE id='b-scope'")
+                    db.execute(
+                        "UPDATE tasks SET state='blocked', result=?, error='网络抖动' WHERE id='b-transient'",
+                        (json.dumps({"diagnosis": {"kind": "model_network"}}),),
+                    )
+                    db.execute(
+                        "UPDATE tasks SET state='blocked', result=?, error='现有任务权限不足，或候选改动超出允许的文件范围。' WHERE id='b-scope'",
+                        (json.dumps({"diagnosis": {"kind": "scope"}}),),
+                    )
+                    db.execute(
+                        "UPDATE tasks SET state='blocked', result=?, error='请选择实验方案 A 还是 B？' WHERE id='b-decision'",
+                        (json.dumps({"hold": "decision"}),),
+                    )
 
                 def fake_ops_planner(mise, max_spawn):
                     return {
@@ -362,10 +395,10 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                             {
                                 "action": "create_task",
                                 "todo_index": 0,
-                                "id": "auto-research-contract",
-                                "repo": "org/research-repo",
-                                "title": "Update scale_up training contract",
-                                "goal": "Modify frozen contract",
+                                "id": "auto-scale-up-prod",
+                                "repo": "org/eng-repo",
+                                "title": "Update scale_up_prod config",
+                                "goal": "Touch scale_up_prod.json",
                                 "acceptance": "Reviewed",
                                 "kind": "develop",
                                 "priority": 1,
@@ -383,7 +416,8 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                             },
                             {"action": "reprioritize", "task_id": "r-ready", "priority": 0, "reason": "unblock downstream"},
                             {"action": "retry_task", "task_id": "b-transient", "reason": "network recovered"},
-                            {"action": "retry_task", "task_id": "b-scope", "reason": "should be rejected by guard"},
+                            {"action": "retry_task", "task_id": "b-scope", "reason": "should be rejected by allowlist"},
+                            {"action": "retry_task", "task_id": "b-decision", "reason": "should never bypass owner decision"},
                             {"action": "post_digest", "summary_md": "## 今日中台简报\n- 需你拍板：1 项"},
                             {"action": "escalate_card", "repo": "org/research-repo", "title": "架构变更待确认", "reason": "涉及主线实验"},
                             {"action": "shell_exec", "cmd": "rm -rf /"},
@@ -406,19 +440,32 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                      patch.object(hub_config, "scheduler_config", return_value=sched_cfg):
                     res = scheduler_worker.run_scheduler_cycle(db, root, planner=fake_ops_planner, force=True)
 
-                # Proposal-only / redline repo MUST be downgraded to kind='plan' by Python guardrail
-                kind_research = db.execute("SELECT kind FROM tasks WHERE id='auto-research-contract'").fetchone()["kind"]
+                # Underscore-suffixed scale_up_* keyword MUST downgrade even in auto_enqueue repo
+                kind_redline = db.execute("SELECT kind FROM tasks WHERE id='auto-scale-up-prod'").fetchone()["kind"]
                 kind_eng = db.execute("SELECT kind FROM tasks WHERE id='auto-eng-help'").fetchone()["kind"]
-                self.assertEqual(kind_research, "plan")
+                self.assertEqual(kind_redline, "plan")
                 self.assertEqual(kind_eng, "develop")
                 self.assertEqual(db.execute("SELECT priority FROM tasks WHERE id='r-ready'").fetchone()["priority"], 0)
                 self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='b-transient'").fetchone()["state"], "ready")
                 self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='b-scope'").fetchone()["state"], "blocked")
+                self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='b-decision'").fetchone()["state"], "blocked")
                 self.assertTrue(res["digest_written"])
                 self.assertTrue((root / "state" / "latest_ops_digest.md").is_file())
                 self.assertEqual(len(res["escalations"]), 1)
                 self.assertTrue(any(s.get("reason") == "disallowed_action" for s in res["skipped"]))
-                self.assertTrue(any(s.get("reason") == "not_safely_retryable" for s in res["skipped"]))
+                self.assertEqual(sum(1 for s in res["skipped"] if s.get("reason") == "not_safely_retryable"), 2)
+
+                # Disabled scheduler returns disabled; digest_mode when queue full allows 0 spawns
+                disabled_cfg = {**sched_cfg, "enabled": False, "target_queue_depth": 1}
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=disabled_cfg):
+                    self.assertEqual(scheduler_worker.run_scheduler_cycle(db, root)["status"], "disabled")
+                    res_dig = scheduler_worker.run_scheduler_cycle(
+                        db, root, planner=fake_ops_planner, digest_mode=True
+                    )
+                    self.assertEqual(res_dig["enqueued"], [])
+                    self.assertTrue(res_dig["digest_written"])
                 db.close()
             finally:
                 tasks.ROOT = old_root

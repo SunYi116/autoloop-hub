@@ -306,6 +306,10 @@ class MockHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
         if path in ("/", "/tasks", "/cards"):
             self.send_response(302)
             self.send_header("Location", "/monitor")
@@ -330,9 +334,17 @@ class MockHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?", 1)[0]
         if path == "/api/topology":
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not (origin.startswith("http://127.0.0.1:") or origin.startswith("http://localhost:")):
+                return self._send_json(403, {"error": "invalid origin"})
             if self.headers.get("X-CSRF-Token") != CSRF_TOKEN:
                 return self._send_json(403, {"error": "invalid csrf"})
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._send_json(400, {"error": "invalid content-length"})
+            if length < 0 or length > 65536:
+                return self._send_json(413, {"error": "payload too large"})
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 body = json.loads(raw.decode("utf-8"))

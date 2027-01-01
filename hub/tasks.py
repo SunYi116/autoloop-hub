@@ -201,23 +201,37 @@ def add(db, value, source='Owner submitted task'):
         db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(identity,now(),'ready',source))
     return identity
 
-def claim(db, *, kind=None, accept=None, max_running=1, exclude_repos=None, separate_plan_lane=False):
+def claim(
+    db,
+    *,
+    kind=None,
+    accept=None,
+    max_running=1,
+    exclude_repos=None,
+    separate_plan_lane=False,
+    worker_pid=None,
+    worker_slot=None,
+):
     """Claim the next ready task. The experiment lane is independent of the plan/develop slots.
 
     max_running controls concurrent non-experiment worker slots (default 1).
-    separate_plan_lane=True decouples 'plan' and 'develop' running slot checks completely.
+    separate_plan_lane=True decouples 'plan' and 'develop' running slot checks completely
+    (and prevents kind=None callers from claiming 'plan' tasks owned by plan_worker).
+    worker_pid/worker_slot, if given, are persisted atomically inside the same BEGIN IMMEDIATE transaction.
     exclude_repos optionally skips repositories that already have an active worker to avoid conflicts.
     accept, if given, is called with each dependency-ready row and may skip it.
     """
     if kind is not None and kind not in KINDS:
         raise ValueError('Invalid queue kind')
+    effective_kind = kind
     if kind == 'experiment':
         lane = "kind='experiment'"
         slot_limit = 1
     elif separate_plan_lane and kind == 'plan':
         lane = "kind='plan'"
         slot_limit = 1
-    elif separate_plan_lane and kind == 'develop':
+    elif separate_plan_lane and kind in ('develop', None):
+        effective_kind = 'develop'
         lane = "kind='develop'"
         slot_limit = max(1, int(max_running or 1))
     else:
@@ -233,7 +247,7 @@ def claim(db, *, kind=None, accept=None, max_running=1, exclude_repos=None, sepa
         active_repos = {r['repo'] for r in running_rows}
         candidates = db.execute(
             f"SELECT * FROM tasks WHERE state='ready' AND {lane} AND (? IS NULL OR kind=?) ORDER BY priority,created,id",
-            (kind, kind),
+            (effective_kind, effective_kind),
         ).fetchall()
         for row in candidates:
             if not_yet(row):
@@ -247,11 +261,31 @@ def claim(db, *, kind=None, accept=None, max_running=1, exclude_repos=None, sepa
                 continue
             if accept is not None and not accept(row):
                 continue
-            db.execute("UPDATE tasks SET state='running',updated=?,error='',attempts=attempts+1 WHERE id=?",(now(),row['id']))
-            detail = 'Worker claimed '+kind+' task' if kind else 'Worker claimed task'
+            if worker_pid is not None or worker_slot is not None:
+                try:
+                    cur_res = json.loads(row['result'] or '{}')
+                except json.JSONDecodeError:
+                    cur_res = {}
+                if not isinstance(cur_res, dict):
+                    cur_res = {}
+                if worker_pid is not None:
+                    cur_res['worker_pid'] = int(worker_pid)
+                if worker_slot is not None:
+                    cur_res['worker_slot'] = int(worker_slot)
+                res_json = json.dumps(cur_res, ensure_ascii=False)
+                db.execute(
+                    "UPDATE tasks SET state='running',result=?,updated=?,error='',attempts=attempts+1 WHERE id=?",
+                    (res_json, now(), row['id']),
+                )
+            else:
+                db.execute("UPDATE tasks SET state='running',updated=?,error='',attempts=attempts+1 WHERE id=?",(now(),row['id']))
+            detail = 'Worker claimed '+effective_kind+' task' if effective_kind else 'Worker claimed task'
             db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(row['id'],now(),'running',detail))
             db.commit()
-            return dict(row)
+            claimed = dict(row)
+            if worker_pid is not None or worker_slot is not None:
+                claimed['result'] = res_json
+            return claimed
         db.commit()
         return None
     except BaseException:

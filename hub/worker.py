@@ -880,6 +880,7 @@ def execute(db, task):
             temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
             temporary.replace(checkpoint)
             if not should_skip_pre_pr_review(repo, skip_review):
+                (root / 'codex-review.json').unlink(missing_ok=True)
                 review_candidate(task, root, folder, sha)
             lane_info, _ = _classify_candidate_lane(sha)
             vm, record = _run_vm_once(sha)
@@ -928,13 +929,37 @@ def execute(db, task):
             f"请运行 `python3 tasks.py replan-brief {identity}` 触发双模型 Delta Re-plan。 "
             + next_step
         )
+    completed_msg = (
+        '快车道已跳过隔离 VM，PR 已提交'
+        if skip_vm_for_fast
+        else '代码与隔离 CPU 检查完成，PR 已提交'
+    )
     return 'review',{'pr':pr['html_url'],'head':sha,'vm':record['id'],'report':str(resultfile),
-                     'completed':'代码与隔离 CPU 检查完成，PR 已提交',
+                     'completed':completed_msg,
                      'next':next_step,**extra}
 
 def pid_alive(pid: int) -> bool:
+    """Cross-platform process liveness check (ctypes OpenProcess on Windows, signal 0 on POSIX)."""
     if not isinstance(pid, int) or pid <= 0:
         return False
+    if os.name == 'nt':
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return exit_code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -975,12 +1000,13 @@ def acquire_worker_slot(root: Path, max_slots: int = 1):
     return None
 
 
-def recover_orphaned_running(db, *, develop_only: bool = False, max_slots: int = 1) -> list[str]:
-    """Requeue orphaned running tasks without disturbing live parallel worker slots."""
+def recover_orphaned_running(db, *, develop_only: bool = False, max_slots: int = 1, separate_plan_lane: bool = False) -> list[str]:
+    """Requeue orphaned running tasks without disturbing live parallel worker slots or plan_worker."""
     recovered_ids: list[str] = []
+    only_develop = bool(develop_only or separate_plan_lane)
     rows = db.execute(
         "SELECT id FROM tasks WHERE state='running' AND kind!='experiment' AND (?=0 OR kind='develop')",
-        (develop_only,),
+        (1 if only_develop else 0,),
     ).fetchall()
     for row in rows:
         task = db.execute('SELECT * FROM tasks WHERE id=?', (row['id'],)).fetchone()
@@ -1061,7 +1087,8 @@ def arbitrate_review_with_gemini(task, head, finding_text):
 
 
 def run_queue(db, *, develop_only=False, max_slots=1, slot_idx=0):
-    recover_orphaned_running(db, develop_only=develop_only, max_slots=max_slots)
+    sep_plan = hub_config.separate_plan_lane()
+    recover_orphaned_running(db, develop_only=develop_only, max_slots=max_slots, separate_plan_lane=sep_plan)
     context_path=os.environ.get('AGENT_AUTOLOOP_CONTEXT')
     if context_path:
         context=json.loads(Path(context_path).read_text(encoding='utf-8'))
@@ -1163,21 +1190,17 @@ def run_queue(db, *, develop_only=False, max_slots=1, slot_idx=0):
                     if not changed:continue
                     db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(identity,tasks.now(),state,'Owner card '+str(answer['card'])))
                 tasks.write_handoff(db,identity)
+    claim_kind = 'develop' if (develop_only or sep_plan) else None
     task=tasks.claim(
         db,
-        kind='develop' if develop_only else None,
+        kind=claim_kind,
         max_running=max_slots,
-        separate_plan_lane=hub_config.separate_plan_lane(),
+        separate_plan_lane=sep_plan,
+        worker_pid=os.getpid() if max_slots > 1 else None,
+        worker_slot=slot_idx if max_slots > 1 else None,
     )
     if not task:
         print('没有可领取的任务。');return
-    if max_slots > 1:
-        with db:
-            cur_res = json.loads(task.get('result') or '{}')
-            cur_res['worker_pid'] = os.getpid()
-            cur_res['worker_slot'] = slot_idx
-            db.execute("UPDATE tasks SET result=? WHERE id=? AND state='running'",
-                       (json.dumps(cur_res, ensure_ascii=False), task['id']))
     if develop_only:
         task['codex_develop'] = True
     telemetry.step(task,'claimed')
