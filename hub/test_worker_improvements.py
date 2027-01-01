@@ -345,6 +345,20 @@ class TestWorkerImprovements(unittest.TestCase):
         self.assertIn("notifications", example_cfg)
         self.assertIn("attention_only", example_cfg["notifications"])
 
+    def test_publish_shared_memory_cli_help_runs_cleanly(self) -> None:
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "memory" / "publish_shared_memory.py"), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--check", proc.stdout)
+
 
 from test_autonomous_loop import TestAutonomousFactoryV2  # noqa: E402, F401
 from test_phase3_v3_personal_partner import TestPhase3PersonalPartnerV3  # noqa: E402, F401
