@@ -263,12 +263,47 @@ class SelfHealTests(unittest.TestCase):
             bad_stdout.write_text('{"type":"item.started"}\n', encoding="utf-8")
             self.assertIsNone(worker._salvage_review_stdout(bad_stdout))
 
-        # 3. Single-gate pre-PR review skips repos with auto-delivery labels enabled
+        # 3. Single-gate pre-PR review skips repos with auto-delivery labels enabled (both main & VM-repair paths)
         with patch.object(worker.hub_config, "auto_deliver_labels", return_value=["deliver", "autofix"]):
             self.assertTrue(worker.should_skip_pre_pr_review("org/demo-repo", False))
         with patch.object(worker.hub_config, "auto_deliver_labels", return_value=[]):
             self.assertFalse(worker.should_skip_pre_pr_review("org/no-delivery-repo", False))
             self.assertTrue(worker.should_skip_pre_pr_review("org/no-delivery-repo", True))
+
+        # Guard: no remaining raw `if repo != REPO:` guards around review_candidate() in worker.py
+        worker_src = (ROOT / "hub" / "worker.py").read_text(encoding="utf-8")
+        self.assertNotIn("if repo != REPO:", worker_src)
+
+        # 4. Real run_queue() path: when review_unavailable has a candidate head and triage returns 'hold',
+        # run_queue() must still fall back to tasks.requeue() instead of hard-blocking.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(tasks, "ROOT", root), \
+                 patch.object(tasks, "REPOSITORIES", ("org/demo-repo",)), \
+                 patch.object(worker.tasks, "ROOT", root), \
+                 patch.object(worker.tasks, "REPOSITORIES", ("org/demo-repo",)), \
+                 patch.object(worker.telemetry, "step", return_value=None), \
+                 patch.object(worker, "record_failure", return_value=None), \
+                 patch.object(worker, "candidate_head", return_value="a" * 40), \
+                 patch.object(worker, "execute", side_effect=worker.claude_bridge.BridgeFailure("review_unavailable", "timeout")), \
+                 patch.object(worker.receipt_triage, "diagnose", return_value={"decision": "hold", "summary": "hold", "source": "triage"}):
+                db = tasks.connect()
+                try:
+                    now_ts = datetime.now(timezone.utc).isoformat()
+                    db.execute(
+                        "INSERT INTO tasks (id, title, goal, acceptance, priority, dependencies, kind, state, created, updated, result, error, attempts, repo, spec, not_before) "
+                        "VALUES ('dev-requeue-test', 't', 'g', 'a', 1, '[]', 'develop', 'ready', ?, ?, '{}', '', 0, 'org/demo-repo', '{}', NULL)",
+                        (now_ts, now_ts),
+                    )
+                    db.commit()
+                    worker.run_queue(db, develop_only=True)
+                    row = db.execute("SELECT state, result FROM tasks WHERE id='dev-requeue-test'").fetchone()
+                    self.assertEqual(row["state"], "ready")
+                    res = json.loads(row["result"] or "{}")
+                    self.assertIn("auto_resume", res)
+                    self.assertEqual(res["auto_resume"]["kind"], "review_unavailable")
+                finally:
+                    db.close()
 
 
 if __name__ == "__main__":

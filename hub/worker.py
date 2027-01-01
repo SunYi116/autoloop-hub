@@ -811,7 +811,7 @@ def execute(db, task):
             temporary=checkpoint.with_suffix('.next')
             temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
             temporary.replace(checkpoint)
-            if repo != REPO:
+            if not should_skip_pre_pr_review(repo, skip_review):
                 review_candidate(task, root, folder, sha)
             vm, record = _run_vm_once(sha)
     if vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']:
