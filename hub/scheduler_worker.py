@@ -39,6 +39,7 @@ import brain_index  # noqa: E402
 import hub_config  # noqa: E402
 import ops_inbox  # noqa: E402
 import reflect_worker  # noqa: E402
+import repo_sync  # noqa: E402
 import tasks  # noqa: E402
 
 ROOT = hub_config.ROOT
@@ -250,6 +251,10 @@ def build_mise(
         "recent_done": recent_done,
         "recent_blocked": recent_blocked,
         "open_prs": list(open_prs or [])[:12],
+        "managed_repos": {
+            "total": len(enabled_repos),
+            "repos": sorted(enabled_repos)[:30],
+        },
         "watchdog_alerts": _recent_watchdog_alerts(root),
         "decisions": decisions,
     }

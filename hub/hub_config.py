@@ -175,6 +175,26 @@ def routine_config() -> dict:
     return cfg
 
 
+def repo_sync_config() -> dict:
+    """Configuration for automatic GitHub account repo discovery & onboarding (`hub/repo_sync.py`)."""
+    raw = load_hub_config().get("repo_sync")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    cfg.setdefault("enabled", False)
+    cfg.setdefault("include_private", True)
+    cfg.setdefault("include_forks", False)
+    cfg.setdefault("include_archived", False)
+    cfg.setdefault("exclude_repos", [])
+    cfg.setdefault("default_tier", "proposal_only")
+    cfg.setdefault("auto_deliver_labels", False)
+    cfg.setdefault("default_allowed_paths", ["src/**", "tests/**", "docs/**", "scripts/**", "configs/**", "README.md"])
+    cfg.setdefault(
+        "default_blocked_paths",
+        [".env", ".env.*", "**/.env", "**/.env.*", "*.pem", "*.key", "*.pt", "*.ckpt", "*.safetensors"],
+    )
+    cfg.setdefault("inventory_path", "state/repos-inventory.json")
+    return cfg
+
+
 def attention_only_feishu() -> bool:
     """When True, suppress routine FYI/merge/review-suggestion Feishu notice cards; only emit attention-needed asks."""
     env_val = (os.environ.get("AUTOLOOP_ATTENTION_ONLY_FEISHU") or "").strip().lower()
