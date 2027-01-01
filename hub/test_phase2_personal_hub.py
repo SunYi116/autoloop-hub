@@ -182,6 +182,46 @@ class TestPhase2PersonalHub(unittest.TestCase):
                 )
                 self.assertEqual(unauth["status"], "rejected_unauthorized")
 
+                # 1b. Flat lark-cli event schema (`sender_id` string + `sender_type`) & bot echo guard
+                bot_self = feishu_ops_chat.parse_feishu_message_event({
+                    "type": "im.message.receive_v1",
+                    "sender_id": "ou_owner_1",
+                    "sender_type": "bot",
+                    "message_id": "om_bot_1",
+                    "chat_id": "oc_chat_1",
+                    "message_type": "text",
+                    "content": "echo",
+                })
+                self.assertIsNone(bot_self)
+                flat_parsed = feishu_ops_chat.parse_feishu_message_event({
+                    "type": "im.message.receive_v1",
+                    "sender_id": "ou_owner_1",
+                    "sender_type": "user",
+                    "message_id": "om_flat_1",
+                    "chat_id": "oc_chat_1",
+                    "message_type": "text",
+                    "content": "你好，看看中台状态",
+                })
+                self.assertIsNotNone(flat_parsed)
+                self.assertEqual(flat_parsed["sender_open_id"], "ou_owner_1")
+                self.assertEqual(flat_parsed["text"], "你好，看看中台状态")
+
+                # 1c. Reply helper invokes real `im +messages-reply` (not deprecated `im message reply`)
+                sent_cmds = []
+
+                def fake_runner(cmd, **kwargs):
+                    sent_cmds.append(cmd)
+                    class _R:
+                        returncode = 0
+                        stdout = "{}"
+                        stderr = ""
+                    return _R()
+
+                ok_reply = feishu_ops_chat._send_feishu_reply("om_flat_1", "oc_chat_1", "已收到", fcfg, runner=fake_runner)
+                self.assertTrue(ok_reply)
+                self.assertEqual(sent_cmds[0][1:3], ["im", "+messages-reply"])
+                self.assertIn("--text", sent_cmds[0])
+
                 # 2. Owner sends a file with traversal characters -> safely stored inside inbox/attachments/
                 def fake_download(msg_id, fkey, kind, dest_path: Path):
                     dest_path.write_text("# Lecture Notes\nKey topic: Fourier transform.\n", encoding="utf-8")
