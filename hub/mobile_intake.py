@@ -30,6 +30,7 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
         sys.path.insert(0, str(_cand))
 
 import brain_index  # noqa: E402
+import harvest_collector  # noqa: E402
 import hub_config  # noqa: E402
 
 ALLOWED_KINDS = frozenset({"share", "voice", "health_summary", "idea"})
@@ -63,7 +64,7 @@ def verify_bearer_token(auth_header: str, expected_token: str) -> bool:
 
 
 def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | None = None) -> dict:
-    """Validate, sanitize, and write one mobile intake payload to `<harvest_dir>/mobile/`."""
+    """Validate, sanitize, and write one mobile intake payload to `<harvest_dir>/mobile/` with 0700/0600 permissions."""
     if not isinstance(payload, dict):
         raise ValueError("payload must be a JSON object")
     kind = str(payload.get("kind") or "share").strip().lower()
@@ -72,10 +73,10 @@ def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | N
 
     ts = time.time() if now_ts is None else float(now_ts)
     date_str = time.strftime("%Y-%m-%d", time.gmtime(ts))
-    mobile_dir = Path(harvest_dir) / "mobile"
-    mobile_dir.mkdir(parents=True, exist_ok=True)
+    hdir = harvest_collector.mkdir_private(Path(harvest_dir))
+    mobile_dir = harvest_collector.mkdir_private(hdir / "mobile")
 
-    source_app = brain_index.sanitize_brain_text(str(payload.get("source_app") or "ios"))[:32]
+    source_app = harvest_collector.sanitize_private_text(str(payload.get("source_app") or "ios"))[:32]
     lines: list[str] = [f"# Mobile Intake ({kind})", f"- Date: `{date_str}` | App: `{source_app}`"]
 
     if kind == "health_summary":
@@ -84,12 +85,12 @@ def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | N
         if not summary:
             raise ValueError("health_summary requires at least one aggregate field (sleep_hours, steps, etc.)")
         for k, v in summary.items():
-            lines.append(f"- {k}: `{brain_index.sanitize_brain_text(str(v))[:40]}`")
+            lines.append(f"- {k}: `{harvest_collector.sanitize_private_text(str(v))[:40]}`")
         fingerprint_src = json.dumps(summary, sort_keys=True, ensure_ascii=False)
     else:
-        title = " ".join(brain_index.sanitize_brain_text(str(payload.get("title") or "")).split())[:120]
-        url = brain_index.sanitize_brain_text(str(payload.get("url") or "")).strip()[:300]
-        text = brain_index.sanitize_brain_text(str(payload.get("text") or payload.get("note") or "")).strip()[:2400]
+        title = " ".join(harvest_collector.sanitize_private_text(str(payload.get("title") or "")).split())[:120]
+        url = harvest_collector.sanitize_private_text(str(payload.get("url") or "")).strip()[:300]
+        text = harvest_collector.sanitize_private_text(str(payload.get("text") or payload.get("note") or "")).strip()[:2400]
         if not title and not url and not text:
             raise ValueError("payload requires non-empty title, url, or text")
         if title:
@@ -103,9 +104,7 @@ def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | N
     h = hashlib.sha256(f"{date_str}|{fingerprint_src}".encode("utf-8")).hexdigest()[:8]
     fname = f"{date_str}-ios-{kind}-{h}.md"
     out_path = mobile_dir / fname
-    tmp = out_path.with_suffix(".md.tmp")
-    tmp.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-    tmp.replace(out_path)
+    harvest_collector.write_private_text(out_path, "\n".join(lines).rstrip() + "\n")
     return {"ok": True, "kind": kind, "file": f"mobile/{fname}", "path": str(out_path)}
 
 

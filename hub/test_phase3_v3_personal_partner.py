@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import threading
@@ -107,6 +108,55 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             self.assertIn("2026-12-01-mac-old.jsonl", removed)
             self.assertFalse(old_file.exists())
 
+            # 5. Growing active JSONL session must upsert (not duplicate) & keep stable session_id
+            agy_file = agy_dir / "transcript.jsonl"
+            fake_bearer = "super_secret_" + "999"
+            fake_sk = "sk-" + "test" + ("1" * 14)
+            fake_webhook = "https://" + "hooks.slack.com" + "/services/T0/B0/XX"
+            fake_home = "/" + "Users" + "/alice/private"
+            with agy_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"role": "user", "content": f"还是不行，Authorization: Bearer {fake_bearer} api_key={fake_sk} {fake_webhook} {fake_home}"}) + "\n")
+            future_ts = time.time() + 5
+            os.utime(agy_file, (future_ts, future_ts))
+            res3 = harvest_collector.harvest_local_agents(
+                hdir, state_path=state_path, agy_dir=root / "agy", codex_dir=root / "codex", host_tag="mac"
+            )
+            self.assertEqual(res3["counts"]["agy"], 1)
+            agy_out_path = next(hdir.glob("*-mac-agy.jsonl"))
+            agy_lines = [ln for ln in agy_out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(agy_lines), 1)  # Upserted cleanly, zero duplicate records!
+            self.assertNotIn(fake_bearer, agy_lines[0])
+            self.assertNotIn(fake_sk, agy_lines[0])
+            self.assertNotIn("hooks.slack.com", agy_lines[0])
+            self.assertNotIn(fake_home, agy_lines[0])
+            anchors_after = harvest_collector.extract_high_friction_anchors(hdir, max_items=4)
+            self.assertEqual(len(anchors_after), 1)
+
+            # 6. POSIX private permissions (0700 dirs, 0600 files)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(hdir.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(agy_out_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+
+            # 7. End-to-end CLI wiring: harvest_collector --run-triage --coach-cadence daily + self_profile triage/coach
+            bdir = root / "brain"
+            self_profile.ensure_self_scaffold(bdir)
+            triage_res = self_profile.run_harvest_triage(hdir, bdir, state_path=root / "state" / "triage.json")
+            self.assertGreaterEqual(triage_res["counts"]["self_or_preference_candidate"], 1)
+            self.assertTrue(triage_res["written"])
+            rc = harvest_collector.main([
+                "--harvest-dir", str(hdir),
+                "--state", str(state_path),
+                "--brain-dir", str(bdir),
+                "--run-triage",
+                "--coach-cadence", "daily",
+                "--json",
+            ])
+            self.assertEqual(rc, 0)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((bdir / "self").stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((bdir / "self" / "identity.md").stat().st_mode), 0o600)
+
     def test_self_profile_hard_engineering_isolation_4way_triage_and_mirror_coach(self) -> None:
         # Static privacy guard: worker.py and plan_worker.py MUST NEVER import or read self_profile / brain/self
         for fname in ("worker.py", "plan_worker.py"):
@@ -186,6 +236,20 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             content = Path(res_h["path"]).read_text(encoding="utf-8")
             self.assertIn("sleep_hours: `7.2`", content)
             self.assertNotIn("raw_heart_rate_samples", content)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(Path(res_h["path"]).stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((hdir / "mobile").stat().st_mode), 0o700)
+
+            # Mobile share payload must redact Bearer/webhook secrets too
+            fake_mob_tok = "mob_secret_" + "888"
+            fake_mob_hook = "https://" + "hooks.slack.com" + "/services/A/B/C"
+            res_s = mobile_intake.ingest_mobile_payload(
+                hdir,
+                {"kind": "share", "source_app": "safari", "url": fake_mob_hook, "text": f"Authorization: Bearer {fake_mob_tok}"},
+            )
+            s_text = Path(res_s["path"]).read_text(encoding="utf-8")
+            self.assertNotIn(fake_mob_tok, s_text)
+            self.assertNotIn("hooks.slack.com", s_text)
 
             # Live local HTTP server smoke test: 401 unauthorized, 200 authorized, 429 rate-limited
             handler = mobile_intake.make_handler(hdir, "tok_test_999", max_body_bytes=4096, max_per_minute=2)

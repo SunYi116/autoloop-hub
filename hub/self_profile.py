@@ -25,6 +25,7 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
         sys.path.insert(0, str(_cand))
 
 import brain_index  # noqa: E402
+import harvest_collector  # noqa: E402
 
 BUG_TRACEBACK_RE = re.compile(
     r"Traceback \(most recent call last\)|File \"[^\"]*[\\/](?:bin|hub|scripts)[\\/]|delivery-autofix\.ts:\d+",
@@ -47,10 +48,10 @@ def _current_quarter(now_ts: float | None = None) -> str:
 
 
 def ensure_self_scaffold(brain_dir: Path, *, now_ts: float | None = None) -> dict:
-    """Idempotently create editable seed templates under `<brain_dir>/self/` without overwriting owner edits."""
-    self_dir = Path(brain_dir) / "self"
-    tl_dir = self_dir / "timeline"
-    tl_dir.mkdir(parents=True, exist_ok=True)
+    """Idempotently create editable seed templates under `<brain_dir>/self/` with 0700/0600 permissions."""
+    bdir = harvest_collector.mkdir_private(Path(brain_dir))
+    self_dir = harvest_collector.mkdir_private(bdir / "self")
+    tl_dir = harvest_collector.mkdir_private(self_dir / "timeline")
     quarter = _current_quarter(now_ts)
 
     templates = {
@@ -74,8 +75,10 @@ def ensure_self_scaffold(brain_dir: Path, *, now_ts: float | None = None) -> dic
     created: list[str] = []
     for path, content in templates.items():
         if not path.exists():
-            path.write_text(content, encoding="utf-8")
-            created.append(path.relative_to(Path(brain_dir)).as_posix())
+            harvest_collector.write_private_text(path, content)
+            created.append(path.relative_to(bdir).as_posix())
+        else:
+            harvest_collector.chmod_private(path, is_dir=False)
     return {"self_dir": str(self_dir), "created": created, "quarter": quarter}
 
 
@@ -108,7 +111,7 @@ def load_self_context(brain_dir: Path, *, mode: str = "friend", max_chars: int =
         remaining = max_chars - used
         if remaining < 80:
             break
-        raw = brain_index.sanitize_brain_text(fp.read_text(encoding="utf-8", errors="replace")).strip()
+        raw = harvest_collector.sanitize_private_text(fp.read_text(encoding="utf-8", errors="replace")).strip()
         if not raw:
             continue
         snippet = raw[:remaining]
@@ -186,20 +189,115 @@ def build_mirror_coach_brief(
     }
 
 
+def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path | None = None) -> dict:
+    """Idempotently execute 4-way nightly harvest triage into private brain directories (0700/0600)."""
+    hdir = Path(harvest_dir)
+    bdir = harvest_collector.mkdir_private(Path(brain_dir))
+    counts = {"bug_fix": 0, "portfolio": 0, "self_or_preference_candidate": 0, "discard": 0}
+    written: list[str] = []
+    bug_records: list[dict] = []
+    if not hdir.is_dir():
+        return {"counts": counts, "written": written, "bug_records": bug_records}
+
+    seen_ids: set[str] = set()
+    if state_path and state_path.is_file():
+        try:
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(st, dict):
+                seen_ids = set(st.get("triaged_ids") or [])
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    date_str = time.strftime("%Y-%m-%d", time.gmtime())
+    for fp in sorted(hdir.glob("*.jsonl")):
+        if fp.is_symlink():
+            continue
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            sid = str(rec.get("session_id") or "")
+            sig = f"{sid}:{rec.get('user_turns', 0)}:{rec.get('friction_hits', 0)}"
+            if sid and sig in seen_ids:
+                continue
+            decision = triage_harvest_record(rec)
+            route = decision["route"]
+            counts[route] = counts.get(route, 0) + 1
+            src = harvest_collector._slug(str(rec.get("source") or "agent"), fallback="agent")
+            user_lines = [
+                harvest_collector.sanitize_private_text(str(t.get("text") or ""))[:220]
+                for t in (rec.get("turns") or [])
+                if isinstance(t, dict) and t.get("role") == "user"
+            ]
+            snippet = "\n".join(f"- {u}" for u in user_lines[:4]) or "- (no user text)"
+            if route == "bug_fix":
+                bug_records.append({"session_id": sid, "source": src, "reason": decision["reason"], "sample": user_lines[:2]})
+            elif route == "portfolio":
+                pdir = harvest_collector.mkdir_private(bdir / "portfolio")
+                out = pdir / f"{date_str}-{src}-{sid[:8] or 'item'}.md"
+                harvest_collector.write_private_text(
+                    out,
+                    f"# Portfolio Index ({src})\n- Date: `{date_str}` | Session: `{sid}`\n\n{snippet}\n",
+                )
+                written.append(out.relative_to(bdir).as_posix())
+            elif route == "self_or_preference_candidate":
+                cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
+                out = cdir / f"{date_str}-{src}-{sid[:8] or 'cand'}.md"
+                harvest_collector.write_private_text(
+                    out,
+                    f"# Self/Preference Candidate ({src})\n- Date: `{date_str}` | Session: `{sid}`\n\n{snippet}\n",
+                )
+                written.append(out.relative_to(bdir).as_posix())
+            if sid:
+                seen_ids.add(sig)
+
+    if state_path:
+        harvest_collector.write_private_text(
+            state_path,
+            json.dumps({"triaged_ids": sorted(seen_ids)[-5000:]}, ensure_ascii=False, indent=2) + "\n",
+        )
+    return {"counts": counts, "written": written, "bug_records": bug_records}
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Living personal profile scaffold & Mirror Coach brief builder.")
+    ap = argparse.ArgumentParser(description="Living personal profile scaffold, 4-way triage & Mirror Coach brief builder.")
     ap.add_argument("--brain-dir", required=True, help="Private brain directory")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="Idempotently scaffold brain/self/{identity.md, now.md, timeline/}")
     p_load = sub.add_parser("load", help="Preview loaded context for friend or engineering mode")
     p_load.add_argument("--mode", default="friend", choices=("friend", "engineering"))
+    p_tri = sub.add_parser("triage", help="Run 4-way Section 3.0 triage on harvest JSONL buffers")
+    p_tri.add_argument("--harvest-dir", required=True, help="Private harvest directory")
+    p_tri.add_argument("--state", default="", help="Optional triage state JSON path")
+    p_coach = sub.add_parser("coach", help="Extract high-friction anchors and build Mirror Coach brief")
+    p_coach.add_argument("--harvest-dir", required=True, help="Private harvest directory")
+    p_coach.add_argument("--cadence", default="daily", choices=("daily", "weekly", "quarterly"))
+    p_coach.add_argument("--max-items", type=int, default=6)
 
     args = ap.parse_args(argv)
     bdir = Path(args.brain_dir).expanduser().resolve()
     if args.cmd == "init":
         res = ensure_self_scaffold(bdir)
-    else:
+    elif args.cmd == "load":
         res = load_self_context(bdir, mode=args.mode)
+    elif args.cmd == "triage":
+        spath = Path(args.state).expanduser().resolve() if args.state else (bdir / ".triage_state.json")
+        res = run_harvest_triage(Path(args.harvest_dir).expanduser().resolve(), bdir, state_path=spath)
+    else:
+        anchors = harvest_collector.extract_high_friction_anchors(
+            Path(args.harvest_dir).expanduser().resolve(), max_items=args.max_items
+        )
+        res = build_mirror_coach_brief(bdir, anchors, cadence=args.cadence)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
