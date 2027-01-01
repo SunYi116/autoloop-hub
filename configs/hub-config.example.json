@@ -10,9 +10,19 @@
   },
   "gpu_lease": "locks/gpu.lock",
   "max_parallel_workers": 2,
+  "separate_plan_lane": true,
+  "vm_repair_rounds": 2,
   "scheduler": {
     "enabled": false,
+    "provider": "deepseek",
+    "deepseek": {
+      "base_url": "",
+      "model": "deepseek-chat",
+      "env_key": "DEEPSEEK_API_KEY"
+    },
     "backlog_files": ["todos.md"],
+    "auto_enqueue_repos": [],
+    "proposal_only_repos": [],
     "target_queue_depth": 2,
     "max_spawn_per_cycle": 2,
     "max_daily_tasks": 12,

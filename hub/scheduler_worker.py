@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Autonomous non-coding Scheduler agent for Autoloop Hub (inspired by poteto/noodle schedule + mise).
+"""Autonomous non-coding Ops Manager / Scheduler for Autoloop Hub.
 
-Workflow:
-  1. Zero-token `build_mise()` gathers unchecked backlog items from configured markdown TODO files,
-     current `tasks.db` queue depth & available parallel slots, recent failures/completions, and
-     recorded owner decisions.
-  2. Early-exit at zero token cost when queue already meets `target_queue_depth`, no unchecked TODOs
-     exist, `mise_hash` is unchanged within cooldown, or daily spawn cap is reached.
-  3. Invokes a non-coding planner (default: `gemini_bridge.plan`, injectable for tests) to decompose
-     coarse TODOs into concrete `develop`/`plan` tasks.
-  4. Validates every proposal against enabled repos & safety boundaries (never auto-schedules GPU
-     `experiment` tasks or tasks marked `needs_owner`), inserts into `tasks.db`, and stamps
-     `<!-- scheduled:<task-id> -->` onto source TODO lines to prevent duplicate scheduling.
+Role boundary (never overlaps with Claude Coordinator or Gemini Strategist):
+  - Default LLM backend: DeepSeek (unlimited quota via OpenAI-compatible HTTP API), with
+    read-only Codex CLI and zero-LLM deterministic fallbacks (never consumes Gemini quota).
+  - Hard Python guardrails (not relying on model obedience):
+      1. Fixed JSON action allowlist: `create_task`, `reprioritize`, `retry_task`,
+         `post_digest`, `escalate_card`. Never edits source files, never merges PRs.
+      2. Deterministic redline routing in Python: never creates `kind='experiment'`; repos in
+         `proposal_only_repos` (or outside `auto_enqueue_repos` when configured) and tasks
+         touching redline/architecture keywords are forced into `kind='plan'` draft or
+         `escalate_card` instead of direct `develop` execution.
+      3. Zero-token early-exit when queue depth is met, nothing changed (`ops_hash` within
+         cooldown), or daily spawn cap is reached.
 """
 from __future__ import annotations
 
@@ -22,14 +23,19 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.request
 
 _SELF_DIR = Path(__file__).resolve().parent
 for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
     if _cand.is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))
 
+import brain_index  # noqa: E402
 import hub_config  # noqa: E402
 import tasks  # noqa: E402
 
@@ -37,6 +43,16 @@ ROOT = hub_config.ROOT
 TODO_LINE_RE = re.compile(r"^(?P<prefix>\s*-\s*\[\s\]\s+)(?P<body>.+?)\s*$")
 REPO_TAG_RE = re.compile(r"^\[(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\]\s*(?P<rest>.+)$")
 SCHEDULED_MARK_RE = re.compile(r"<!--\s*scheduled:([A-Za-z0-9_-]+)\s*-->")
+ALLOWED_ACTIONS = frozenset({"create_task", "reprioritize", "retry_task", "post_digest", "escalate_card"})
+REDLINE_KEYWORD_RE = re.compile(
+    r"\b(?:gpu|experiment|scale_up|frozen|contract|redline|secret|credential|rotate|permission|delete\s+data)\b"
+    r"|实验主线|新开实验|冻结配置|红线|改合同|改方案|轮换密钥|删数据|停服|权限",
+    re.I,
+)
+NON_RETRYABLE_BLOCK_RE = re.compile(
+    r"\b(?:scope|redline|owner_decision|permission|auth|login)\b|越界|红线|人工拍板|登录",
+    re.I,
+)
 
 
 def parse_backlog_markdown(path: Path, default_repo: str) -> list[dict]:
@@ -104,8 +120,26 @@ def _resolve_backlog_files(root: Path, cfg: dict) -> list[Path]:
     return [root / "todos.md"]
 
 
-def build_mise(db, root: Path, *, backlog_files: list[Path] | None = None, max_slots: int | None = None) -> dict:
-    """Assemble a deterministic mise snapshot (excluding volatile timestamps from hash)."""
+def _recent_watchdog_alerts(root: Path, limit: int = 5) -> list[str]:
+    alert_log = root / "logs" / "watchdog-alerts.log"
+    if not alert_log.is_file():
+        return []
+    try:
+        lines = [ln.strip() for ln in alert_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return []
+    return [brain_index.sanitize_brain_text(ln)[:180] for ln in lines[-limit:]]
+
+
+def build_mise(
+    db,
+    root: Path,
+    *,
+    backlog_files: list[Path] | None = None,
+    max_slots: int | None = None,
+    open_prs: list[dict] | None = None,
+) -> dict:
+    """Assemble deterministic `ops-state.json` / `mise.json` snapshot (excluding timestamps from hash)."""
     root = Path(root)
     sched_cfg = hub_config.scheduler_config()
     files = backlog_files if backlog_files is not None else _resolve_backlog_files(root, sched_cfg)
@@ -127,36 +161,46 @@ def build_mise(db, root: Path, *, backlog_files: list[Path] | None = None, max_s
     active_repos = sorted({
         row["repo"] for row in db.execute("SELECT repo FROM tasks WHERE state='running' AND kind!='experiment'").fetchall()
     })
+    ready_tasks = [
+        {"id": r["id"], "repo": r["repo"], "title": r["title"], "priority": r["priority"], "kind": r["kind"]}
+        for r in db.execute("SELECT id, repo, title, priority, kind FROM tasks WHERE state='ready' ORDER BY priority, created LIMIT 10").fetchall()
+    ]
     recent_done = [
         {"id": r["id"], "repo": r["repo"], "title": r["title"]}
         for r in db.execute("SELECT id, repo, title FROM tasks WHERE state='done' ORDER BY updated DESC LIMIT 6").fetchall()
     ]
     recent_blocked = [
-        {"id": r["id"], "repo": r["repo"], "title": r["title"], "error": str(r["error"] or "")[:140]}
+        {"id": r["id"], "repo": r["repo"], "title": r["title"], "error": brain_index.sanitize_brain_text(str(r["error"] or ""))[:140]}
         for r in db.execute("SELECT id, repo, title, error FROM tasks WHERE state='blocked' ORDER BY updated DESC LIMIT 6").fetchall()
     ]
     decisions = [
-        {"scope": r["scope"], "quote": str(r["quote"])[:160]}
+        {"scope": r["scope"], "quote": brain_index.sanitize_brain_text(str(r["quote"]))[:160]}
         for r in db.execute("SELECT scope, quote FROM decisions WHERE active=1 ORDER BY created DESC LIMIT 12").fetchall()
     ]
 
     core = {
         "enabled_repos": sorted(enabled_repos),
+        "auto_enqueue_repos": list(sched_cfg.get("auto_enqueue_repos") or []),
+        "proposal_only_repos": list(sched_cfg.get("proposal_only_repos") or []),
         "queue_counts": counts,
         "max_parallel_workers": slots,
         "available_slots": max(0, slots - counts["running"]),
         "active_repos": active_repos,
+        "ready_tasks": ready_tasks,
         "unscheduled_todos": [
             {"repo": t["repo"], "title": t["title"], "details": t["details"], "file": Path(t["file"]).name, "line": t["line"]}
             for t in todos[:20]
         ],
         "recent_done": recent_done,
         "recent_blocked": recent_blocked,
+        "open_prs": list(open_prs or [])[:12],
+        "watchdog_alerts": _recent_watchdog_alerts(root),
         "decisions": decisions,
     }
     digest = hashlib.sha256(json.dumps(core, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {
         "mise_hash": digest,
+        "ops_hash": digest,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         **core,
         "_todo_refs": todos[:20],
@@ -181,46 +225,125 @@ def _save_sched_state(path: Path, state: dict) -> None:
     tmp.replace(path)
 
 
-def _default_planner(mise: dict, max_spawn: int) -> dict:
-    """Invoke non-coding Gemini planner to convert coarse TODOs into concrete tasks.db specs."""
-    import gemini_bridge
-
+def _ops_prompt(mise: dict, max_spawn: int) -> str:
     payload = {k: v for k, v in mise.items() if not k.startswith("_")}
-    prompt = (
-        "你是不写代码的 Autoloop 自动排班主管（Scheduler）。请阅读以下 mise 状态，"
-        f"从 unscheduled_todos 中挑选最多 {max_spawn} 条适合自动执行的事项，拆解为标准任务单。\n"
+    return (
+        "你是 Autoloop 中台的值班主管（Ops Manager / 项目秘书），不写代码、不改技术方案、不合 PR、不新开 GPU 实验。\n"
+        f"请阅读以下 ops-state 快照，从 unscheduled_todos 分拣最多 {max_spawn} 条事项，并结合阻塞与进展输出严格 JSON：\n"
+        '{"actions": ['
+        '{"action": "create_task", "todo_index": 0, "id": "auto-...", "repo": "...", "title": "...", '
+        '"goal": "...", "acceptance": "...", "kind": "develop", "priority": 2, "needs_owner": false}, '
+        '{"action": "reprioritize", "task_id": "...", "priority": 1, "reason": "..."}, '
+        '{"action": "retry_task", "task_id": "...", "reason": "..."}, '
+        '{"action": "post_digest", "summary_md": "简明中文进展汇报（需拍板项置顶）"}, '
+        '{"action": "escalate_card", "title": "...", "reason": "...", "repo": "..."}'
+        "]}\n"
         "硬约束：\n"
-        "1. 严禁自动创建 kind='experiment'（GPU 实验）任务，只允许 'develop' 或 'plan'。\n"
-        "2. 涉及删数据、改密钥/权限、修改冻结实验合同或主线方向的事项，标记 needs_owner=true 而不是排入执行。\n"
-        "3. report 必须是严格 JSON 对象：{\"tasks\": [{\"todo_index\": 0, \"id\": \"auto-...\", \"repo\": \"...\", "
-        "\"title\": \"...\", \"goal\": \"...\", \"acceptance\": \"...\", \"kind\": \"develop\", \"priority\": 2, "
-        "\"needs_owner\": false}]}\n\n"
+        "1. 只能输出上述 5 种白名单 action，禁止输出任何 shell 命令或代码改动。\n"
+        "2. 严禁创建 kind='experiment'；涉及复杂架构变更、改实验方案、冻结配置或红线时，标 needs_owner=true 或用 escalate_card 上浮给主人/大管家。\n"
+        "3. 无动作可输出 {\"actions\": []}。\n\n"
         + json.dumps(payload, ensure_ascii=False)
     )
-    resp = gemini_bridge.plan("autoloop-scheduler", prompt, timeout=120)
-    if not isinstance(resp, dict) or resp.get("failure"):
-        return {"error": str((resp or {}).get("failure") or "planner_failed"), "tasks": []}
-    report = str(resp.get("report") or "").strip()
-    match = re.search(r"\{[\s\S]*\}", report)
+
+
+def _extract_json_object(text: str) -> dict:
+    raw = str(text or "").strip()
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    match = re.search(r"\{[\s\S]*\}", raw)
     if not match:
-        return {"error": "invalid_json_report", "tasks": []}
+        return {}
     try:
-        parsed = json.loads(match.group(0))
-        return parsed if isinstance(parsed, dict) else {"tasks": []}
+        obj = json.loads(match.group(0))
+        return obj if isinstance(obj, dict) else {}
     except json.JSONDecodeError:
-        return {"error": "json_decode_error", "tasks": []}
+        return {}
+
+
+def _deepseek_planner(mise: dict, max_spawn: int) -> dict:
+    """Call unlimited-quota DeepSeek OpenAI-compatible Chat Completions endpoint (zero Gemini usage)."""
+    cfg = hub_config.scheduler_config()
+    ds = cfg.get("deepseek") if isinstance(cfg.get("deepseek"), dict) else {}
+    base_url = (os.environ.get("DEEPSEEK_BASE_URL") or str(ds.get("base_url") or "")).strip().rstrip("/")
+    env_key = str(ds.get("env_key") or "DEEPSEEK_API_KEY").strip() or "DEEPSEEK_API_KEY"
+    api_key = (os.environ.get(env_key) or "").strip()
+    model = (os.environ.get("DEEPSEEK_MODEL") or str(ds.get("model") or "deepseek-chat")).strip()
+    if not base_url or not api_key:
+        return {"error": "deepseek_unconfigured", "actions": []}
+    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    body = json.dumps({
+        "model": model,
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": "You are a strict JSON-only Autoloop Ops Manager. Output valid JSON only."},
+            {"role": "user", "content": _ops_prompt(mise, max_spawn)},
+        ],
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        return {"error": f"deepseek_http_error:{type(exc).__name__}", "actions": []}
+    content = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+    parsed = _extract_json_object(content)
+    return parsed if parsed else {"error": "deepseek_invalid_json", "actions": []}
+
+
+def _codex_readonly_planner(mise: dict, max_spawn: int) -> dict:
+    """Fallback read-only Codex CLI planner (zero Gemini usage, hardened sandbox env)."""
+    codex_bin = hub_config.resolve_cmd("codex", fallback="~/.local/bin/codex")
+    model = hub_config.resolve_codex_model()
+    with tempfile.TemporaryDirectory(prefix="autoloop-ops-") as td:
+        out_path = Path(td) / "ops.json"
+        cmd = [
+            codex_bin, "exec", "--ephemeral", "--ignore-user-config",
+            *hub_config.codex_provider_args(), "--disable", "memories",
+            "--skip-git-repo-check", "--sandbox", "read-only",
+            "-m", model, "-c", 'model_reasoning_effort="low"', "-c", 'approval_policy="never"',
+            "-o", str(out_path), "-",
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                input=_ops_prompt(mise, max_spawn),
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                env=hub_config.sandbox_subprocess_env(),
+                timeout=120,
+                **hub_config.subprocess_kwargs(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {"error": "codex_ops_failed", "actions": []}
+        if res.returncode != 0 or not out_path.is_file():
+            return {"error": "codex_ops_nonzero", "actions": []}
+        parsed = _extract_json_object(out_path.read_text(encoding="utf-8"))
+        return parsed if parsed else {"error": "codex_invalid_json", "actions": []}
 
 
 def _fallback_deterministic_plan(mise: dict, max_spawn: int) -> dict:
     """Zero-LLM deterministic decomposer for well-formed TODO items (`--deterministic`)."""
-    out = []
+    actions = []
     for idx, todo in enumerate(mise.get("unscheduled_todos") or []):
-        if len(out) >= max_spawn:
+        if len(actions) >= max_spawn:
             break
         slug = re.sub(r"[^a-z0-9]+", "-", todo["title"].lower()).strip("-")[:32] or f"item-{idx}"
         h = hashlib.sha256(f"{todo['repo']}:{todo['title']}:{todo['line']}".encode("utf-8")).hexdigest()[:6]
         goal = todo["title"] + (f"\n补充说明：{todo['details']}" if todo["details"] else "")
-        out.append({
+        actions.append({
+            "action": "create_task",
             "todo_index": idx,
             "id": f"auto-{slug}-{h}",
             "repo": todo["repo"],
@@ -231,7 +354,47 @@ def _fallback_deterministic_plan(mise: dict, max_spawn: int) -> dict:
             "priority": 2,
             "needs_owner": False,
         })
-    return {"tasks": out}
+    return {"actions": actions}
+
+
+def _default_planner(mise: dict, max_spawn: int) -> dict:
+    """Provider router: deepseek (default, unlimited) -> codex read-only -> deterministic."""
+    provider = str(hub_config.scheduler_config().get("provider") or "deepseek").strip().lower()
+    if provider == "deterministic":
+        return _fallback_deterministic_plan(mise, max_spawn)
+    if provider == "codex":
+        return _codex_readonly_planner(mise, max_spawn)
+    out = _deepseek_planner(mise, max_spawn)
+    if out.get("error") == "deepseek_unconfigured":
+        return _codex_readonly_planner(mise, max_spawn)
+    return out
+
+
+def _normalize_actions(planned: dict) -> list[dict]:
+    """Accept both new `{"actions": [...]}` and legacy `{"tasks": [...]}` planner outputs."""
+    if not isinstance(planned, dict):
+        return []
+    if isinstance(planned.get("actions"), list):
+        return [a for a in planned["actions"] if isinstance(a, dict)]
+    if isinstance(planned.get("tasks"), list):
+        return [{"action": "create_task", **t} for t in planned["tasks"] if isinstance(t, dict)]
+    return []
+
+
+def _enforce_repo_and_redline_guard(repo: str, kind: str, title: str, goal: str, cfg: dict) -> tuple[str, str | None]:
+    """Hard Python guardrail: never auto-develop proposal-only repos or redline/architecture requests."""
+    if kind not in ("develop", "plan"):
+        return "", f"disallowed_kind:{kind}"
+    proposal_only = set(cfg.get("proposal_only_repos") or [])
+    auto_enqueue = set(cfg.get("auto_enqueue_repos") or [])
+    blob = f"{title}\n{goal}"
+    if REDLINE_KEYWORD_RE.search(blob):
+        return "plan", "downgraded_redline_to_plan"
+    if repo in proposal_only:
+        return "plan", "downgraded_proposal_only_repo"
+    if auto_enqueue and repo not in auto_enqueue:
+        return "plan", "downgraded_outside_auto_enqueue"
+    return kind, None
 
 
 def run_scheduler_cycle(
@@ -243,9 +406,10 @@ def run_scheduler_cycle(
     deterministic: bool = False,
     dry_run: bool = False,
     force: bool = False,
+    digest_mode: bool = False,
     now: float | None = None,
 ) -> dict:
-    """Run one bounded scheduler cycle with zero-token early exits and safety caps."""
+    """Run one bounded Ops Manager / Scheduler cycle with zero-token early exits and hard Python guardrails."""
     root = Path(root)
     now_ts = time.time() if now is None else float(now)
     cfg = hub_config.scheduler_config()
@@ -263,102 +427,186 @@ def run_scheduler_cycle(
 
     mise = build_mise(db, root, backlog_files=backlog_files)
     mise_public = {k: v for k, v in mise.items() if not k.startswith("_")}
-    mise_file = root / "state" / "mise.json"
     if not dry_run:
-        mise_file.parent.mkdir(parents=True, exist_ok=True)
-        mise_file.write_text(json.dumps(mise_public, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (root / "state").mkdir(parents=True, exist_ok=True)
+        encoded = json.dumps(mise_public, ensure_ascii=False, indent=2) + "\n"
+        (root / "state" / "ops-state.json").write_text(encoded, encoding="utf-8")
+        (root / "state" / "mise.json").write_text(encoded, encoding="utf-8")
 
     queued = mise["queue_counts"]["ready"] + mise["queue_counts"]["running"]
-    if not force and queued >= target_depth:
-        return {"status": "idle_queue_full", "queued": queued, "target_depth": target_depth, "enqueued": []}
-    if not mise["unscheduled_todos"]:
-        return {"status": "idle_no_todos", "queued": queued, "enqueued": []}
-    if not force and state["daily_count"] >= max_daily:
-        return {"status": "capped_daily_limit", "daily_count": state["daily_count"], "max_daily": max_daily, "enqueued": []}
-    if not force and state.get("last_hash") == mise["mise_hash"] and (now_ts - float(state.get("last_run_at") or 0.0)) < cooldown:
-        return {"status": "idle_cooldown", "mise_hash": mise["mise_hash"], "enqueued": []}
+    if not force and not digest_mode:
+        if queued >= target_depth and not mise["recent_blocked"]:
+            return {"status": "idle_queue_full", "queued": queued, "target_depth": target_depth, "enqueued": []}
+        if not mise["unscheduled_todos"] and not mise["recent_blocked"]:
+            return {"status": "idle_no_todos", "queued": queued, "enqueued": []}
+        if state["daily_count"] >= max_daily and mise["unscheduled_todos"]:
+            return {"status": "capped_daily_limit", "daily_count": state["daily_count"], "max_daily": max_daily, "enqueued": []}
+        if state.get("last_hash") == mise["mise_hash"] and (now_ts - float(state.get("last_run_at") or 0.0)) < cooldown:
+            return {"status": "idle_cooldown", "mise_hash": mise["mise_hash"], "enqueued": []}
 
     budget_left = max(0, max_daily - state["daily_count"])
     allowed_spawn = min(max_spawn, max(1, target_depth - queued), budget_left) if not force else max_spawn
-    if allowed_spawn <= 0:
-        return {"status": "capped_daily_limit", "enqueued": []}
-
     plan_fn = planner or (_fallback_deterministic_plan if deterministic else _default_planner)
-    planned = plan_fn(mise, allowed_spawn)
-    proposals = planned.get("tasks") if isinstance(planned, dict) else []
-    if not isinstance(proposals, list):
-        proposals = []
+    planned = plan_fn(mise, max(0, allowed_spawn))
+    actions = _normalize_actions(planned)
 
     enabled_repos = set(hub_config.get_all_repos())
     todo_refs = mise.get("_todo_refs") or []
     enqueued: list[str] = []
+    downgraded: list[dict] = []
+    reprioritized: list[str] = []
+    retried: list[str] = []
+    escalations: list[dict] = []
+    digest_written = ""
     skipped: list[dict] = []
 
-    for item in proposals[:allowed_spawn]:
-        if not isinstance(item, dict):
+    for act in actions:
+        action_name = str(act.get("action") or "").strip()
+        if action_name not in ALLOWED_ACTIONS:
+            skipped.append({"action": action_name, "reason": "disallowed_action"})
             continue
-        if item.get("needs_owner"):
-            skipped.append({"title": str(item.get("title") or ""), "reason": "needs_owner"})
-            continue
-        kind = str(item.get("kind") or "develop")
-        if kind not in ("develop", "plan"):
-            skipped.append({"title": str(item.get("title") or ""), "reason": f"disallowed_kind:{kind}"})
-            continue
-        repo = str(item.get("repo") or hub_config.get_default_repo())
-        if repo not in enabled_repos:
-            skipped.append({"title": str(item.get("title") or ""), "reason": f"unconfigured_repo:{repo}"})
-            continue
-        raw_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(item.get("id") or "")).strip("-")[:72]
-        if not raw_id:
-            raw_id = "auto-" + hashlib.sha256(f"{repo}:{item.get('title')}".encode("utf-8")).hexdigest()[:10]
-        spec_obj = {
-            "id": raw_id,
-            "repo": repo,
-            "title": str(item.get("title") or "").strip()[:120],
-            "goal": str(item.get("goal") or "").strip(),
-            "acceptance": str(item.get("acceptance") or "").strip(),
-            "kind": kind,
-            "priority": int(item.get("priority", 2)) if int(item.get("priority", 2)) in range(4) else 2,
-            "dependencies": [],
-        }
-        if not spec_obj["title"] or not spec_obj["goal"] or not spec_obj["acceptance"]:
-            skipped.append({"title": spec_obj["title"], "reason": "incomplete_fields"})
-            continue
-        if dry_run:
-            enqueued.append(raw_id)
-            continue
-        try:
-            tid = tasks.add(db, spec_obj, source="autonomous-scheduler")
-        except ValueError as exc:
-            skipped.append({"title": spec_obj["title"], "reason": str(exc)})
-            continue
-        enqueued.append(tid)
-        t_idx = item.get("todo_index")
-        if isinstance(t_idx, int) and 0 <= t_idx < len(todo_refs):
-            ref = todo_refs[t_idx]
-            mark_todo_scheduled(Path(ref["file"]), int(ref["line"]), tid)
+
+        if action_name == "create_task":
+            if len(enqueued) >= allowed_spawn:
+                skipped.append({"title": str(act.get("title") or ""), "reason": "spawn_cap_reached"})
+                continue
+            if act.get("needs_owner"):
+                escalations.append({
+                    "repo": str(act.get("repo") or ""),
+                    "title": str(act.get("title") or ""),
+                    "reason": "needs_owner",
+                })
+                skipped.append({"title": str(act.get("title") or ""), "reason": "needs_owner"})
+                continue
+            repo = str(act.get("repo") or hub_config.get_default_repo())
+            if repo not in enabled_repos:
+                skipped.append({"title": str(act.get("title") or ""), "reason": f"unconfigured_repo:{repo}"})
+                continue
+            title = str(act.get("title") or "").strip()[:120]
+            goal = str(act.get("goal") or "").strip()
+            acceptance = str(act.get("acceptance") or "").strip()
+            if not title or not goal or not acceptance:
+                skipped.append({"title": title, "reason": "incomplete_fields"})
+                continue
+            eff_kind, guard_note = _enforce_repo_and_redline_guard(repo, str(act.get("kind") or "develop"), title, goal, cfg)
+            if not eff_kind:
+                skipped.append({"title": title, "reason": guard_note or "disallowed_kind"})
+                continue
+            if guard_note:
+                downgraded.append({"title": title, "repo": repo, "kind": eff_kind, "reason": guard_note})
+            raw_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(act.get("id") or "")).strip("-")[:72]
+            if not raw_id:
+                raw_id = "auto-" + hashlib.sha256(f"{repo}:{title}".encode("utf-8")).hexdigest()[:10]
+            prio = int(act.get("priority", 2)) if str(act.get("priority", 2)).isdigit() and int(act.get("priority", 2)) in range(4) else 2
+            spec_obj = {
+                "id": raw_id,
+                "repo": repo,
+                "title": title,
+                "goal": goal,
+                "acceptance": acceptance,
+                "kind": eff_kind,
+                "priority": prio,
+                "dependencies": [],
+            }
+            if dry_run:
+                enqueued.append(raw_id)
+                continue
+            try:
+                tid = tasks.add(db, spec_obj, source="ops-manager")
+            except ValueError as exc:
+                skipped.append({"title": title, "reason": str(exc)})
+                continue
+            enqueued.append(tid)
+            t_idx = act.get("todo_index")
+            if isinstance(t_idx, int) and 0 <= t_idx < len(todo_refs):
+                ref = todo_refs[t_idx]
+                mark_todo_scheduled(Path(ref["file"]), int(ref["line"]), tid)
+
+        elif action_name == "reprioritize":
+            tid = str(act.get("task_id") or "").strip()
+            try:
+                prio = int(act.get("priority"))
+            except (TypeError, ValueError):
+                skipped.append({"task_id": tid, "reason": "invalid_priority"})
+                continue
+            if not tid or prio not in range(4):
+                skipped.append({"task_id": tid, "reason": "invalid_priority"})
+                continue
+            if not dry_run:
+                with db:
+                    changed = db.execute(
+                        "UPDATE tasks SET priority=?, updated=? WHERE id=? AND state='ready'",
+                        (prio, tasks.now(), tid),
+                    ).rowcount
+                    if changed == 1:
+                        reason = brain_index.sanitize_brain_text(str(act.get("reason") or "ops reprioritize"))[:140]
+                        db.execute(
+                            "INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)",
+                            (tid, tasks.now(), "ready", f"Ops manager set priority={prio}: {reason}"),
+                        )
+                        reprioritized.append(tid)
+            else:
+                reprioritized.append(tid)
+
+        elif action_name == "retry_task":
+            tid = str(act.get("task_id") or "").strip()
+            row = db.execute("SELECT id, state, error FROM tasks WHERE id=?", (tid,)).fetchone() if tid else None
+            if not row or row["state"] != "blocked" or NON_RETRYABLE_BLOCK_RE.search(str(row["error"] or "")):
+                skipped.append({"task_id": tid, "reason": "not_safely_retryable"})
+                continue
+            if not dry_run:
+                reason = brain_index.sanitize_brain_text(str(act.get("reason") or "ops safe retry"))[:140]
+                if tasks.requeue(db, tid, "ops_retry", reason, from_state="blocked", delay_minutes=0):
+                    retried.append(tid)
+                else:
+                    skipped.append({"task_id": tid, "reason": "requeue_budget_exhausted"})
+            else:
+                retried.append(tid)
+
+        elif action_name == "post_digest":
+            md = brain_index.sanitize_brain_text(str(act.get("summary_md") or "")).strip()
+            if md:
+                digest_written = md[:4000]
+                if not dry_run:
+                    digest_path = root / "state" / "latest_ops_digest.md"
+                    digest_path.parent.mkdir(parents=True, exist_ok=True)
+                    digest_path.write_text(digest_written + "\n", encoding="utf-8")
+
+        elif action_name == "escalate_card":
+            escalations.append({
+                "repo": str(act.get("repo") or ""),
+                "title": brain_index.sanitize_brain_text(str(act.get("title") or ""))[:120],
+                "reason": brain_index.sanitize_brain_text(str(act.get("reason") or ""))[:240],
+            })
 
     if not dry_run:
-        post_mise = build_mise(db, root, backlog_files=backlog_files) if enqueued else mise
+        post_mise = build_mise(db, root, backlog_files=backlog_files) if (enqueued or reprioritized or retried) else mise
         state["last_hash"] = post_mise["mise_hash"]
         state["last_run_at"] = now_ts
         state["daily_count"] = int(state.get("daily_count") or 0) + len(enqueued)
         _save_sched_state(state_path, state)
 
+    acted = bool(enqueued or reprioritized or retried or digest_written or escalations)
     return {
-        "status": "scheduled" if enqueued else "no_tasks_enqueued",
+        "status": "scheduled" if enqueued else ("ops_acted" if acted else "no_tasks_enqueued"),
         "mise_hash": mise["mise_hash"],
         "enqueued": enqueued,
+        "downgraded": downgraded,
+        "reprioritized": reprioritized,
+        "retried": retried,
+        "escalations": escalations,
+        "digest_written": bool(digest_written),
         "skipped": skipped,
         "daily_count": state["daily_count"],
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Autonomous non-coding scheduler for Autoloop tasks.db.")
+    ap = argparse.ArgumentParser(description="DeepSeek/Codex-driven Ops Manager & Scheduler for Autoloop.")
     ap.add_argument("--root", default=str(ROOT), help="Autoloop hub root directory")
-    ap.add_argument("--deterministic", action="store_true", help="Decompose TODOs deterministically without calling LLM")
-    ap.add_argument("--dry-run", action="store_true", help="Compute mise and candidate tasks without mutating tasks.db")
+    ap.add_argument("--deterministic", action="store_true", help="Decompose TODOs deterministically without LLM")
+    ap.add_argument("--digest", action="store_true", help="Force a digest/ops pass even if queue is full")
+    ap.add_argument("--dry-run", action="store_true", help="Compute ops-state and candidate actions without mutating tasks.db")
     ap.add_argument("--force", action="store_true", help="Ignore queue depth and cooldown early-exit gates")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     args = ap.parse_args(argv)
@@ -368,13 +616,17 @@ def main(argv: list[str] | None = None) -> int:
             db,
             Path(args.root),
             deterministic=args.deterministic,
+            digest_mode=args.digest,
             dry_run=args.dry_run,
             force=args.force,
         )
     if args.as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"[scheduler_worker] status={result['status']} enqueued={len(result.get('enqueued') or [])}")
+        print(
+            f"[scheduler_worker] status={result['status']} enqueued={len(result.get('enqueued') or [])} "
+            f"reprioritized={len(result.get('reprioritized') or [])} retried={len(result.get('retried') or [])}"
+        )
     return 0
 
 

@@ -185,7 +185,7 @@ def run_queue(db):
     if outage_pending(db):
         print('Gemini 规划暂候恢复，剩余任务继续排队。')
         return
-    task = tasks.claim(db, kind='plan')
+    task = tasks.claim(db, kind='plan', separate_plan_lane=hub_config.separate_plan_lane())
     if not task:
         print('没有可领取的规划任务。')
         return
@@ -226,8 +226,16 @@ def run_queue(db):
     print('Gemini 规划报告已交到台账。')
 
 
+def plan_lock_path() -> Path:
+    if hub_config.separate_plan_lane():
+        lock = tasks.ROOT / 'locks' / 'plan.lock'
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        return lock
+    return tasks.ROOT / 'worker.lock'
+
+
 def main():
-    with closing(tasks.connect()) as db, (tasks.ROOT/'worker.lock').open('a+b') as lock:
+    with closing(tasks.connect()) as db, plan_lock_path().open('a+b') as lock:
         try:
             hub_config.acquire_lock(lock, blocking=False)
         except BlockingIOError:

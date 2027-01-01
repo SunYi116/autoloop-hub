@@ -122,16 +122,80 @@ def sandbox_test_commands(repo: str) -> list[str]:
 
 
 def scheduler_config() -> dict:
-    """Configuration for the autonomous non-coding scheduler_worker.py."""
+    """Configuration for the autonomous non-coding ops-manager / scheduler_worker.py."""
     raw = load_hub_config().get("scheduler")
     cfg = dict(raw) if isinstance(raw, dict) else {}
     cfg.setdefault("enabled", False)
+    cfg.setdefault("provider", "deepseek")  # deepseek (unlimited) | codex | deterministic
+    cfg.setdefault("deepseek", {"base_url": "", "model": "deepseek-chat", "env_key": "DEEPSEEK_API_KEY"})
     cfg.setdefault("backlog_files", ["todos.md"])
+    cfg.setdefault("auto_enqueue_repos", [])
+    cfg.setdefault("proposal_only_repos", [])
     cfg.setdefault("target_queue_depth", max(2, max_parallel_workers()))
     cfg.setdefault("max_spawn_per_cycle", 2)
     cfg.setdefault("max_daily_tasks", 12)
     cfg.setdefault("cooldown_seconds", 300)
     return cfg
+
+
+def separate_plan_lane() -> bool:
+    """When True, plan_worker uses its own locks/plan.lock and independent plan lane."""
+    env_val = (os.environ.get("AUTOLOOP_SEPARATE_PLAN_LANE") or "").strip().lower()
+    if env_val in ("1", "true", "yes"):
+        return True
+    if env_val in ("0", "false", "no"):
+        return False
+    return bool(load_hub_config().get("separate_plan_lane", False))
+
+
+def vm_repair_rounds(repo: str) -> int:
+    """Max automatic Codex repair rounds after an isolated VM failure (default 2, cap 3)."""
+    env_val = (os.environ.get("AUTOLOOP_VM_REPAIR_ROUNDS") or "").strip()
+    if env_val:
+        try:
+            return max(0, min(3, int(env_val)))
+        except ValueError:
+            pass
+    explicit = (load_hub_config().get("repos") or {}).get(repo) or {}
+    raw = explicit.get("vm_repair_rounds", load_hub_config().get("vm_repair_rounds", 2))
+    try:
+        return max(0, min(3, int(raw)))
+    except (TypeError, ValueError):
+        return 2
+
+
+_SANDBOX_SECRET_PREFIXES = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITHUB_PAT",
+    "FEISHU_",
+    "LARK_",
+    "AUTOLOOP_WEBHOOK",
+    "AWS_SECRET",
+    "AWS_SESSION",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "HF_TOKEN",
+    "WANDB_API_KEY",
+)
+
+
+def sandbox_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build hardened env for sandboxed model execution: disable GPUs and strip unrelated secrets."""
+    env = codex_provider_env(base_env)
+    prov = get_codex_provider()
+    keep_key = prov.get("env_key") if prov else ""
+    for key in list(env.keys()):
+        if keep_key and key == keep_key:
+            continue
+        upper = key.upper()
+        if any(upper == pref or upper.startswith(pref) for pref in _SANDBOX_SECRET_PREFIXES):
+            env.pop(key, None)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["NVIDIA_VISIBLE_DEVICES"] = "none"
+    return env
 
 
 def vm_profile(repo: str) -> str:

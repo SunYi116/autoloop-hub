@@ -81,7 +81,7 @@ def run_codex(checkout, before, folder, turn, prompt):
                                '--json','--sandbox','workspace-write','-m',AUTOFIX_MODEL,
                                '-c',f'model_reasoning_effort="{AUTOFIX_EFFORT}"','-c','approval_policy="never"',
                                '-o',str(report),'-'],
-                              cwd=work,env=hub_config.codex_provider_env(env),input=prompt,text=True,stdout=out,stderr=stderr,timeout=600)
+                              cwd=work,env=hub_config.sandbox_subprocess_env(env),input=prompt,text=True,stdout=out,stderr=stderr,timeout=600)
             except (OSError,sp.TimeoutExpired):
                 return report,'Linux Codex 启动失败或超时。可在中台查看本轮日志。'
         if result.returncode:

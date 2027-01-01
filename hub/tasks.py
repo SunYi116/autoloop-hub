@@ -201,17 +201,28 @@ def add(db, value, source='Owner submitted task'):
         db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(identity,now(),'ready',source))
     return identity
 
-def claim(db, *, kind=None, accept=None, max_running=1, exclude_repos=None):
+def claim(db, *, kind=None, accept=None, max_running=1, exclude_repos=None, separate_plan_lane=False):
     """Claim the next ready task. The experiment lane is independent of the plan/develop slots.
 
     max_running controls concurrent non-experiment worker slots (default 1).
+    separate_plan_lane=True decouples 'plan' and 'develop' running slot checks completely.
     exclude_repos optionally skips repositories that already have an active worker to avoid conflicts.
     accept, if given, is called with each dependency-ready row and may skip it.
     """
     if kind is not None and kind not in KINDS:
         raise ValueError('Invalid queue kind')
-    lane = "kind='experiment'" if kind == 'experiment' else "kind!='experiment'"
-    slot_limit = 1 if kind == 'experiment' else max(1, int(max_running or 1))
+    if kind == 'experiment':
+        lane = "kind='experiment'"
+        slot_limit = 1
+    elif separate_plan_lane and kind == 'plan':
+        lane = "kind='plan'"
+        slot_limit = 1
+    elif separate_plan_lane and kind == 'develop':
+        lane = "kind='develop'"
+        slot_limit = max(1, int(max_running or 1))
+    else:
+        lane = "kind!='experiment'"
+        slot_limit = max(1, int(max_running or 1))
     blocked_repos = set(exclude_repos or ())
     db.execute('BEGIN IMMEDIATE')
     try:

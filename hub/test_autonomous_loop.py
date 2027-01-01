@@ -283,6 +283,147 @@ class TestAutonomousFactoryV2(unittest.TestCase):
         gemini = next(s for m in snap2["machines"] for s in m["slots"] if s["id"] == "linux:gemini")
         self.assertEqual(gemini["status"], "healthy")
 
+    def test_sandbox_subprocess_env_disables_gpu_and_strips_unrelated_secrets(self) -> None:
+        base = {
+            "PATH": "/usr/bin",
+            "GH_TOKEN": "ghp_dummy_secret_value",
+            "FEISHU_WEBHOOK_URL": "https://example.invalid/hook",
+            "DEEPSEEK_API_KEY": "sk-dummy-ds",
+            "GW_CUSTOM_KEY": "keep-this-provider-key",
+            "CUDA_VISIBLE_DEVICES": "0,1",
+        }
+        prov = {
+            "name": "gw",
+            "base_url": "https://example.invalid/v1",
+            "wire_api": "responses",
+            "env_key": "GW_CUSTOM_KEY",
+            "model": "gpt-custom",
+        }
+        with patch.object(hub_config, "load_hub_config", return_value={"codex_provider": prov}):
+            env = hub_config.sandbox_subprocess_env(base)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
+        self.assertEqual(env["NVIDIA_VISIBLE_DEVICES"], "none")
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("FEISHU_WEBHOOK_URL", env)
+        self.assertNotIn("DEEPSEEK_API_KEY", env)
+        self.assertEqual(env["GW_CUSTOM_KEY"], "keep-this-provider-key")
+
+    def test_separate_plan_lane_decouples_plan_lock_and_develop_claim(self) -> None:
+        import plan_worker
+
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                tasks.ROOT = Path(td)
+                tasks.REPOSITORIES = ("org/repo-a",)
+                db = tasks.connect()
+                tasks.add(db, {"id": "p1", "repo": "org/repo-a", "title": "Plan 1", "goal": "g", "acceptance": "a", "kind": "plan"})
+                tasks.add(db, {"id": "d1", "repo": "org/repo-a", "title": "Dev 1", "goal": "g", "acceptance": "a", "kind": "develop"})
+
+                with patch.object(hub_config, "separate_plan_lane", return_value=True):
+                    self.assertEqual(plan_worker.plan_lock_path().name, "plan.lock")
+                    t_plan = tasks.claim(db, kind="plan", separate_plan_lane=True)
+                    self.assertEqual(t_plan["id"], "p1")
+                    # With separate_plan_lane=True, running plan task does NOT block develop claim
+                    t_dev = tasks.claim(db, kind="develop", max_running=1, separate_plan_lane=True)
+                    self.assertEqual(t_dev["id"], "d1")
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_ops_manager_deepseek_default_redline_downgrade_and_5_actions(self) -> None:
+        self.assertEqual(hub_config.scheduler_config()["provider"], "deepseek")
+        with tempfile.TemporaryDirectory() as td:
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                root = Path(td)
+                tasks.ROOT = root
+                tasks.REPOSITORIES = ("org/eng-repo", "org/research-repo")
+                todos = root / "todos.md"
+                todos.write_text(
+                    "- [ ] [org/research-repo] Update scale_up training contract | needs plan\n"
+                    "- [ ] [org/eng-repo] Tidy CLI help text | safe quick fix\n",
+                    encoding="utf-8",
+                )
+                db = tasks.connect()
+                tasks.add(db, {"id": "r-ready", "repo": "org/eng-repo", "title": "Ready", "goal": "g", "acceptance": "a", "kind": "develop", "priority": 3})
+                tasks.add(db, {"id": "b-transient", "repo": "org/eng-repo", "title": "Blocked net", "goal": "g", "acceptance": "a", "kind": "develop"})
+                tasks.add(db, {"id": "b-scope", "repo": "org/eng-repo", "title": "Blocked scope", "goal": "g", "acceptance": "a", "kind": "develop"})
+                with db:
+                    db.execute("UPDATE tasks SET state='blocked', error='transient timeout' WHERE id='b-transient'")
+                    db.execute("UPDATE tasks SET state='blocked', error='scope violation: blocked path' WHERE id='b-scope'")
+
+                def fake_ops_planner(mise, max_spawn):
+                    return {
+                        "actions": [
+                            {
+                                "action": "create_task",
+                                "todo_index": 0,
+                                "id": "auto-research-contract",
+                                "repo": "org/research-repo",
+                                "title": "Update scale_up training contract",
+                                "goal": "Modify frozen contract",
+                                "acceptance": "Reviewed",
+                                "kind": "develop",
+                                "priority": 1,
+                            },
+                            {
+                                "action": "create_task",
+                                "todo_index": 1,
+                                "id": "auto-eng-help",
+                                "repo": "org/eng-repo",
+                                "title": "Tidy CLI help text",
+                                "goal": "Improve help string",
+                                "acceptance": "Tests pass",
+                                "kind": "develop",
+                                "priority": 2,
+                            },
+                            {"action": "reprioritize", "task_id": "r-ready", "priority": 0, "reason": "unblock downstream"},
+                            {"action": "retry_task", "task_id": "b-transient", "reason": "network recovered"},
+                            {"action": "retry_task", "task_id": "b-scope", "reason": "should be rejected by guard"},
+                            {"action": "post_digest", "summary_md": "## 今日中台简报\n- 需你拍板：1 项"},
+                            {"action": "escalate_card", "repo": "org/research-repo", "title": "架构变更待确认", "reason": "涉及主线实验"},
+                            {"action": "shell_exec", "cmd": "rm -rf /"},
+                        ]
+                    }
+
+                sched_cfg = {
+                    "enabled": True,
+                    "provider": "deepseek",
+                    "backlog_files": [str(todos)],
+                    "auto_enqueue_repos": ["org/eng-repo"],
+                    "proposal_only_repos": ["org/research-repo"],
+                    "target_queue_depth": 5,
+                    "max_spawn_per_cycle": 3,
+                    "max_daily_tasks": 10,
+                    "cooldown_seconds": 300,
+                }
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo", "org/research-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=sched_cfg):
+                    res = scheduler_worker.run_scheduler_cycle(db, root, planner=fake_ops_planner, force=True)
+
+                # Proposal-only / redline repo MUST be downgraded to kind='plan' by Python guardrail
+                kind_research = db.execute("SELECT kind FROM tasks WHERE id='auto-research-contract'").fetchone()["kind"]
+                kind_eng = db.execute("SELECT kind FROM tasks WHERE id='auto-eng-help'").fetchone()["kind"]
+                self.assertEqual(kind_research, "plan")
+                self.assertEqual(kind_eng, "develop")
+                self.assertEqual(db.execute("SELECT priority FROM tasks WHERE id='r-ready'").fetchone()["priority"], 0)
+                self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='b-transient'").fetchone()["state"], "ready")
+                self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='b-scope'").fetchone()["state"], "blocked")
+                self.assertTrue(res["digest_written"])
+                self.assertTrue((root / "state" / "latest_ops_digest.md").is_file())
+                self.assertEqual(len(res["escalations"]), 1)
+                self.assertTrue(any(s.get("reason") == "disallowed_action" for s in res["skipped"]))
+                self.assertTrue(any(s.get("reason") == "not_safely_retryable" for s in res["skipped"]))
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
 
 if __name__ == "__main__":
     unittest.main()

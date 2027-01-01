@@ -348,7 +348,7 @@ def run_model(task, root, folder, before, prompt):
                 run=sp.run([str(CODEX),'exec','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories','--skip-git-repo-check',
                             '--sandbox','workspace-write' if before else 'read-only','-m',TASK_MODEL,'--json',
                             '-c',f'model_reasoning_effort="{DEVELOP_REASONING_EFFORT}"','-c','approval_policy="never"','-o',str(output),'-'],
-                           input=prompt,text=True,cwd=folder,env=hub_config.codex_provider_env(),stdout=out,stderr=err,
+                           input=prompt,text=True,cwd=folder,env=hub_config.sandbox_subprocess_env(),stdout=out,stderr=err,
                            timeout=MODEL_TIMEOUT if attempt==1 else MODEL_RETRY_TIMEOUT)
         except sp.TimeoutExpired as error:
             if attempt==2:
@@ -533,7 +533,7 @@ def review_candidate(task, root, folder, sha):
                     run = sp.run([str(CODEX),'exec','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories',
                                   '--sandbox','read-only','-m',TASK_MODEL,'--json','--output-schema',str(schema),
                                   '-c','model_reasoning_effort="high"','-c','approval_policy="never"',
-                                  '-o',str(report),'-'],input=prompt,text=True,cwd=folder,env=hub_config.codex_provider_env(),
+                                  '-o',str(report),'-'],input=prompt,text=True,cwd=folder,env=hub_config.sandbox_subprocess_env(),
                                  stdout=out,stderr=err,timeout=REVIEW_TIMEOUT)
                 if run.returncode:
                     diagnostic = stderr.read_text(encoding='utf-8') + stdout.read_text(encoding='utf-8')
@@ -833,29 +833,38 @@ def execute(db, task):
         return vm, record
 
     vm, record = _run_vm_once(sha)
-    if (vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']) and task.get('codex_develop'):
+    max_vm_repairs = hub_config.vm_repair_rounds(repo) if task.get('codex_develop') else 0
+    for vm_round in range(1, max_vm_repairs + 1):
+        if not (vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']):
+            break
         checks_log = HOME / 'agent-ci' / 'runs' / str(record.get('id', '')) / 'checks.log'
         tail_err = ''
         if checks_log.exists():
             lines = checks_log.read_text(encoding='utf-8', errors='replace').splitlines()
             tail_err = '\n'.join(lines[-40:])[-2400:]
+        premise_note = (
+            '\n【第 2 轮前提证伪】上一轮 VM 定向修补仍未通过，请先显式证伪上一轮隐含假设再修复根因。'
+            if vm_round >= 2 else ''
+        )
         vm_finding = (
-            f'隔离 CPU VM 检查失败（vm={record.get("id")}, exit_code={record.get("exit_code")}）。'
-            '请根据以下 checks.log 尾部报错最小化修复并确保 python3 scripts/check.py 与 python3 scripts/summarize.py --check 全绿：\n'
+            f'隔离 CPU VM 检查失败（第 {vm_round}/{max_vm_repairs} 轮定向修复，vm={record.get("id")}, exit_code={record.get("exit_code")}）。'
+            '请根据以下 checks.log 尾部报错最小化修复并确保仓库检查命令全绿：' + premise_note + '\n'
             + (tail_err or '未找到 checks.log，请核对隔离 CPU VM 环境依赖与单测。')
         )
         with db:
             db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
-                       (identity, tasks.now(), 'running', f'隔离 VM 失败 ({record.get("id")})，自动交回 Codex 定向修复 1 轮。'))
-        sha_fixed, summary_fixed, extra_fixed = prepare(db, task, root, folder, sha, resultfile, review_findings=[vm_finding])
-        if sha_fixed:
-            sha, summary, extra = sha_fixed, summary_fixed, extra_fixed
-            temporary=checkpoint.with_suffix('.next')
-            temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
-            temporary.replace(checkpoint)
-            if not should_skip_pre_pr_review(repo, skip_review):
-                review_candidate(task, root, folder, sha)
-            vm, record = _run_vm_once(sha)
+                       (identity, tasks.now(), 'running', f'隔离 VM 失败 ({record.get("id")})，自动交回 Codex 定向修复第 {vm_round}/{max_vm_repairs} 轮。'))
+        repair_task = {**task, 'attempts': int(task.get('attempts') or 0) + vm_round - 1}
+        sha_fixed, summary_fixed, extra_fixed = prepare(db, repair_task, root, folder, sha, resultfile, review_findings=[vm_finding])
+        if not sha_fixed:
+            break
+        sha, summary, extra = sha_fixed, summary_fixed, extra_fixed
+        temporary=checkpoint.with_suffix('.next')
+        temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
+        temporary.replace(checkpoint)
+        if not should_skip_pre_pr_review(repo, skip_review):
+            review_candidate(task, root, folder, sha)
+        vm, record = _run_vm_once(sha)
     if vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']:
         raise RuntimeError('Candidate VM checks failed. See vm-result.json and guest logs before retrying.')
     telemetry.step(task,'draft')
@@ -1142,7 +1151,12 @@ def run_queue(db, *, develop_only=False, max_slots=1, slot_idx=0):
                     if not changed:continue
                     db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(identity,tasks.now(),state,'Owner card '+str(answer['card'])))
                 tasks.write_handoff(db,identity)
-    task=tasks.claim(db, kind='develop' if develop_only else None, max_running=max_slots)
+    task=tasks.claim(
+        db,
+        kind='develop' if develop_only else None,
+        max_running=max_slots,
+        separate_plan_lane=hub_config.separate_plan_lane(),
+    )
     if not task:
         print('没有可领取的任务。');return
     if max_slots > 1:
