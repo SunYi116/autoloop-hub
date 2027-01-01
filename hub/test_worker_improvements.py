@@ -16,11 +16,27 @@ import worker
 
 
 class TestWorkerImprovements(unittest.TestCase):
-    def test_default_model_and_effort_match_astra_medium(self) -> None:
-        self.assertEqual(worker.TASK_MODEL, "gpt-6.3-astra")
+    def test_default_model_resolves_dynamically_and_migrates_retired_models(self) -> None:
+        import json
+        import tempfile
+        import hub_config
+
+        self.assertEqual(worker.TASK_MODEL, hub_config.resolve_codex_model())
         self.assertEqual(worker.DEVELOP_REASONING_EFFORT, "medium")
-        self.assertEqual(autofix.AUTOFIX_MODEL, "gpt-6.3-astra")
+        self.assertEqual(autofix.AUTOFIX_MODEL, hub_config.resolve_codex_model())
         self.assertEqual(autofix.AUTOFIX_EFFORT, "medium")
+        with tempfile.TemporaryDirectory() as tmp:
+            ch = Path(tmp)
+            (ch / "models_cache.json").write_text(json.dumps({
+                "models": [
+                    {"slug": "gpt-hidden", "priority": 1, "visibility": "hide"},
+                    {"slug": "gpt-live-top", "priority": 2, "visibility": "list"},
+                    {"slug": "gpt-live-alt", "priority": 3, "visibility": "list"},
+                ]
+            }), encoding="utf-8")
+            self.assertEqual(hub_config.resolve_codex_model(codex_home=ch), "gpt-live-top")
+            self.assertEqual(hub_config.resolve_codex_model("gpt-retired", codex_home=ch), "gpt-live-top")
+            self.assertEqual(hub_config.resolve_codex_model("gpt-live-alt", codex_home=ch), "gpt-live-alt")
 
     def test_transient_error_regex_matches_timeout_and_transport_closed(self) -> None:
         samples = [
