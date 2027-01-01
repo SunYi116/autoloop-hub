@@ -73,6 +73,17 @@ CONCRETE_ANCHOR_RE = re.compile(
 )
 BATCH_ALL_RE = re.compile(r"^\s*(?:全按推荐|全部推荐|全选推荐|all\s+recommended|ok\s+all)\s*$", re.I)
 BATCH_ITEM_RE = re.compile(r"(\d+)\s*[:：\-]?\s*([ABCabc]|跳过|skip)", re.I)
+BATCH_STRICT_ITEMS_RE = re.compile(
+    r"^\s*(?:\d+\s*[:：\-]?\s*(?:[ABCabc]|跳过|skip))(?:\s*[,，;；、\s]\s*\d+\s*[:：\-]?\s*(?:[ABCabc]|跳过|skip))*\s*$",
+    re.I,
+)
+
+
+def is_strict_batch_reply(reply_text: str) -> bool:
+    """True only when the entire message is a bulk approval reply (never hijacks normal prose)."""
+    if not isinstance(reply_text, str) or not reply_text.strip():
+        return False
+    return bool(BATCH_ALL_RE.match(reply_text) or BATCH_STRICT_ITEMS_RE.match(reply_text))
 
 
 def parse_backlog_markdown(path: Path, default_repo: str) -> list[dict]:
@@ -297,7 +308,7 @@ def _ops_prompt(mise: dict, max_spawn: int) -> str:
         '{"action": "reprioritize", "task_id": "...", "priority": 1, "reason": "..."}, '
         '{"action": "retry_task", "task_id": "...", "reason": "..."}, '
         '{"action": "post_digest", "summary_md": "简明中文进展汇报（需拍板项置顶）"}, '
-        '{"action": "escalate_card", "title": "...", "reason": "...", "repo": "..."}'
+        '{"action": "escalate_card", "task_id": "可选阻塞任务ID", "title": "...", "reason": "...", "repo": "..."}'
         "]}\n"
         "硬约束：\n"
         "1. 只能输出上述 5 种白名单 action，禁止输出任何 shell 命令或代码改动。\n"
@@ -644,6 +655,182 @@ def push_digest_to_feishu(
     return {"sent": True, "hash": content_hash, "items_count": len(batch_card.get("items") or [])}
 
 
+ESCALATION_EXEC_VERBS = frozenset({"requeue_fix", "create_plan", "cancel_task", "hold_manual"})
+_RECOMMEND_TAG_RE = re.compile(r"\s*[（(]\s*(?:Gemini\s*)?(?:默认)?推荐\s*[）)]\s*$")
+
+
+def _resolve_escalation_task_id(esc: dict, mise: dict) -> str:
+    explicit = str(esc.get("task_id") or "").strip()
+    if explicit:
+        return explicit
+    blocked = mise.get("recent_blocked") if isinstance(mise.get("recent_blocked"), list) else []
+    blob = f"{esc.get('title') or ''}\n{esc.get('reason') or ''}"
+    for row in blocked:
+        tid = str(row.get("id") or "").strip()
+        if tid and tid in blob:
+            return tid
+    repo = str(esc.get("repo") or "").strip()
+    if repo:
+        repo_matches = [str(r.get("id") or "").strip() for r in blocked if str(r.get("repo") or "").strip() == repo and r.get("id")]
+        if len(repo_matches) == 1:
+            return repo_matches[0]
+    return ""
+
+
+def _default_escalation_plan(task_id: str) -> tuple[str, dict[str, dict[str, str]], str]:
+    if task_id:
+        return (
+            "B",
+            {
+                "A": {"label": f"派 Codex 重排排查并修复 `{task_id[:36]}`", "exec": "requeue_fix"},
+                "B": {"label": "保留现场，新建 plan 方案复审根因后再动代码", "exec": "create_plan"},
+                "C": {"label": f"关闭并放弃阻塞任务 `{task_id[:36]}`，停止告警", "exec": "cancel_task"},
+            },
+            "任务已阻塞且禁止自动重试，先建 plan 复盘根因与候选改动比盲目重跑更稳妥。",
+        )
+    return (
+        "A",
+        {
+            "A": {"label": "新建 plan 方案评审任务，给出根因与改动建议", "exec": "create_plan"},
+            "B": {"label": "暂缓，由主人稍后手动排查处理", "exec": "hold_manual"},
+            "C": {"label": "保持现状，暂不建单也不变更队列", "exec": "hold_manual"},
+        },
+        "未绑定单个阻塞任务，先以只读 plan 方案评审收敛边界最安全。",
+    )
+
+
+def _invoke_gemini_escalation_advisor(prompt: str) -> str:
+    """Invoke Gemini (`agy-ask --review`) via stdin to produce concrete A/B/C actions and rationale."""
+    import shutil
+
+    bin_path = shutil.which("agy-ask") or str(Path.home() / ".local" / "bin" / "agy-ask")
+    if not Path(bin_path).exists() and not shutil.which("agy-ask"):
+        return ""
+    if os.name == "nt" and Path(bin_path).suffix.lower() not in {".exe", ".cmd", ".bat", ".com"}:
+        cmd = [sys.executable, bin_path, "--review"]
+    else:
+        cmd = [bin_path, "--review"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+            **hub_config.subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+
+def enrich_escalations_with_gemini(
+    escalations: list[dict],
+    mise: dict,
+    *,
+    advisor=None,
+    use_llm: bool = True,
+) -> list[dict]:
+    """Attach concrete executable A/B/C options, recommended choice, and Gemini rationale to escalations."""
+    if not escalations:
+        return []
+    blocked_by_id = {
+        str(r.get("id") or "").strip(): r
+        for r in (mise.get("recent_blocked") or [])
+        if isinstance(r, dict) and r.get("id")
+    }
+    prepared: list[dict] = []
+    for idx, raw in enumerate(escalations):
+        esc = dict(raw)
+        tid = _resolve_escalation_task_id(esc, mise)
+        esc["task_id"] = tid
+        b_row = blocked_by_id.get(tid) or {}
+        prepared.append({
+            "index": idx,
+            "repo": str(esc.get("repo") or ""),
+            "task_id": tid,
+            "title": str(esc.get("title") or ""),
+            "reason": str(esc.get("reason") or ""),
+            "blocked_error": str(b_row.get("error") or ""),
+        })
+
+    gemini_by_idx: dict[int, dict] = {}
+    if use_llm or advisor is not None:
+        prompt = (
+            "你是 Autoloop 中台的独立技术军师（Gemini）。下面有需要主人拍板的阻塞/红线告警。\n"
+            "请针对每条告警给出 3 个**具体、可执行**的中文处置选项（A/B/C），选出你最推荐的一项，并给出 1–2 句直击根因的具体推荐理由（绝不说空话、绝不写「采纳推荐方案」）。\n"
+            "每个选项必须绑定到严格白名单 exec 动作之一：\n"
+            "- requeue_fix：把阻塞任务重新放回队列，派 Codex 接着排查修复（仅限存在 task_id 时）\n"
+            "- create_plan：保留现有阻塞任务与候选改动不动，新建只读 plan 任务复盘根因与评审方案\n"
+            "- cancel_task：关闭并放弃该阻塞任务，停止继续告警（仅限存在 task_id 时）\n"
+            "- hold_manual：暂缓，留给主人手动介入排查\n"
+            "严格只输出 JSON（不要 Markdown 代码块外的多余解释）：\n"
+            '{"items": [{"index": 0, "recommended": "A|B|C", "rationale": "具体推荐理由（<=140字）", '
+            '"options": {"A": {"label": "具体中文动作（<=44字）", "exec": "requeue_fix"}, '
+            '"B": {"label": "...", "exec": "create_plan"}, "C": {"label": "...", "exec": "cancel_task"}}}]}\n\n'
+            f"告警列表：{json.dumps(prepared, ensure_ascii=False)}\n"
+            f"近期 watchdog 告警：{json.dumps((mise.get('watchdog_alerts') or [])[-4:], ensure_ascii=False)}"
+        )
+        raw_reply = str((advisor or _invoke_gemini_escalation_advisor)(prompt) or "").strip()
+        parsed = _extract_json_object(raw_reply)
+        for item in (parsed.get("items") or []) if isinstance(parsed.get("items"), list) else []:
+            if isinstance(item, dict) and isinstance(item.get("index"), int):
+                gemini_by_idx[item["index"]] = item
+
+    enriched: list[dict] = []
+    for idx, raw in enumerate(escalations):
+        esc = dict(raw)
+        tid = prepared[idx]["task_id"]
+        def_rec, def_opts, def_rationale = _default_escalation_plan(tid)
+        g_item = gemini_by_idx.get(idx)
+        advisor_src = "gemini" if isinstance(g_item, dict) else "fallback"
+
+        rec = str((g_item or {}).get("recommended") or def_rec).strip().upper()
+        if rec not in ("A", "B", "C"):
+            rec = def_rec
+
+        raw_rationale = str((g_item or {}).get("rationale") or "").strip()
+        if raw_rationale:
+            rationale = brain_index.sanitize_brain_text(" ".join(raw_rationale.split()))[:200]
+        else:
+            rationale = def_rationale
+            advisor_src = "fallback"
+
+        raw_opts = (g_item or {}).get("options") if isinstance((g_item or {}).get("options"), dict) else {}
+        option_actions: dict[str, str] = {}
+        option_lines: list[str] = []
+        rec_tag = "(Gemini推荐)" if advisor_src == "gemini" else "(默认推荐)"
+        for letter in ("A", "B", "C"):
+            entry = raw_opts.get(letter) if isinstance(raw_opts.get(letter), dict) else {}
+            verb = str(entry.get("exec") or def_opts[letter]["exec"]).strip()
+            if verb not in ESCALATION_EXEC_VERBS:
+                verb = def_opts[letter]["exec"]
+            if not tid and verb in ("requeue_fix", "cancel_task"):
+                verb = "create_plan" if verb == "requeue_fix" else "hold_manual"
+            raw_label = str(entry.get("label") or "").strip()
+            if raw_label:
+                clean_label = _RECOMMEND_TAG_RE.sub("", brain_index.sanitize_brain_text(" ".join(raw_label.split()))).strip()[:56]
+            else:
+                clean_label = def_opts[letter]["label"]
+            if not clean_label or clean_label in ("采纳推荐方案", "稍后手动处理", "跳过"):
+                clean_label = def_opts[letter]["label"]
+            option_actions[letter] = verb
+            suffix = f" {rec_tag}" if letter == rec else ""
+            option_lines.append(f"{letter}: {clean_label}{suffix}")
+
+        esc["task_id"] = tid
+        esc["recommended"] = rec
+        esc["rationale"] = rationale
+        esc["advisor"] = advisor_src
+        esc["options"] = option_lines
+        esc["option_actions"] = option_actions
+        enriched.append(esc)
+    return enriched
+
+
 def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | None = None) -> dict:
     """Build one consolidated Chinese digest + numbered batch-approval card with state digests & redline protection."""
     qc = mise.get("queue_counts") or {}
@@ -657,6 +844,9 @@ def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | N
         detail: str,
         options: list[str] | None = None,
         *,
+        recommended: str = "A",
+        rationale: str = "",
+        advisor: str = "",
         is_redline: bool = False,
         state_anchor: str = "",
         meta: dict | None = None,
@@ -664,11 +854,15 @@ def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | N
         num = len(items) + 1
         clean_title = brain_index.sanitize_brain_text(title)[:120]
         clean_detail = brain_index.sanitize_brain_text(detail)[:240]
+        clean_rec = str(recommended or "A").strip().upper()
+        if clean_rec not in ("A", "B", "C"):
+            clean_rec = "A"
+        clean_rationale = brain_index.sanitize_brain_text(rationale)[:200] if rationale else ""
         redline_check_blob = clean_title if kind == "clarification" else f"{clean_title}\n{clean_detail}"
         redline_flag = bool(is_redline or REDLINE_KEYWORD_RE.search(redline_check_blob))
         raw_key = f"{kind}|{repo}|{clean_title}|{state_anchor or mise.get('mise_hash', '')}"
         digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
-        items.append({
+        item_obj = {
             "num": num,
             "item_id": f"{kind}-{digest[:8]}",
             "state_digest": digest,
@@ -677,10 +871,15 @@ def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | N
             "repo": repo,
             "title": clean_title,
             "detail": clean_detail,
-            "recommended": "A",
+            "recommended": clean_rec,
             "options": options or ["A: 采纳推荐方案 (推荐)", "B: 稍后手动处理", "C: 跳过"],
             "meta": dict(meta or {}),
-        })
+        }
+        if clean_rationale:
+            item_obj["rationale"] = clean_rationale
+        if advisor:
+            item_obj["advisor"] = advisor
+        items.append(item_obj)
 
     for clar in cycle_result.get("clarifications") or []:
         _add_item(
@@ -692,12 +891,23 @@ def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | N
             meta={"todo_file": clar.get("todo_file") or "", "todo_line": clar.get("todo_line")},
         )
     for esc in cycle_result.get("escalations") or []:
+        if not esc.get("options") or not esc.get("option_actions"):
+            esc = enrich_escalations_with_gemini([esc], mise, use_llm=False)[0]
         _add_item(
             "escalation",
             str(esc.get("repo") or ""),
             str(esc.get("title") or "升级确认"),
             str(esc.get("reason") or ""),
+            options=list(esc.get("options") or []),
+            recommended=str(esc.get("recommended") or "B"),
+            rationale=str(esc.get("rationale") or ""),
+            advisor=str(esc.get("advisor") or "fallback"),
             is_redline=True,
+            state_anchor=str(esc.get("task_id") or ""),
+            meta={
+                "task_id": str(esc.get("task_id") or ""),
+                "option_actions": dict(esc.get("option_actions") or {}),
+            },
         )
     for dg in cycle_result.get("downgraded") or []:
         _add_item(
@@ -750,6 +960,9 @@ def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | N
         for it in items:
             badge = "[红线] " if it["is_redline"] else ""
             lines.append(f"{it['num']}. {badge}[{it['kind']}] **{it['title']}** — {it['detail']}")
+            if it.get("rationale"):
+                adv_label = f"Gemini 推荐 `{it['recommended']}`" if it.get("advisor") == "gemini" else f"默认推荐 `{it['recommended']}`"
+                lines.append(f"   💡 **{adv_label}**：{it['rationale']}")
             lines.append("   " + " | ".join(it["options"]))
         lines.append("")
         lines.append("回复「全按推荐」或「1A 2B 3跳过」即可一次批复（红线项须显式指定序号确认）。")
@@ -827,12 +1040,17 @@ def apply_batch_owner_reply(
         return {"status": "no_matching_decisions", "decisions": [], "enqueued": [], "cancelled": []}
 
     item_by_num = {int(it["num"]): it for it in items if isinstance(it, dict) and "num" in it}
+    applied_items = dict(card.get("applied_items") or {}) if isinstance(card.get("applied_items"), dict) else {}
     cfg = hub_config.scheduler_config()
     enabled_repos = set(hub_config.get_all_repos())
     enqueued: list[str] = []
+    requeued: list[str] = []
     cancelled: list[str] = []
+    held_manual: list[str] = []
+    action_summaries: list[str] = []
     held_redline: list[int] = []
     skipped_stale: list[int] = []
+    skipped_applied: list[int] = []
 
     for dec in decisions:
         num = int(dec["num"])
@@ -844,10 +1062,22 @@ def apply_batch_owner_reply(
             skipped_stale.append(num)
             continue
         it = item_by_num.get(num)
-        if not it or act != "select":
+        if not it:
+            continue
+        ikey = str(it.get("item_id") or num)
+        if ikey in applied_items:
+            skipped_applied.append(num)
+            action_summaries.append(f"#{num} 已批复过，自动跳过")
             continue
         choice = str(dec.get("choice") or "").upper()
+        if act == "skip":
+            applied_items[ikey] = {"choice": "skip", "action": "skip", "at": tasks.now()}
+            action_summaries.append(f"#{num} 已跳过")
+            continue
+        if act != "select":
+            continue
         meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
+        item_executed = False
         if it.get("kind") == "clarification" and choice == "A":
             repo = str(it.get("repo") or hub_config.get_default_repo())
             if repo not in enabled_repos:
@@ -876,6 +1106,8 @@ def apply_batch_owner_reply(
                         source="batch-reply-confirmed",
                     )
                     enqueued.append(created)
+                    action_summaries.append(f"#{num} 已按确认范围入队 `{created}`")
+                    item_executed = True
                     tfile = str(meta.get("todo_file") or "")
                     tline = meta.get("todo_line")
                     if tfile and isinstance(tline, int):
@@ -884,12 +1116,13 @@ def apply_batch_owner_reply(
                     pass
             else:
                 enqueued.append(tid)
+                item_executed = True
         elif it.get("kind") == "proposal" and choice == "C":
             tid = str(meta.get("task_id") or "").strip()
             if tid and not dry_run:
                 with db:
                     changed = db.execute(
-                        "UPDATE tasks SET state='cancelled', updated=? WHERE id=? AND state IN ('ready','blocked')",
+                        "UPDATE tasks SET state='cancelled', updated=? WHERE id=? AND state IN ('ready','blocked') AND kind!='experiment'",
                         (tasks.now(), tid),
                     ).rowcount
                     if changed == 1:
@@ -898,12 +1131,135 @@ def apply_batch_owner_reply(
                             (tid, tasks.now(), "cancelled", "Cancelled via owner batch card reply"),
                         )
                         cancelled.append(tid)
+                        action_summaries.append(f"#{num} 已取消草案 `{tid}`")
+                        item_executed = True
             elif tid:
                 cancelled.append(tid)
+                action_summaries.append(f"#{num} 预览取消草案 `{tid}`")
+                item_executed = True
+        elif it.get("kind") == "escalation":
+            opt_actions = meta.get("option_actions") if isinstance(meta.get("option_actions"), dict) else {}
+            verb = str(opt_actions.get(choice) or "").strip()
+            if verb not in ESCALATION_EXEC_VERBS:
+                continue
+            tid = str(meta.get("task_id") or "").strip()
+            if verb == "requeue_fix" and tid:
+                row = db.execute("SELECT id, kind, state, result FROM tasks WHERE id=?", (tid,)).fetchone()
+                if not row or row["state"] != "blocked" or row["kind"] == "experiment":
+                    action_summaries.append(f"#{num} 跳过重排 `{tid}`（当前非可重排阻塞任务）")
+                    continue
+                if not dry_run:
+                    try:
+                        res_obj = json.loads(row["result"] or "{}")
+                    except json.JSONDecodeError:
+                        res_obj = {}
+                    if not isinstance(res_obj, dict):
+                        res_obj = {}
+                    res_obj.pop("auto_resume", None)
+                    res_obj["owner_override"] = {"at": tasks.now(), "action": "requeue_fix", "item_id": it.get("item_id", "")}
+                    with db:
+                        changed = db.execute(
+                            "UPDATE tasks SET state='ready', result=?, error='', not_before=NULL, updated=? "
+                            "WHERE id=? AND state='blocked' AND kind!='experiment'",
+                            (json.dumps(res_obj, ensure_ascii=False), tasks.now(), tid),
+                        ).rowcount
+                        if changed == 1:
+                            db.execute(
+                                "INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)",
+                                (tid, tasks.now(), "ready", f"Owner batch reply confirmed requeue_fix ({it.get('item_id', '')})"),
+                            )
+                            requeued.append(tid)
+                            action_summaries.append(f"#{num} 已重排派 Codex 修复 `{tid}`")
+                            item_executed = True
+                else:
+                    requeued.append(tid)
+                    action_summaries.append(f"#{num} 预览重排修复 `{tid}`")
+                    item_executed = True
+            elif verb == "create_plan":
+                repo = str(it.get("repo") or hub_config.get_default_repo())
+                if repo not in enabled_repos:
+                    continue
+                pid = f"plan-esc-{str(it.get('state_digest') or num)[:8]}"
+                ptitle = f"根因复审：{str(it.get('title') or tid or '阻塞告警')[:90]}"
+                pgoal = (
+                    f"主人通过聚合批复卡要求先复盘根因再改代码（item={it.get('item_id', '')}，关联任务={tid or '无'}）。\n"
+                    f"背景：{it.get('detail', '')}\n"
+                    f"建议参考：{it.get('rationale', '')}"
+                )
+                pacc = "1. 给出可复现根因分析与影响面；2. 明确是否复用现有候选改动或拆新 PR；3. 形成可执行修复方案后提交审阅。"
+                if not dry_run:
+                    try:
+                        created = tasks.add(
+                            db,
+                            {
+                                "id": pid,
+                                "repo": repo,
+                                "title": ptitle[:120],
+                                "goal": pgoal,
+                                "acceptance": pacc,
+                                "kind": "plan",
+                                "priority": 1,
+                                "dependencies": [],
+                            },
+                            source="batch-reply-escalation-plan",
+                        )
+                        enqueued.append(created)
+                        action_summaries.append(f"#{num} 已新建复审 plan `{created}`")
+                        item_executed = True
+                    except ValueError:
+                        action_summaries.append(f"#{num} 复审 plan `{pid}` 已存在")
+                        item_executed = True
+                else:
+                    enqueued.append(pid)
+                    action_summaries.append(f"#{num} 预览新建 plan `{pid}`")
+                    item_executed = True
+            elif verb == "cancel_task" and tid:
+                row = db.execute("SELECT id, kind, state FROM tasks WHERE id=?", (tid,)).fetchone()
+                if not row or row["kind"] == "experiment" or row["state"] not in ("ready", "blocked"):
+                    action_summaries.append(f"#{num} 跳过关闭 `{tid}`（实验车道或非可关闭状态）")
+                    continue
+                if not dry_run:
+                    with db:
+                        changed = db.execute(
+                            "UPDATE tasks SET state='cancelled', updated=? "
+                            "WHERE id=? AND state IN ('ready','blocked') AND kind!='experiment'",
+                            (tasks.now(), tid),
+                        ).rowcount
+                        if changed == 1:
+                            db.execute(
+                                "INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)",
+                                (tid, tasks.now(), "cancelled", f"Cancelled via owner batch reply ({it.get('item_id', '')})"),
+                            )
+                            cancelled.append(tid)
+                            action_summaries.append(f"#{num} 已关闭阻塞任务 `{tid}`")
+                            item_executed = True
+                else:
+                    cancelled.append(tid)
+                    action_summaries.append(f"#{num} 预览关闭任务 `{tid}`")
+                    item_executed = True
+            elif verb == "hold_manual":
+                tag = tid or str(it.get("item_id") or num)
+                if tid and not dry_run:
+                    row = db.execute("SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()
+                    if row:
+                        with db:
+                            db.execute(
+                                "INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)",
+                                (tid, tasks.now(), row["state"], f"Owner batch reply chose hold_manual ({it.get('item_id', '')})"),
+                            )
+                held_manual.append(tag)
+                action_summaries.append(f"#{num} 已保留现场待手动处理（`{tag}`）")
+                item_executed = True
+        else:
+            item_executed = True
+
+        if item_executed:
+            applied_items[ikey] = {"choice": choice, "action": act, "at": tasks.now()}
 
     if not dry_run:
         card["applied_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         card["applied_decisions"] = decisions
+        card["applied_items"] = applied_items
         tmp_c = card_path.with_suffix(".json.tmp")
         tmp_c.write_text(json.dumps(card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp_c.replace(card_path)
@@ -912,9 +1268,13 @@ def apply_batch_owner_reply(
         "status": "applied",
         "decisions": decisions,
         "enqueued": enqueued,
+        "requeued": requeued,
         "cancelled": cancelled,
+        "held_manual": held_manual,
+        "action_summaries": action_summaries,
         "held_redline": held_redline,
         "skipped_stale": skipped_stale,
+        "skipped_applied": skipped_applied,
     }
 
 
@@ -953,6 +1313,7 @@ def run_scheduler_cycle(
     *,
     backlog_files: list[Path] | None = None,
     planner=None,
+    escalation_advisor=None,
     deterministic: bool = False,
     dry_run: bool = False,
     force: bool = False,
@@ -1201,10 +1562,23 @@ def run_scheduler_cycle(
 
         elif action_name == "escalate_card":
             escalations.append({
+                "task_id": str(act.get("task_id") or "").strip()[:80],
                 "repo": str(act.get("repo") or ""),
                 "title": brain_index.sanitize_brain_text(str(act.get("title") or ""))[:120],
                 "reason": brain_index.sanitize_brain_text(str(act.get("reason") or ""))[:240],
             })
+
+    if escalations:
+        use_gemini_adv = (
+            escalation_advisor is not None
+            or (planner is None and not deterministic and not dry_run and (os.environ.get("AUTOLOOP_OFFLINE_OPS") or "").strip() != "1")
+        )
+        escalations = enrich_escalations_with_gemini(
+            escalations,
+            mise,
+            advisor=escalation_advisor,
+            use_llm=use_gemini_adv,
+        )
 
     if not dry_run:
         post_mise = build_mise(db, root, backlog_files=backlog_files, open_prs=open_prs) if (enqueued or promoted_guards or reprioritized or retried) else mise
@@ -1246,7 +1620,7 @@ def run_scheduler_cycle(
         if digest_written and coach_hdr in batch_card["summary_md"] and "镜像教练" not in digest_written:
             coach_part = batch_card["summary_md"].split(coach_hdr, 1)[1].split(approval_hdr, 1)[0].strip()
             final_digest = digest_written.rstrip() + "\n\n" + coach_hdr + ("\n" + coach_part if coach_part else "")
-        if digest_written and batch_card["items"] and approval_hdr in batch_card["summary_md"] and "待你一次批复" not in digest_written:
+        if digest_written and batch_card["items"] and approval_hdr in batch_card["summary_md"] and approval_hdr not in digest_written:
             approval_part = batch_card["summary_md"].split(approval_hdr, 1)[1].strip()
             final_digest = final_digest.rstrip() + "\n\n" + approval_hdr + ("\n" + approval_part if approval_part else "")
         tmp_d = digest_path.with_suffix(".md.tmp")

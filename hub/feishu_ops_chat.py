@@ -392,17 +392,34 @@ def handle_inbound_event(
         except (OSError, json.JSONDecodeError):
             batch_card = None
     if batch_card and isinstance(batch_card.get("items"), list) and batch_card["items"]:
-        bulk_decisions = _parse_batch_reply(user_text, batch_card["items"])
-        if bulk_decisions:
-            summary_bits = [f"#{d['num']}->{d['action']}({d['choice']})" for d in bulk_decisions]
-            redline_held = [d["num"] for d in bulk_decisions if d["action"] == "blocked_redline"]
-            reply = "已收到批量批复：" + "、".join(summary_bits) + "。"
-            if redline_held:
-                reply += f" 注意第 {redline_held} 项标有 [红线]，未自动放行，请单独回复如 `{redline_held[0]}A` 显式确认。"
-            session["turns"].append({"role": "user", "content": user_text})
-            session["turns"].append({"role": "assistant", "content": reply})
-            save_session(root, parsed["chat_id"], session, max_turns=int(fcfg.get("max_history_turns") or 12))
-            return {"status": "batch_replied", "chat_id": parsed["chat_id"], "decisions": bulk_decisions, "reply": reply, "executed": []}
+        applied_items = batch_card.get("applied_items") if isinstance(batch_card.get("applied_items"), dict) else {}
+        pending_items = [
+            it for it in batch_card["items"]
+            if isinstance(it, dict) and str(it.get("item_id") or it.get("num")) not in applied_items
+        ]
+        if pending_items and scheduler_worker.is_strict_batch_reply(user_text):
+            bulk_decisions = _parse_batch_reply(user_text, pending_items)
+            if bulk_decisions:
+                applied = scheduler_worker.apply_batch_owner_reply(db, root, user_text)
+                summary_bits = [f"#{d['num']}->{d['action']}({d['choice']})" for d in bulk_decisions]
+                redline_held = [d["num"] for d in bulk_decisions if d["action"] == "blocked_redline"]
+                exec_notes = list(applied.get("action_summaries") or [])
+                reply = "已收到批量批复：" + "、".join(summary_bits) + "。"
+                if exec_notes:
+                    reply += "\n已执行：" + "；".join(exec_notes) + "。"
+                if redline_held:
+                    reply += f"\n注意第 {redline_held} 项标有 [红线]，未自动放行，请单独回复如 `{redline_held[0]}A` 显式确认。"
+                session["turns"].append({"role": "user", "content": user_text})
+                session["turns"].append({"role": "assistant", "content": reply})
+                save_session(root, parsed["chat_id"], session, max_turns=int(fcfg.get("max_history_turns") or 12))
+                return {
+                    "status": "batch_replied",
+                    "chat_id": parsed["chat_id"],
+                    "decisions": bulk_decisions,
+                    "applied": applied,
+                    "reply": reply,
+                    "executed": exec_notes,
+                }
 
     ops_state: dict = {}
     ops_path = root / "state" / "ops-state.json"

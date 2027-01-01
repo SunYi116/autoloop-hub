@@ -827,6 +827,190 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                 tasks.ROOT = old_root
                 tasks.REPOSITORIES = old_repos
 
+    def test_gemini_escalation_recommendations_and_feishu_batch_execution(self) -> None:
+        import feishu_ops_chat
+        import scheduler_worker
+        import tasks
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            tasks.ROOT = root / "tasks"
+            tasks.REPOSITORIES = ("org/eng-repo", "org/research-repo")
+            try:
+                db = tasks.connect()
+                # Seed 2 blocked develop tasks + 1 blocked experiment task
+                for tid, repo, title, kind in [
+                    ("blk-fix-1", "org/eng-repo", "修复 gpu_worker AttributeError", "develop"),
+                    ("blk-plan-2", "org/research-repo", "多 GPU 路由改造", "develop"),
+                    ("blk-cancel-3", "org/eng-repo", "废弃旧脚本清理", "develop"),
+                ]:
+                    tasks.add(db, {"id": tid, "repo": repo, "title": title, "goal": "g", "acceptance": "a", "kind": kind})
+                    with db:
+                        db.execute(
+                            "UPDATE tasks SET state='blocked', error='isolated check failed', not_before='2099-01-01T00:00:00+00:00' WHERE id=?",
+                            (tid,),
+                        )
+                tasks.add(
+                    db,
+                    {
+                        "id": "exp-blk-4",
+                        "repo": "org/research-repo",
+                        "title": "GPU 实验阻塞",
+                        "goal": "g",
+                        "acceptance": "a",
+                        "kind": "experiment",
+                        "spec": {"runner": "python run.py"},
+                    },
+                )
+                with db:
+                    db.execute("UPDATE tasks SET state='blocked', error='oom' WHERE id='exp-blk-4'")
+
+                def esc_planner(mise, max_spawn):
+                    return {
+                        "actions": [
+                            {"action": "escalate_card", "repo": "org/eng-repo", "title": "selfheal 失败（blk-fix-1）", "reason": "AttributeError 未通过隔离检查"},
+                            {"action": "escalate_card", "repo": "org/research-repo", "task_id": "blk-plan-2", "title": "Codex 审查未通过", "reason": "候选改动存在方案分歧"},
+                            {"action": "escalate_card", "repo": "org/eng-repo", "task_id": "blk-cancel-3", "title": "旧脚本已无用", "reason": "连续阻塞超 1 小时"},
+                            {"action": "escalate_card", "repo": "org/research-repo", "task_id": "exp-blk-4", "title": "GPU 实验 OOM", "reason": "显存不足"},
+                        ]
+                    }
+
+                def fake_gemini_advisor(prompt: str) -> str:
+                    self.assertIn("blk-fix-1", prompt)
+                    return json.dumps({
+                        "items": [
+                            {
+                                "index": 0,
+                                "recommended": "A",
+                                "rationale": "属于确定性 AttributeError，派 Codex 补单测并重跑隔离检查成本最低。",
+                                "options": {
+                                    "A": {"label": "派 Codex 补单测修复 AttributeError", "exec": "requeue_fix"},
+                                    "B": {"label": "保留现场，先建 plan 排查改动", "exec": "create_plan"},
+                                    "C": {"label": "关闭该 selfheal 任务", "exec": "rm_rf_disallowed"},
+                                },
+                            },
+                            {
+                                "index": 1,
+                                "recommended": "B",
+                                "rationale": "多 GPU 路由审查分歧涉架构边界，先建 plan 审清接口比盲修稳妥。",
+                                "options": {
+                                    "A": {"label": "派 Codex 直接重修路由", "exec": "requeue_fix"},
+                                    "B": {"label": "先转 plan 复审路由接口方案", "exec": "create_plan"},
+                                    "C": {"label": "关闭放弃该路由任务", "exec": "cancel_task"},
+                                },
+                            },
+                            {
+                                "index": 2,
+                                "recommended": "C",
+                                "rationale": "旧脚本已无保留价值，直接关闭消除持续告警噪音。",
+                                "options": {
+                                    "A": {"label": "派 Codex 重修旧脚本", "exec": "requeue_fix"},
+                                    "B": {"label": "暂缓手动处理", "exec": "hold_manual"},
+                                    "C": {"label": "直接关闭废弃任务停止告警", "exec": "cancel_task"},
+                                },
+                            },
+                        ]
+                    }, ensure_ascii=False)
+
+                sched_cfg = {
+                    "enabled": True,
+                    "auto_enqueue_repos": ["org/eng-repo"],
+                    "proposal_only_repos": ["org/research-repo"],
+                    "max_daily_tasks": 10,
+                    "cooldown_seconds": 60,
+                }
+                with patch.object(hub_config, "get_all_repos", return_value=["org/eng-repo", "org/research-repo"]), \
+                     patch.object(hub_config, "get_default_repo", return_value="org/eng-repo"), \
+                     patch.object(hub_config, "scheduler_config", return_value=sched_cfg), \
+                     patch.object(hub_config, "feishu_chat_config", return_value={"enabled": False, "owner_open_ids": []}):
+                    res = scheduler_worker.run_scheduler_cycle(
+                        db,
+                        root,
+                        backlog_files=[],
+                        planner=esc_planner,
+                        escalation_advisor=fake_gemini_advisor,
+                        digest_mode=True,
+                    )
+                    card = res["batch_card"]
+                    self.assertIn("💡 **Gemini 推荐 `A`**", card["summary_md"])
+                    self.assertIn("💡 **Gemini 推荐 `B`**", card["summary_md"])
+                    self.assertIn("(Gemini推荐)", card["summary_md"])
+                    self.assertNotIn("采纳推荐方案", card["summary_md"])
+                    # Disallowed verb `rm_rf_disallowed` on item 0 choice C must fall back safely to `cancel_task`
+                    self.assertEqual(card["items"][0]["meta"]["option_actions"]["C"], "cancel_task")
+                    self.assertEqual(card["items"][0]["meta"]["task_id"], "blk-fix-1")
+                    # Item 3 omitted by Gemini -> clean deterministic concrete fallback (never generic)
+                    self.assertEqual(card["items"][3]["advisor"], "fallback")
+                    self.assertIn("💡 **默认推荐", card["summary_md"])
+
+                    fcfg = {"enabled": True, "owner_open_ids": ["ou_owner_1"]}
+                    # 1. `全按推荐` MUST still hold all [红线] escalation items without mutating DB
+                    r_all = feishu_ops_chat.handle_inbound_event(
+                        db,
+                        root,
+                        {
+                            "sender": {"sender_id": {"open_id": "ou_owner_1"}},
+                            "message": {"message_id": "m_all", "chat_id": "c1", "message_type": "text", "content": '{"text":"全按推荐"}'},
+                        },
+                        cfg=fcfg,
+                    )
+                    self.assertEqual(r_all["status"], "batch_replied")
+                    self.assertIn("[红线]", r_all["reply"])
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='blk-fix-1'").fetchone()["state"], "blocked")
+
+                    # 2. Explicit owner reply `1A 2B 3C 4A` executes real verbs (and blocks experiment auto-requeue!)
+                    r_exec = feishu_ops_chat.handle_inbound_event(
+                        db,
+                        root,
+                        {
+                            "sender": {"sender_id": {"open_id": "ou_owner_1"}},
+                            "message": {"message_id": "m_exec", "chat_id": "c1", "message_type": "text", "content": '{"text":"1A 2B 3C 4A"}'},
+                        },
+                        cfg=fcfg,
+                    )
+                    self.assertEqual(r_exec["status"], "batch_replied")
+                    self.assertIn("已执行：", r_exec["reply"])
+                    row1 = db.execute("SELECT state, not_before FROM tasks WHERE id='blk-fix-1'").fetchone()
+                    self.assertEqual(row1["state"], "ready")
+                    self.assertIsNone(row1["not_before"])
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='blk-cancel-3'").fetchone()["state"], "cancelled")
+                    # Item 2 created a new plan task
+                    plan_rows = db.execute("SELECT id, kind, repo FROM tasks WHERE id LIKE 'plan-esc-%'").fetchall()
+                    self.assertEqual(len(plan_rows), 1)
+                    self.assertEqual(plan_rows[0]["kind"], "plan")
+                    self.assertEqual(plan_rows[0]["repo"], "org/research-repo")
+                    # Experiment task MUST NOT be auto-requeued or cancelled by escalation actions
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='exp-blk-4'").fetchone()["state"], "blocked")
+                    r_exp_cancel = scheduler_worker.apply_batch_owner_reply(db, root, "4C")
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='exp-blk-4'").fetchone()["state"], "blocked")
+                    self.assertEqual(r_exp_cancel["cancelled"], [])
+
+                    # 3. Replay guard: sending `1C` after `1A` was already applied MUST NOT cancel `blk-fix-1`
+                    r_replay = scheduler_worker.apply_batch_owner_reply(db, root, "1C")
+                    self.assertIn(1, r_replay["skipped_applied"])
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='blk-fix-1'").fetchone()["state"], "ready")
+
+                    # 4. Normal prose containing `1C` MUST NOT be hijacked by batch card (routes cleanly to chat LLM)
+                    r_prose = feishu_ops_chat.handle_inbound_event(
+                        db,
+                        root,
+                        {
+                            "sender": {"sender_id": {"open_id": "ou_owner_1"}},
+                            "message": {"message_id": "m_prose", "chat_id": "c1", "message_type": "text", "content": '{"text":"帮我看下 1C 那个报错"}'},
+                        },
+                        cfg=fcfg,
+                        llm_fn=lambda *a, **kw: {"reply": "好的，正在查看 1C 报错。", "actions": []},
+                    )
+                    self.assertEqual(r_prose["status"], "replied")
+                    self.assertIn("查看 1C", r_prose["reply"])
+                    self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='blk-fix-1'").fetchone()["state"], "ready")
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
 
 if __name__ == "__main__":
     unittest.main()
