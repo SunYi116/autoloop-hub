@@ -263,8 +263,8 @@ remember list
 | `python3 hub/gpu_worker.py` | GPU 实验车道：每 2 分钟一轮，持有 GPU 租约（`gpu_lease`，默认 `locks/gpu.lock`）时一次只跑一个 `kind: experiment` 任务；支持启动前磁盘/依赖预检（`run_preflight()`）、按 `experiment_runners` 执行，常规批次可按策略自动验收（`should_auto_accept()`），终测进台账 `review` 等本人拍板；与规划/开发运行位互不阻塞 |
 | `python3 hub/cron_watchdog.py [--dry-run]` | 零 Token 停摆看门狗与三级自愈入口：动态模型同步、Tier-1 瞬时自动重试、Tier-2 脱敏 Traceback 自愈排队、Tier-3 部署后 30 分钟自动回滚及合入后 `main` CI 回归自动排入 `git revert` 修复任务单 |
 | `python3 hub/ruminate_reviews.py [--days 30] [--min-count 2]` | 零 Token 离线审查退回反刍：扫描 `repairs/` 与 `tasks.db` 历史，聚合同类高频退回并输出脱敏的候选静态守卫/单测清单 |
-| `python3 hub/scheduler_worker.py [--digest] [--deterministic] [--dry-run]` | DeepSeek 驱动值班主管（默认走 DeepSeek、Codex 只读兜底，零耗 Gemini）：生成 `ops-state.json`，经 Python 硬护栏执行 5 个白名单动作（建单/调优/安全重试/中文简报/升级拍板），科研仓自动降级为 `plan` 草案 |
-| `python3 hub/reflect_worker.py` / `python3 hub/brain_index.py [--check]` | 合入后自动反思沉淀（写 `<50` 行脱敏教训卡片 + 追加 `lint-backlog.md` + 零 Token 重建 `brain/index.md` 纯 `[[wikilink]]` 索引） |
+| `python3 hub/scheduler_worker.py [--digest] [--deterministic] [--dry-run]` | DeepSeek 驱动值班主管（默认走 DeepSeek、Codex 只读兜底，零耗 Gemini）：生成 `ops-state.json`，经 Python 硬护栏执行 5 个白名单动作（建单/调优/安全重试/中文简报/升级拍板），支持模糊需求 4 行反问对齐、`lint-backlog.md` 复现 ≥2 次自动升格守卫任务及聚合批量批复卡（`全按推荐` / `1A 2B 3跳过`），科研仓自动降级为 `plan` 草案 |
+| `python3 hub/reflect_worker.py` / `python3 hub/brain_index.py [--check]` | 合入后自动反思与闭环检索（写 `<50` 行脱敏教训卡片 + 追加 `lint-backlog.md` + 重建 `brain/index.md` 纯 `[[wikilink]]` 索引；`worker.py` / `plan_worker.py` 开工前按仓库作用域检索 `brain/lessons/`，硬隔离个人目录） |
 | `python3 hub/cron_neat_freak_check.py --audit-memory [--json]` | 零 Token 共享记忆预审（`meditate` 早退门槛 `< 3`）：检查 0 字节/损坏、行数膨胀、重复要点及失效仓库路径引用 |
 | `python3 scripts/mock_dashboard_server.py dashboard 18432` | 启动零外联隔离 Mock 看板靶场，搭配 `docs/verification/monitor.bombadil.ts` 跑 Bombadil 探索性 UI 压测 |
 | `python3 scripts/safe_deploy_hub.py --repo-dir <dir> [--rollback]` | 5 点金丝雀安全部署与快照恢复回滚（白名单 diff 校验 + 隔离单测 + 看门狗干跑 + `deployed_files.json` 新增文件追踪清理） |

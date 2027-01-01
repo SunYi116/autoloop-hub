@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
+import brain_index
 import gemini_bridge
 import hub_config
 import tasks
@@ -144,12 +145,23 @@ def prompt(db, task, answers):
                              'summary': str(result.get('summary') or result.get('completed') or '')[:1500]})
     decisions = [row['quote'] for row in tasks.decisions(db, task['repo'])][:12]
     live_state = fetch_live_repo_state(task['repo'])
+    lessons = []
+    try:
+        lessons = brain_index.retrieve_relevant_lessons(
+            hub_config.ROOT / 'brain',
+            task['repo'],
+            f"{task['title']}\n{task['goal']}",
+            limit=3,
+            max_chars=1600,
+        )
+    except Exception:
+        lessons = []
     return (handoff+'\n\n本轮按以下任务单独立规划。只使用给定资料，依据不足时在报告注明；若 live_repo_state 可用，请以其中的实时 main SHA 与开放 PR head 为准，避免基于过期提交规划。'
             'report 是中文 Markdown，选项的依据与后果写在 report。确需本人拍板时，question 写一句问题，'
             'options 给 2–3 个不超过 25 字的按钮文案。'
             '优先沿用已答决定。能继续时 question 为空、options 为空，不要重复询问。\n'
             +json.dumps({'task': spec, 'dependencies': evidence, 'live_repo_state': live_state,
-                         'decisions': decisions, 'owner_answers': answers}, ensure_ascii=False))
+                         'decisions': decisions, 'relevant_lessons': lessons, 'owner_answers': answers}, ensure_ascii=False))
 
 
 def auto_retry_holds(db):
