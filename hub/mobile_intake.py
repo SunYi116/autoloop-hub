@@ -7,8 +7,8 @@ Security invariants (fail-closed):
     if token env var is unset or empty, ALL requests are rejected with 401 (never fail-open).
   - Strict body size cap (default 64 KB), per-minute sliding-window rate limit, and safe
     single-file markdown persistence strictly inside `<harvest_dir>/mobile/`.
-  - For `health_summary` payloads, persists ONLY aggregate daily metrics (sleep hours, steps),
-    dropping any raw granular health arrays.
+  - Supports `health_summary` (strict 6-field scalar aggregate) and `health_full` (all owner
+    Apple Health metrics, sanitized & bounded to <=45 lines under private `0600` storage).
 """
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import time
 
@@ -32,8 +31,9 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
 import harvest_collector  # noqa: E402
 import hub_config  # noqa: E402
 
-ALLOWED_KINDS = frozenset({"share", "voice", "health_summary", "idea"})
+ALLOWED_KINDS = frozenset({"share", "voice", "health_summary", "health_full", "idea"})
 SAFE_HEALTH_FIELDS = ("date", "sleep_hours", "bedtime", "wake_time", "steps", "active_minutes")
+HEALTH_META_KEYS = frozenset({"kind", "source_app"})
 
 
 def mobile_intake_config() -> dict:
@@ -85,6 +85,39 @@ def ingest_mobile_payload(harvest_dir: Path, payload: dict, *, now_ts: float | N
         for k, v in summary.items():
             lines.append(f"- {k}: `{harvest_collector.sanitize_private_text(str(v))[:40]}`")
         fingerprint_src = json.dumps(summary, sort_keys=True, ensure_ascii=False)
+    elif kind == "health_full":
+        # Full Apple Health payload: accept arbitrary structured metrics dict or top-level health fields,
+        # strictly sanitized and bounded (<=45 non-empty lines) for private 0600 storage.
+        raw_metrics: dict[str, object] = {}
+        if isinstance(payload.get("metrics"), dict):
+            for k, v in payload["metrics"].items():
+                raw_metrics[str(k)] = v
+        for k, v in payload.items():
+            if k in HEALTH_META_KEYS or k == "metrics":
+                continue
+            raw_metrics[str(k)] = v
+        rendered: list[tuple[str, str]] = []
+        for raw_k, raw_v in raw_metrics.items():
+            if raw_v is None:
+                continue
+            clean_k = " ".join(harvest_collector.sanitize_private_text(raw_k).split())[:48]
+            if not clean_k:
+                continue
+            if isinstance(raw_v, (list, dict)):
+                val_s = json.dumps(raw_v, ensure_ascii=False)
+            else:
+                val_s = str(raw_v)
+            clean_v = " ".join(harvest_collector.sanitize_private_text(val_s).split()).strip()[:260]
+            if not clean_v:
+                continue
+            rendered.append((clean_k, clean_v))
+            if len(rendered) >= 40:
+                break
+        if not rendered:
+            raise ValueError("health_full requires at least one non-empty health metric")
+        for k, v in rendered:
+            lines.append(f"- {k}: {v}")
+        fingerprint_src = json.dumps(rendered, ensure_ascii=False)
     else:
         title = " ".join(harvest_collector.sanitize_private_text(str(payload.get("title") or "")).split())[:120]
         url = harvest_collector.sanitize_private_text(str(payload.get("url") or "")).strip()[:300]

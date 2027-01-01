@@ -268,6 +268,78 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
             if sid:
                 seen_ids.add(sig)
 
+    # Also triage private mobile intake drops (`<harvest_dir>/mobile/*.md`):
+    # - `health_full` / `health_summary` -> full daily record archived to `brain/self/health/YYYY-MM-DD.md`
+    #   + compact 1-line summary candidate for `now.md`.
+    # - `share` / `voice` / `idea` -> routed directly into `brain/inbox-candidates/` for auto-refresh.
+    mobile_dir = hdir / "mobile"
+    if mobile_dir.is_dir():
+        for mfp in sorted(mobile_dir.glob("*.md")):
+            if mfp.is_symlink() or mfp.name.startswith("."):
+                continue
+            msig = f"mobile:{mfp.name}"
+            if msig in seen_ids:
+                continue
+            try:
+                mraw = mfp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            mlines = [ln.strip() for ln in mraw.splitlines() if ln.strip()]
+            if not mlines:
+                seen_ids.add(msig)
+                continue
+            header = mlines[0].lower()
+            is_health = "(health_full)" in header or "(health_summary)" in header
+            body_lines = [
+                harvest_collector.sanitize_private_text(ln)
+                for ln in mlines[1:]
+                if not ln.startswith("- Date:")
+            ]
+            explicit_date_m = re.search(r"(?im)^-\s*date\s*:\s*`?(20\d{2}-\d{2}-\d{2})`?", "\n".join(body_lines))
+            date_m = explicit_date_m or DATE_ISO_RE.search(mfp.name) or DATE_ISO_RE.search(mraw[:200])
+            rec_date = date_m.group(1) if date_m else date_str
+            if is_health:
+                health_dir = harvest_collector.mkdir_private(bdir / "self" / "health")
+                h_out = (health_dir / f"{rec_date}.md").resolve()
+                if h_out.parent != health_dir.resolve():
+                    raise ValueError(f"Unsafe health output path for date: {rec_date!r}")
+                clipped = body_lines[:44]
+                h_doc = f"# Apple Health ({rec_date})\n\n" + "\n".join(clipped) + "\n"
+                harvest_collector.write_private_text(h_out, h_doc)
+                written.append(h_out.relative_to(bdir.resolve()).as_posix())
+                # Compact 1-line summary candidate for `now.md`
+                compact_parts = [ln.lstrip("- ").strip()[:48] for ln in clipped[:6] if ln.lstrip("- ").strip()]
+                summary_line = f"健康数据同步({rec_date})：" + " | ".join(compact_parts)
+                cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
+                safe_stem = harvest_collector._slug(mfp.stem, fallback="health")[:24]
+                c_out = (cdir / f"{rec_date}-ios-{safe_stem}.md").resolve()
+                if c_out.parent != cdir.resolve():
+                    raise ValueError(f"Unsafe candidate output path for mobile file: {mfp.name!r}")
+                harvest_collector.write_private_text(
+                    c_out,
+                    f"# Self/Preference Candidate (ios-health)\n- Date: `{rec_date}`\n\n- {summary_line[:240]}\n",
+                )
+                written.append(c_out.relative_to(bdir.resolve()).as_posix())
+                counts["self_or_preference_candidate"] = counts.get("self_or_preference_candidate", 0) + 1
+            else:
+                compact_lines = [ln.lstrip("- ").strip()[:220] for ln in body_lines if ln.lstrip("- ").strip()][:4]
+                if compact_lines:
+                    cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
+                    safe_stem = harvest_collector._slug(mfp.stem, fallback="mobile")[:24]
+                    c_out = (cdir / f"{rec_date}-ios-{safe_stem}.md").resolve()
+                    if c_out.parent != cdir.resolve():
+                        raise ValueError(f"Unsafe candidate output path for mobile file: {mfp.name!r}")
+                    snippet_m = "\n".join(f"- {u}" for u in compact_lines)
+                    harvest_collector.write_private_text(
+                        c_out,
+                        f"# Self/Preference Candidate (ios-mobile)\n- Date: `{rec_date}`\n\n{snippet_m}\n",
+                    )
+                    written.append(c_out.relative_to(bdir.resolve()).as_posix())
+                    counts["self_or_preference_candidate"] = counts.get("self_or_preference_candidate", 0) + 1
+                else:
+                    counts["discard"] = counts.get("discard", 0) + 1
+            seen_ids.add(msig)
+
     if state_path:
         harvest_collector.write_private_text(
             state_path,
