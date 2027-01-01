@@ -73,8 +73,14 @@ def snapshot_bin(bin_dir: Path, backups_dir: Path, label: str) -> Path:
     return snap
 
 
-def restore_snapshot(snap: Path, bin_dir: Path) -> int:
+def restore_snapshot(snap: Path, bin_dir: Path, *, deployed_files: list[str] | None = None) -> int:
     bin_dir.mkdir(parents=True, exist_ok=True)
+    snap_names = {item.name for item in snap.iterdir() if item.is_file()}
+    # Remove any newly-added candidate files that did not exist in the previous snapshot
+    if deployed_files:
+        for name in deployed_files:
+            if name not in snap_names:
+                (bin_dir / name).unlink(missing_ok=True)
     restored = 0
     for item in snap.iterdir():
         if item.is_file():
@@ -221,9 +227,12 @@ def safe_deploy(
 
     snap = snapshot_bin(bin_dir, backups_dir, prev_sha or "initial")
     deployed = deploy_files_from_repo(repo_dir, bin_dir)
-    ok, detail = canary_fn(repo_dir, bin_dir, skip_tasks_list=skip_tasks_list)
+    try:
+        ok, detail = canary_fn(repo_dir, bin_dir, skip_tasks_list=skip_tasks_list)
+    except Exception as exc:
+        ok, detail = False, f"canary exception ({type(exc).__name__}): {exc}"
     if not ok:
-        restored = restore_snapshot(snap, bin_dir)
+        restored = restore_snapshot(snap, bin_dir, deployed_files=deployed)
         log_rollback(alert_log, detail, snap)
         return {
             "status": "rolled_back",

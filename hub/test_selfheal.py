@@ -87,6 +87,18 @@ class SelfHealTests(unittest.TestCase):
                     self.assertIn("<PRIVATE_IP>", row["goal"])
                     self.assertIn("<REDACTED_TOKEN>", row["goal"])
 
+                    # Verify Bearer, sk-proj-, and AKIA credentials are also stripped
+                    extra = " ".join([
+                        "Bearer " + "tok" + "1234567890",
+                        "sk-" + "proj-" + ("Z" * 16),
+                        "AKIA" + ("12345678" * 2),
+                    ])
+                    cleaned_extra = cron_watchdog.sanitize_incident_text(extra)
+                    self.assertNotIn("tok1234567890", cleaned_extra)
+                    self.assertNotIn("Z" * 16, cleaned_extra)
+                    self.assertNotIn("12345678", cleaned_extra)
+                    self.assertEqual(cleaned_extra.count("<REDACTED_TOKEN>"), 3)
+
                     # Second call within 24h deduplicates cleanly
                     queued2 = cron_watchdog.queue_selfheal_incidents(
                         db, state, now=now + 600, log_dir=log_dir, hub_repo="org/autoloop-hub",
@@ -109,21 +121,27 @@ class SelfHealTests(unittest.TestCase):
             (bin_dir / "worker.py").write_text("VERSION = 'good'\n", encoding="utf-8")
             (bin_dir / "deployed_sha.txt").write_text("oldsha\n", encoding="utf-8")
 
-            # Candidate version in local git repo
+            # Candidate version in local git repo (modifies worker.py AND adds brand-new module new_mod.py)
             (repo_dir / "hub" / "worker.py").write_text("VERSION = 'broken_candidate'\n", encoding="utf-8")
+            (repo_dir / "hub" / "new_mod.py").write_text("NEW = True\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo_dir), "init", "-q"], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@example.com"], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "candidate"], check=True)
 
-            # Canary fails -> instant rollback restores VERSION = 'good'
+            # Canary raises TimeoutExpired -> instant rollback restores VERSION = 'good' AND removes new_mod.py
+            def boom(*_a, **_kw):
+                raise subprocess.TimeoutExpired(cmd=["test"], timeout=5)
+
             res_fail = safe_deploy_hub.safe_deploy(
                 repo_dir, hub_root, skip_git_fetch=True,
-                canary_fn=lambda *_a, **_kw: (False, "simulated canary failure"),
+                canary_fn=boom,
             )
             self.assertEqual(res_fail["status"], "rolled_back")
+            self.assertIn("TimeoutExpired", res_fail["reason"])
             self.assertEqual((bin_dir / "worker.py").read_text(encoding="utf-8"), "VERSION = 'good'\n")
+            self.assertFalse((bin_dir / "new_mod.py").exists(), "Rollback must delete newly added candidate files")
             self.assertEqual((bin_dir / "deployed_sha.txt").read_text(encoding="utf-8"), "oldsha\n")
             self.assertTrue((hub_root / "logs" / "watchdog-alerts.log").exists())
 

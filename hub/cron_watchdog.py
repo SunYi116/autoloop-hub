@@ -66,7 +66,13 @@ _PRIVATE_IP_RE = re.compile(
     r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
     r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"
 )
-_SECRET_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|sl)_[A-Za-z0-9_-]{12,}\b")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|"
+    r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sl)_[A-Za-z0-9_-]{12,}\b|"
+    r"\bsk-(?:proj-)?[A-Za-z0-9_-]{12,}\b|"
+    r"\bAKIA[0-9A-Z]{16}\b)",
+    re.IGNORECASE,
+)
 
 
 def is_transient_delivery_failure(description: str) -> bool:
