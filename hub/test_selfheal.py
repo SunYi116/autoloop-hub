@@ -87,6 +87,20 @@ class SelfHealTests(unittest.TestCase):
                     self.assertIn("<PRIVATE_IP>", row["goal"])
                     self.assertIn("<REDACTED_TOKEN>", row["goal"])
 
+                    # Verify sk_, Bearer, sk-proj-, and AKIA credentials are all stripped
+                    extra = " ".join([
+                        "sk_" + ("S" * 16),
+                        "Bearer " + "tok" + "1234567890",
+                        "sk-" + "proj-" + ("Z" * 16),
+                        "AKIA" + ("12345678" * 2),
+                    ])
+                    cleaned_extra = cron_watchdog.sanitize_incident_text(extra)
+                    self.assertNotIn("S" * 16, cleaned_extra)
+                    self.assertNotIn("tok1234567890", cleaned_extra)
+                    self.assertNotIn("Z" * 16, cleaned_extra)
+                    self.assertNotIn("12345678", cleaned_extra)
+                    self.assertEqual(cleaned_extra.count("<REDACTED_TOKEN>"), 4)
+
                     # Second call within 24h deduplicates cleanly
                     queued2 = cron_watchdog.queue_selfheal_incidents(
                         db, state, now=now + 600, log_dir=log_dir, hub_repo="org/autoloop-hub",
@@ -109,31 +123,43 @@ class SelfHealTests(unittest.TestCase):
             (bin_dir / "worker.py").write_text("VERSION = 'good'\n", encoding="utf-8")
             (bin_dir / "deployed_sha.txt").write_text("oldsha\n", encoding="utf-8")
 
-            # Candidate version in local git repo
+            # Candidate version in local git repo (modifies worker.py AND adds brand-new module new_mod.py)
             (repo_dir / "hub" / "worker.py").write_text("VERSION = 'broken_candidate'\n", encoding="utf-8")
+            (repo_dir / "hub" / "new_mod.py").write_text("NEW = True\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo_dir), "init", "-q"], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@example.com"], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "candidate"], check=True)
 
-            # Canary fails -> instant rollback restores VERSION = 'good'
+            # Canary raises TimeoutExpired -> instant rollback restores VERSION = 'good' AND removes new_mod.py
+            def boom(*_a, **_kw):
+                raise subprocess.TimeoutExpired(cmd=["test"], timeout=5)
+
             res_fail = safe_deploy_hub.safe_deploy(
                 repo_dir, hub_root, skip_git_fetch=True,
-                canary_fn=lambda *_a, **_kw: (False, "simulated canary failure"),
+                canary_fn=boom,
             )
             self.assertEqual(res_fail["status"], "rolled_back")
+            self.assertIn("TimeoutExpired", res_fail["reason"])
             self.assertEqual((bin_dir / "worker.py").read_text(encoding="utf-8"), "VERSION = 'good'\n")
+            self.assertFalse((bin_dir / "new_mod.py").exists(), "Rollback must delete newly added candidate files")
             self.assertEqual((bin_dir / "deployed_sha.txt").read_text(encoding="utf-8"), "oldsha\n")
             self.assertTrue((hub_root / "logs" / "watchdog-alerts.log").exists())
 
-            # Canary passes -> deploys candidate & updates deployed_sha.txt
+            # Canary passes -> deploys candidate & records deployed_files.json; manual --rollback also removes new_mod.py
             res_ok = safe_deploy_hub.safe_deploy(
                 repo_dir, hub_root, skip_git_fetch=True,
                 canary_fn=lambda *_a, **_kw: (True, "ALL_CANARY_CHECKS_PASSED"),
             )
             self.assertEqual(res_ok["status"], "deployed")
             self.assertEqual((bin_dir / "worker.py").read_text(encoding="utf-8"), "VERSION = 'broken_candidate'\n")
+            self.assertTrue((bin_dir / "new_mod.py").exists())
+            snap = safe_deploy_hub.latest_snapshot(hub_root / "backups")
+            self.assertIsNotNone(snap)
+            safe_deploy_hub.restore_snapshot(snap, bin_dir)
+            self.assertEqual((bin_dir / "worker.py").read_text(encoding="utf-8"), "VERSION = 'good'\n")
+            self.assertFalse((bin_dir / "new_mod.py").exists(), "Manual --rollback must also delete newly added files")
 
             # Diff path guard rejects unsafe files outside allowlist
             ok_safe, bad_safe = safe_deploy_hub.is_safe_diff(["hub/worker.py", "scripts/safe_deploy_hub.py"])
@@ -142,6 +168,46 @@ class SelfHealTests(unittest.TestCase):
             ok_bad, bad_list = safe_deploy_hub.is_safe_diff(["hub/worker.py", ".github/workflows/ci.yml"])
             self.assertFalse(ok_bad)
             self.assertEqual(bad_list, [".github/workflows/ci.yml"])
+
+    def test_post_deploy_runtime_rollback_and_post_merge_main_revert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir(parents=True)
+            (bin_dir / "deployed_sha.txt").write_text("deadbeef12345678\n", encoding="utf-8")
+            (bin_dir / "deployed_files.json").write_text(json.dumps(["worker.py"]), encoding="utf-8")
+
+            state = {"retries": {}, "task_retries": {}, "alerts": {}, "selfheal": {}}
+            now = (bin_dir / "deployed_sha.txt").stat().st_mtime + 120
+            called = []
+            rolled = cron_watchdog.maybe_rollback_recent_deploy(
+                [{"module": "worker.py", "exc_type": "RuntimeError"}],
+                state,
+                now=now,
+                bin_dir=bin_dir,
+                rollback_runner=lambda sha: (called.append(sha) or True),
+                alert_log=root / "logs" / "alerts.log",
+            )
+            self.assertEqual(rolled, "deadbeef12345678")
+            self.assertEqual(called, ["deadbeef12345678"])
+
+            # Post-merge main CI regression queues clean revert PR task
+            with patch.object(tasks, "ROOT", root), patch.object(tasks, "REPOSITORIES", ("org/app",)):
+                db = tasks.connect()
+                try:
+                    runs = [
+                        {"headSha": "bad0000000001111", "status": "completed", "conclusion": "failure", "workflowName": "CI"},
+                        {"headSha": "good000000000000", "status": "completed", "conclusion": "success", "workflowName": "CI"},
+                    ]
+                    queued = cron_watchdog.check_post_merge_main_ci(
+                        db, ["org/app"], state, now=now, gh_bin="gh", runs_fn=lambda _r, _g: runs,
+                    )
+                    self.assertEqual(queued, ["revert-main-bad000000000"])
+                    row = db.execute("SELECT repo, kind, goal FROM tasks WHERE id=?", (queued[0],)).fetchone()
+                    self.assertEqual(row["repo"], "org/app")
+                    self.assertIn("git revert --no-edit bad0000000001111", row["goal"])
+                finally:
+                    db.close()
 
 
 if __name__ == "__main__":
