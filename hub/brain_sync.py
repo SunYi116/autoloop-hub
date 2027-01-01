@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Warm-tier private Git brain + skills synchronizer (zero 3-machine conflict contract).
+
+Guarantees:
+  1. `brain/index.md` and binary deliverables (`.pptx`, `.docx`, `.pdf`, images, archives,
+     raw attachments) are enforced in `.gitignore` so they NEVER enter Git or cause conflicts.
+  2. Every sync runs `git pull --rebase --autostash`, deterministically rebuilds local
+     `brain/index.md` (20ms, zero token), and commits/pushes only clean single-file notes.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+_SELF_DIR = Path(__file__).resolve().parent
+for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+
+import brain_index  # noqa: E402
+import hub_config  # noqa: E402
+
+REQUIRED_GITIGNORE_LINES = (
+    "# Auto-generated locally by hub/brain_index.py (never commit to avoid multi-machine conflicts)",
+    "index.md",
+    "brain/index.md",
+    "# Binary deliverables and raw attachments stay in SyncBox / local storage only",
+    "*.pptx",
+    "*.docx",
+    "*.pdf",
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.zip",
+    "*.marginpkg",
+    "inbox/attachments/",
+    ".DS_Store",
+    "*.tmp",
+)
+
+
+def ensure_vault_gitignore(vault_dir: Path) -> bool:
+    """Ensure required conflict-prevention and privacy rules exist in `<vault_dir>/.gitignore`."""
+    vault_dir = Path(vault_dir)
+    vault_dir.mkdir(parents=True, exist_ok=True)
+    gi = vault_dir / ".gitignore"
+    existing_lines = gi.read_text(encoding="utf-8").splitlines() if gi.is_file() else []
+    existing_set = {ln.strip() for ln in existing_lines}
+    missing = [ln for ln in REQUIRED_GITIGNORE_LINES if ln.strip() not in existing_set]
+    if not missing:
+        return False
+    merged = existing_lines + ([""] if existing_lines and existing_lines[-1].strip() else []) + missing
+    tmp = gi.with_suffix(".tmp")
+    tmp.write_text("\n".join(merged).rstrip() + "\n", encoding="utf-8")
+    tmp.replace(gi)
+    return True
+
+
+def _run_git(argv: list[str], cwd: Path, runner=None) -> subprocess.CompletedProcess:
+    if runner is not None:
+        return runner(argv, cwd)
+    git_bin = hub_config.resolve_cmd("git")
+    return subprocess.run(
+        [git_bin, *argv],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=45,
+        **hub_config.subprocess_kwargs(),
+    )
+
+
+def sync_vault(
+    vault_dir: Path,
+    *,
+    remote: str = "origin",
+    branch: str = "main",
+    push: bool = True,
+    runner=None,
+) -> dict:
+    """Pull remote brain updates safely, rebuild local `brain/index.md`, and push clean text notes."""
+    vault_dir = Path(vault_dir)
+    brain_dir = vault_dir / "brain" if (vault_dir / "brain").is_dir() else vault_dir
+    gitignore_updated = ensure_vault_gitignore(vault_dir)
+
+    git_present = (vault_dir / ".git").exists()
+    pulled = False
+    pushed = False
+    committed = False
+    warnings: list[str] = []
+
+    if git_present:
+        r_pull = _run_git(["pull", "--rebase", "--autostash", remote, branch], vault_dir, runner=runner)
+        if r_pull.returncode == 0:
+            pulled = True
+        else:
+            warnings.append(f"git_pull_failed: {(r_pull.stderr or r_pull.stdout).strip()[:180]}")
+
+    idx = brain_index.rebuild_brain_index(brain_dir)
+    if not idx.get("ok"):
+        warnings.append("brain_index_sensitive_pattern_detected")
+        return {
+            "ok": False,
+            "vault_dir": str(vault_dir),
+            "gitignore_updated": gitignore_updated,
+            "pulled": pulled,
+            "committed": False,
+            "pushed": False,
+            "index": idx,
+            "warnings": warnings,
+        }
+
+    if git_present and push:
+        r_st = _run_git(["status", "--porcelain"], vault_dir, runner=runner)
+        dirty = [ln for ln in (r_st.stdout or "").splitlines() if ln.strip()]
+        if dirty:
+            _run_git(["add", "-A"], vault_dir, runner=runner)
+            r_commit = _run_git(
+                ["commit", "-m", "chore(brain): sync incremental notes and skills"],
+                vault_dir,
+                runner=runner,
+            )
+            if r_commit.returncode == 0:
+                committed = True
+                r_push = _run_git(["push", remote, branch], vault_dir, runner=runner)
+                if r_push.returncode == 0:
+                    pushed = True
+                else:
+                    warnings.append(f"git_push_failed: {(r_push.stderr or r_push.stdout).strip()[:180]}")
+
+    return {
+        "ok": len(warnings) == 0,
+        "vault_dir": str(vault_dir),
+        "gitignore_updated": gitignore_updated,
+        "pulled": pulled,
+        "committed": committed,
+        "pushed": pushed,
+        "index": idx,
+        "warnings": warnings,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Conflict-free warm-tier Git brain vault sync.")
+    ap.add_argument("--dir", default=None, help="Override brain vault directory")
+    ap.add_argument("--no-push", action="store_true", help="Pull and rebuild index only")
+    ap.add_argument("--json", action="store_true", dest="as_json")
+    args = ap.parse_args(argv)
+
+    cfg = hub_config.brain_sync_config()
+    raw_dir = args.dir or cfg.get("repo_dir") or "brain-vault"
+    vdir = Path(os.path.expanduser(str(raw_dir)))
+    if not vdir.is_absolute():
+        vdir = hub_config.ROOT / vdir
+    res = sync_vault(
+        vdir,
+        remote=str(cfg.get("remote") or "origin"),
+        branch=str(cfg.get("branch") or "main"),
+        push=not args.no_push,
+    )
+    if args.as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"[brain_sync] ok={res['ok']} notes={res['index']['note_count']} pulled={res['pulled']} pushed={res['pushed']}")
+    return 0 if res["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

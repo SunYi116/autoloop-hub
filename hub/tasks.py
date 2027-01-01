@@ -17,9 +17,10 @@ import hub_config
 ROOT = Path(os.environ.get('AUTOLOOP_TASK_HOME', str(hub_config.ROOT/'tasks')))
 DEFAULT_REPO = hub_config.get_default_repo()
 REPOSITORIES = tuple(hub_config.get_all_repos())
-# 'experiment' tasks run on the GPU lane (gpu_worker.py). They never block, and are never
-# claimed by, the plan and develop workers, which share one running slot.
-KINDS = ('plan', 'develop', 'experiment')
+# 'experiment' tasks run on the GPU lane (gpu_worker.py); 'routine' tasks run on the non-code
+# personal/daily lane (routine_worker.py). Neither ever blocks plan/develop workers.
+KINDS = ('plan', 'develop', 'experiment', 'routine')
+ROUTINE_DEFAULT_REPO = 'personal/routine'
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -172,17 +173,23 @@ def add(db, value, source='Owner submitted task'):
         raise ValueError('Priority must be 0..3; 0 is highest')
     kind = value.get('kind', 'plan')
     if kind not in KINDS:
-        raise ValueError('Kind must be plan, develop or experiment')
+        raise ValueError('Kind must be plan, develop, experiment or routine')
     spec = value.get('spec', {})
     if kind == 'experiment':
         if not isinstance(spec, dict) or not isinstance(spec.get('runner'), str) or not spec['runner'].strip():
             raise ValueError('Experiment tasks need spec.runner')
+    elif kind == 'routine':
+        if spec is not None and not isinstance(spec, dict):
+            raise ValueError('Routine task spec must be a JSON object')
     elif spec not in (None, {}):
-        raise ValueError('Only experiment tasks take a spec')
+        raise ValueError('Only experiment or routine tasks take a spec')
     spec_json = json.dumps(spec or {}, sort_keys=True)
-    repo = value.get('repo', DEFAULT_REPO)
-    if repo not in REPOSITORIES:
+    default_repo = ROUTINE_DEFAULT_REPO if kind == 'routine' else DEFAULT_REPO
+    repo = value.get('repo', default_repo)
+    if kind != 'routine' and repo not in REPOSITORIES:
         raise ValueError('Repository is not enabled for tasks')
+    if kind == 'routine' and (not isinstance(repo, str) or not repo.strip()):
+        raise ValueError('Routine task repo must be a nonempty string')
     not_before = normalize_not_before(value.get('not_before'))
     dependencies = value.get('dependencies', [])
     if not isinstance(dependencies, list) or any(not isinstance(x,str) or x==identity for x in dependencies):
@@ -227,6 +234,9 @@ def claim(
     if kind == 'experiment':
         lane = "kind='experiment'"
         slot_limit = 1
+    elif kind == 'routine':
+        lane = "kind='routine'"
+        slot_limit = max(1, int(max_running or 1))
     elif separate_plan_lane and kind == 'plan':
         lane = "kind='plan'"
         slot_limit = 1
@@ -235,7 +245,7 @@ def claim(
         lane = "kind='develop'"
         slot_limit = max(1, int(max_running or 1))
     else:
-        lane = "kind!='experiment'"
+        lane = "kind NOT IN ('experiment', 'routine')"
         slot_limit = max(1, int(max_running or 1))
     blocked_repos = set(exclude_repos or ())
     db.execute('BEGIN IMMEDIATE')
