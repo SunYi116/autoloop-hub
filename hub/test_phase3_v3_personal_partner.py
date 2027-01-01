@@ -409,12 +409,106 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             subprocess.run(["git", "-C", str(bdir), "config", "user.email", "test@example.invalid"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(bdir), "remote", "add", "origin", str(bare)], check=True, capture_output=True)
             sync_res = brain_sync.sync_vault(bdir, remote="origin", branch="main", push=True)
+            self.assertTrue(sync_res["ok"], sync_res)
             self.assertTrue(sync_res["committed"], sync_res)
             self.assertTrue(sync_res["pushed"], sync_res)
             ls_tree = subprocess.run(["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "main"], capture_output=True, text=True, check=True).stdout
+            self.assertIn(".gitignore", ls_tree)
             self.assertIn("self/now.md", ls_tree)
             self.assertIn("self/resources.md", ls_tree)
             self.assertNotIn("index.md", ls_tree)
+
+    def test_pr42_independent_review_regression_guards(self) -> None:
+        import subprocess
+        import brain_sync
+        import feishu_ops_chat
+
+        # 1. brain_sync: .gitignore allowlisted; UU conflict aborts staging/commit; nested <vault>/brain resolves parent .git
+        self.assertTrue(brain_sync.is_allowed_sync_relpath(".gitignore"))
+        with tempfile.TemporaryDirectory() as td:
+            vdir = Path(td) / "vault"
+            bdir = vdir / "brain"
+            (bdir / "self").mkdir(parents=True)
+            (bdir / "self" / "now.md").write_text("# Now\n- clean\n", encoding="utf-8")
+            (vdir / ".git").mkdir()
+
+            calls: list[list[str]] = []
+
+            def conflict_git(argv, cwd):
+                calls.append(list(argv))
+                if argv[:2] == ["status", "--porcelain"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="UU brain/self/now.md\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            res_conf = brain_sync.sync_vault(bdir, runner=conflict_git)
+            self.assertFalse(res_conf["ok"])
+            self.assertFalse(res_conf["committed"])
+            self.assertTrue(any("git_conflict_detected" in w for w in res_conf["warnings"]))
+            self.assertEqual(Path(res_conf["vault_dir"]).resolve(), vdir.resolve())
+            self.assertFalse(any(c[:1] in (["add"], ["commit"], ["push"]) for c in calls))
+
+        # 2. harvest_collector: Windows path redaction in AGY <USER_REQUEST>, Claude tool_result skip, AGY parts support
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_tx = root / "agy" / "c1" / ".system_generated" / "logs" / "transcript.jsonl"
+            claude_tx = root / "claude" / "proj" / "s1.jsonl"
+            agy_tx.parent.mkdir(parents=True)
+            claude_tx.parent.mkdir(parents=True)
+            agy_tx.write_text(
+                "\n".join([
+                    json.dumps({"role": "user", "content": "LONG_PREAMBLE " * 40 + "<USER_REQUEST>检查 C:\\Users\\alice\\secret.txt 文件</USER_REQUEST>"}, ensure_ascii=False),
+                    json.dumps({"role": "user", "parts": [{"text": "用 parts 格式发来的一句话"}]}, ensure_ascii=False),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            claude_tx.write_text(
+                "\n".join([
+                    json.dumps({"role": "user", "content": [{"type": "tool_result", "content": "报错 traceback noisy tool output"}]}),
+                    json.dumps({"role": "user", "content": [{"type": "text", "text": "正常提问内容"}]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            hres = harvest_collector.harvest_local_agents(
+                root / "harvest", state_path=root / "st.json", agy_dir=root / "agy", claude_dir=root / "claude", host_tag="win"
+            )
+            self.assertEqual(hres["counts"]["agy"], 1)
+            self.assertEqual(hres["counts"]["claude"], 1)
+            agy_out = (root / "harvest" / sorted(p.name for p in (root / "harvest").glob("*-agy.jsonl"))[0]).read_text(encoding="utf-8")
+            self.assertNotIn("alice", agy_out)
+            self.assertIn("用 parts 格式发来的一句话", agy_out)
+            cl_out = (root / "harvest" / sorted(p.name for p in (root / "harvest").glob("*-claude.jsonl"))[0]).read_text(encoding="utf-8")
+            self.assertNotIn("noisy tool output", cl_out)
+            self.assertIn("正常提问内容", cl_out)
+
+        # 3. self_profile: fail-closed mode allowlist + preserve owner sections below `## 自动更新动态` + Chinese no-space date
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "brain"
+            self_profile.ensure_self_scaffold(bdir)
+            self.assertEqual(self_profile.load_self_context(bdir, mode="dev")["context_md"], "")
+            self.assertEqual(self_profile.load_self_context(bdir, mode="unknown")["context_md"], "")
+            now_p = bdir / "self" / "now.md"
+            now_p.write_text(
+                "# Now\n"
+                "- 2027-01-04闭卷考试冲刺\n"
+                "- 已完成阶段 B，下一步继续推进阶段 C\n\n"
+                "## 自动更新动态\n"
+                "- `2027-01-02` 旧动态\n\n"
+                "## 我的手动备忘\n"
+                "千万不要删掉这段手动备忘。\n",
+                encoding="utf-8",
+            )
+            self_profile.update_self_note(bdir, "周末想打游戏放松", target="now", today_str="2027-01-05")
+            pr = self_profile.prune_expired_now_items(bdir, today_str="2027-01-05")
+            self.assertEqual(len(pr["archived"]), 1)
+            after = now_p.read_text(encoding="utf-8")
+            self.assertIn("## 我的手动备忘", after)
+            self.assertIn("千万不要删掉这段手动备忘。", after)
+            self.assertIn("已完成阶段 B，下一步继续推进阶段 C", after)
+            self.assertNotIn("2027-01-04闭卷考试冲刺", after)
+
+        # 4. feishu_ops_chat sys_prompt advertises update_self_note
+        fsrc = (ROOT / "hub" / "feishu_ops_chat.py").read_text(encoding="utf-8")
+        self.assertIn('"action": "update_self_note"', fsrc)
 
 
 if __name__ == "__main__":

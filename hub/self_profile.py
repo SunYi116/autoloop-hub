@@ -84,9 +84,9 @@ def ensure_self_scaffold(brain_dir: Path, *, now_ts: float | None = None) -> dic
 
 
 def load_self_context(brain_dir: Path, *, mode: str = "friend", max_chars: int = 2800) -> dict:
-    """Load living personal profile strictly for `friend`/`personal` mode; returns empty for `engineering`."""
+    """Load living personal profile strictly for `friend`/`personal` mode (fail-closed for all other modes)."""
     norm_mode = str(mode or "engineering").strip().lower()
-    if norm_mode == "engineering":
+    if norm_mode not in ("friend", "personal"):
         return {
             "mode": "engineering",
             "context_md": "",
@@ -282,10 +282,11 @@ PREFERENCES_ROUTE_RE = re.compile(
     r"(?:ppt|组会|讲义|排版|ai味|汇报|画图|字体|口吻|风格|preference|审查|配色|模板)",
     re.I,
 )
-DATE_ISO_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+DATE_ISO_RE = re.compile(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)")
 DDL_EXPIRY_RE = re.compile(r"(?:闭卷|考试|DDL|截止|exam|deadline|考完即)", re.I)
-DONE_MARKER_RE = re.compile(r"(?:已考完|已完成|\[done\]|\[expired\])", re.I)
+DONE_MARKER_RE = re.compile(r"(?:已考完|\[done\]|\[expired\]|^\s*-\s*\[x\])", re.I)
 AUTO_SECTION_HEADER = "## 自动更新动态"
+_HEADING_RE = re.compile(r"^#{1,6}\s+")
 
 
 def _parse_iso_date(val: str) -> date | None:
@@ -337,7 +338,7 @@ def _append_timeline_entries(brain_dir: Path, entries: list[str], *, today: date
     return tl_path
 
 
-def _split_auto_section(text: str) -> tuple[str, list[str]]:
+def _split_auto_section(text: str) -> tuple[str, list[str], str]:
     lines = text.splitlines()
     idx = None
     for i, ln in enumerate(lines):
@@ -345,20 +346,30 @@ def _split_auto_section(text: str) -> tuple[str, list[str]]:
             idx = i
             break
     if idx is None:
-        return text.rstrip(), []
+        return text.rstrip(), [], ""
     prefix = "\n".join(lines[:idx]).rstrip()
     bullets: list[str] = []
-    for ln in lines[idx + 1 :]:
-        s = ln.strip()
+    suffix_start = len(lines)
+    for j in range(idx + 1, len(lines)):
+        s = lines[j].strip()
+        if _HEADING_RE.match(s):
+            suffix_start = j
+            break
         if s.startswith("- "):
             bullets.append(s)
-    return prefix, bullets
+    suffix = "\n".join(lines[suffix_start:]).rstrip() if suffix_start < len(lines) else ""
+    return prefix, bullets, suffix
 
 
-def _join_auto_section(prefix: str, bullets: list[str]) -> str:
-    if not bullets:
-        return prefix.rstrip() + "\n"
-    return prefix.rstrip() + f"\n\n{AUTO_SECTION_HEADER}\n" + "\n".join(bullets) + "\n"
+def _join_auto_section(prefix: str, bullets: list[str], suffix: str = "") -> str:
+    parts: list[str] = []
+    if prefix.rstrip():
+        parts.append(prefix.rstrip())
+    if bullets:
+        parts.append(f"{AUTO_SECTION_HEADER}\n" + "\n".join(bullets))
+    if suffix.strip():
+        parts.append(suffix.rstrip())
+    return "\n\n".join(parts).rstrip() + "\n"
 
 
 def update_self_note(
@@ -404,10 +415,10 @@ def update_self_note(
         harvest_collector.write_private_text(fp, headers.get(norm_target, f"# {norm_target.title()}\n"))
 
     raw = fp.read_text(encoding="utf-8", errors="replace")
-    prefix, bullets = _split_auto_section(raw)
+    prefix, bullets, suffix = _split_auto_section(raw)
     # Deduplicate ignoring date prefix so repeated mentions do not bloat the file.
     normalized_existing = {re.sub(r"^-\s*`?20\d{2}-\d{2}-\d{2}`?\s*[:：]?\s*", "", b).strip().lower() for b in bullets}
-    if clean_text.lower() in normalized_existing or clean_text.lower() in prefix.lower():
+    if clean_text.lower() in normalized_existing or clean_text.lower() in prefix.lower() or clean_text.lower() in suffix.lower():
         return {"ok": True, "target": norm_target, "file": fp.relative_to(bdir).as_posix(), "updated": False, "reason": "duplicate"}
 
     entry = f"- `{dstr}` {clean_text}"
@@ -417,10 +428,9 @@ def update_self_note(
         overflow = len(bullets) - max(1, int(max_auto_bullets))
         rolled = bullets[:overflow]
         bullets = bullets[overflow:]
-        if norm_target == "now":
-            _append_timeline_entries(bdir, [f"{r}（自动滚入归档）" for r in rolled], today=today)
+        _append_timeline_entries(bdir, [f"{r}（{norm_target} 自动滚入归档）" for r in rolled], today=today)
 
-    harvest_collector.write_private_text(fp, _join_auto_section(prefix, bullets))
+    harvest_collector.write_private_text(fp, _join_auto_section(prefix, bullets, suffix))
     idx = brain_index.rebuild_brain_index(bdir)
     return {
         "ok": True,
@@ -443,21 +453,26 @@ def prune_expired_now_items(brain_dir: Path, *, today_str: str | None = None, au
     today = _today_date(today_str)
     cutoff = today - timedelta(days=max(1, int(auto_ttl_days)))
     raw = now_path.read_text(encoding="utf-8", errors="replace")
-    prefix, auto_bullets = _split_auto_section(raw)
+    prefix, auto_bullets, suffix = _split_auto_section(raw)
 
-    kept_prefix_lines: list[str] = []
-    archived: list[str] = []
-    for ln in prefix.splitlines():
-        stripped = ln.strip()
-        is_bullet = stripped.startswith("- ")
-        if is_bullet:
-            dates = [d for d in (_parse_iso_date(m) for m in DATE_ISO_RE.findall(stripped)) if d is not None]
-            has_expired_ddl = bool(dates and max(dates) < today and DDL_EXPIRY_RE.search(stripped))
-            has_done = bool(DONE_MARKER_RE.search(stripped))
-            if has_expired_ddl or has_done:
-                archived.append(f"`{today.isoformat()}` [已过期/完成归档] {stripped[2:].strip()}")
-                continue
-        kept_prefix_lines.append(ln)
+    def _prune_prose_block(block: str) -> tuple[str, list[str]]:
+        kept_lines: list[str] = []
+        block_archived: list[str] = []
+        for ln in block.splitlines():
+            stripped = ln.strip()
+            if stripped.startswith("- "):
+                dates = [d for d in (_parse_iso_date(m) for m in DATE_ISO_RE.findall(stripped)) if d is not None]
+                has_expired_ddl = bool(dates and max(dates) < today and DDL_EXPIRY_RE.search(stripped))
+                has_done = bool(DONE_MARKER_RE.search(stripped))
+                if has_expired_ddl or has_done:
+                    block_archived.append(f"`{today.isoformat()}` [已过期/完成归档] {stripped[2:].strip()}")
+                    continue
+            kept_lines.append(ln)
+        return "\n".join(kept_lines), block_archived
+
+    kept_prefix, arch_prefix = _prune_prose_block(prefix)
+    kept_suffix, arch_suffix = _prune_prose_block(suffix)
+    archived: list[str] = [*arch_prefix, *arch_suffix]
 
     kept_auto: list[str] = []
     for b in auto_bullets:
@@ -472,7 +487,7 @@ def prune_expired_now_items(brain_dir: Path, *, today_str: str | None = None, au
         return {"archived": [], "changed": False}
 
     _append_timeline_entries(bdir, archived, today=today)
-    harvest_collector.write_private_text(now_path, _join_auto_section("\n".join(kept_prefix_lines), kept_auto))
+    harvest_collector.write_private_text(now_path, _join_auto_section(kept_prefix, kept_auto, kept_suffix))
     brain_index.rebuild_brain_index(bdir)
     return {"archived": archived, "changed": True}
 
@@ -510,9 +525,13 @@ def auto_refresh_self_files(
                 if not s or s.startswith("#") or s.startswith("- Date:") or s.startswith("- Domain:") or s.startswith("- Context:"):
                     continue
                 if s.startswith("> "):
-                    snippets.append(s[2:].strip())
+                    cand_txt = s[2:].strip()
                 elif s.startswith("- "):
-                    snippets.append(s[2:].strip())
+                    cand_txt = s[2:].strip()
+                else:
+                    continue
+                if cand_txt and cand_txt != "(no user text)":
+                    snippets.append(cand_txt)
             for item in snippets[:3]:
                 res = update_self_note(bdir, item, target="auto", today_str=today_str, source=f"candidate:{fp.stem}")
                 if res.get("updated"):

@@ -32,6 +32,7 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
         sys.path.insert(0, str(_cand))
 
 import brain_index  # noqa: E402
+import harvest_collector  # noqa: E402
 import hub_config  # noqa: E402
 import memory_funnel  # noqa: E402
 import ops_inbox  # noqa: E402
@@ -280,7 +281,8 @@ def _deepseek_chat_turn(
         '"actions": ['
         '{"action": "intake_todo", "title": "...", "repo": "owner/repo", "routine": false, "details": "..."}, '
         '{"action": "enqueue_routine", "title": "...", "goal": "...", "domain": "group-meeting|academic-ppt|exam-study|coursework-doc|general", "delivery_target": "feishu|notion|local", "use_recent_attachments": true}, '
-        '{"action": "capture_preference", "domain": "...", "feedback": "主人原话偏好"} '
+        '{"action": "capture_preference", "domain": "...", "feedback": "主人原话偏好"}, '
+        '{"action": "update_self_note", "target": "auto|now|career|resources|preferences", "text": "随口提到的新现状/设备资源/实习规划/偏好（不改核心 identity）"} '
         "]}\n"
         "若只是纯聊进度/提问/澄清，actions 留空数组 []。\n\n"
         f"当前实时中台快照：{json.dumps(ops_state, ensure_ascii=False)[:3500]}\n"
@@ -445,7 +447,7 @@ def handle_inbound_event(
             )
             executed.append({"action": "enqueue_routine", "task_id": tid})
         elif aname == "capture_preference":
-            fb = str(act.get("feedback") or "").strip()
+            fb = harvest_collector.sanitize_private_text(str(act.get("feedback") or "")).strip()
             if fb:
                 c = memory_funnel.capture_correction_candidate(
                     root,

@@ -29,13 +29,11 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
     if _cand.is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))
 
-import brain_index  # noqa: E402
 import harvest_collector  # noqa: E402
 import hub_config  # noqa: E402
 
 ALLOWED_KINDS = frozenset({"share", "voice", "health_summary", "idea"})
 SAFE_HEALTH_FIELDS = ("date", "sleep_hours", "bedtime", "wake_time", "steps", "active_minutes")
-SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
 def mobile_intake_config() -> dict:
@@ -153,7 +151,10 @@ def make_handler(harvest_dir: Path, expected_token: str, *, max_body_bytes: int 
             except ValueError:
                 self._send_json(400, {"ok": False, "error": "invalid_content_length"})
                 return
-            if length <= 0 or length > max_body_bytes:
+            if length <= 0:
+                self._send_json(400, {"ok": False, "error": "empty_body"})
+                return
+            if length > max_body_bytes:
                 self._send_json(413, {"ok": False, "error": "payload_too_large"})
                 return
             raw = self.rfile.read(length)

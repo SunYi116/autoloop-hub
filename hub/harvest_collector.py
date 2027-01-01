@@ -112,6 +112,9 @@ def _save_state(path: Path, state: dict) -> None:
     write_private_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 
 
+_SKIP_CONTENT_TYPES = frozenset({"tool_result", "tool_use", "thinking", "redacted_thinking", "function_call", "function_response"})
+
+
 def _extract_text_field(val) -> str:
     if isinstance(val, str):
         return val
@@ -121,11 +124,15 @@ def _extract_text_field(val) -> str:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, dict):
+                if str(item.get("type") or "").strip().lower() in _SKIP_CONTENT_TYPES:
+                    continue
                 t = item.get("text") or item.get("content") or ""
                 if isinstance(t, str):
                     parts.append(t)
         return "\n".join(parts)
     if isinstance(val, dict):
+        if str(val.get("type") or "").strip().lower() in _SKIP_CONTENT_TYPES:
+            return ""
         t = val.get("text") or val.get("content") or val.get("parts") or ""
         return _extract_text_field(t)
     return ""
@@ -140,19 +147,32 @@ _CODEX_PREAMBLE_MARKERS = (
 )
 
 
-def _extract_agy_user_request(obj: dict) -> str:
-    """Extract real user prompt text from AGY transcript JSON entries wrapping `<USER_REQUEST>`."""
-    try:
-        raw_blob = json.dumps(obj, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return ""
-    if "<USER_REQUEST>" not in raw_blob:
+def _walk_strings(val, out: list[str], *, depth: int = 0) -> None:
+    if depth > 8 or len(out) >= 200:
+        return
+    if isinstance(val, str):
+        if "<USER_REQUEST>" in val:
+            out.append(val)
+    elif isinstance(val, list):
+        for item in val:
+            _walk_strings(item, out, depth=depth + 1)
+    elif isinstance(val, dict):
+        for v in val.values():
+            _walk_strings(v, out, depth=depth + 1)
+
+
+def _extract_agy_user_request(obj) -> str:
+    """Extract real user prompt text from decoded Python strings wrapping `<USER_REQUEST>` (no JSON-escape bypass)."""
+    found: list[str] = []
+    _walk_strings(obj, found)
+    if not found:
         return ""
     parts: list[str] = []
-    for m in _AGY_USER_REQ_RE.findall(raw_blob):
-        cleaned = _AGY_META_RE.sub("", m.replace("\\n", " ").replace('\\"', '"')).strip()
-        if cleaned:
-            parts.append(cleaned)
+    for raw_s in found:
+        for m in _AGY_USER_REQ_RE.findall(raw_s):
+            cleaned = _AGY_META_RE.sub("", m).strip()
+            if cleaned and cleaned not in parts:
+                parts.append(cleaned)
     return " | ".join(parts)
 
 
@@ -166,7 +186,8 @@ def _parse_jsonl_transcript(path: Path, source: str, *, max_turns: int = 12) -> 
         raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return None
-    for line in raw_lines[:600]:
+    # Scan the most recent 1200 lines so long-running sessions continue to capture fresh turns.
+    for line in raw_lines[-1200:]:
         line = line.strip()
         if not line:
             continue
@@ -197,9 +218,12 @@ def _parse_jsonl_transcript(path: Path, source: str, *, max_turns: int = 12) -> 
         if role in ("human", "user", "user_message", "user_input"):
             norm_role = "user"
             raw_text = (
-                _extract_text_field(payload.get("message"))
+                (_extract_agy_user_request(obj) if source == "agy" else "")
+                or _extract_text_field(payload.get("message"))
                 or _extract_text_field(obj.get("content"))
+                or _extract_text_field(obj.get("parts"))
                 or _extract_text_field(message.get("content"))
+                or _extract_text_field(message.get("parts"))
                 or _extract_text_field(payload.get("content"))
                 or _extract_text_field(obj.get("user_input"))
                 or _extract_text_field(obj.get("text"))
@@ -209,7 +233,9 @@ def _parse_jsonl_transcript(path: Path, source: str, *, max_turns: int = 12) -> 
             raw_text = (
                 _extract_text_field(payload.get("message"))
                 or _extract_text_field(obj.get("content"))
+                or _extract_text_field(obj.get("parts"))
                 or _extract_text_field(message.get("content"))
+                or _extract_text_field(message.get("parts"))
                 or _extract_text_field(payload.get("content"))
                 or _extract_text_field(obj.get("text"))
             ).strip()
