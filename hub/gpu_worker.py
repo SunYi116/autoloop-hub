@@ -127,12 +127,21 @@ def run_preflight(spec: dict, *, hosts_path: Path | None = None) -> str | None:
         gpu_entry = next(iter((hosts.get('gpus') or {}).values()), {})
         ssh = list(gpu_entry.get('ssh') or [])
         if py and ssh:
-            eval_pkgs = f"{rcfg.get('remote_base', '')}/eval_pkgs" if rcfg.get('remote_base') else ''
-            extra_path = f"PYTHONPATH={eval_pkgs}:$PYTHONPATH " if eval_pkgs else ''
+            py_paths: list[str] = []
+            if rcfg.get('remote_vendor'):
+                py_paths.append(str(rcfg['remote_vendor']))
+            if rcfg.get('remote_base'):
+                py_paths.append(f"{rcfg['remote_base']}/eval_pkgs")
+            env_parts: list[str] = []
+            if py_paths:
+                env_parts.append(f"PYTHONPATH={':'.join(py_paths)}:$PYTHONPATH")
+            if rcfg.get('remote_ld_library_path'):
+                env_parts.append(f"LD_LIBRARY_PATH={rcfg['remote_ld_library_path']}:$LD_LIBRARY_PATH")
+            env_prefix = (' '.join(env_parts) + ' ') if env_parts else ''
             check_py = '; '.join(f'import {m}' for m in imports)
             try:
                 res = subprocess.run(
-                    [*ssh, f"{extra_path}{py} -c {json.dumps(check_py)}"],
+                    [*ssh, f"{env_prefix}{py} -c {json.dumps(check_py)}"],
                     capture_output=True, text=True, timeout=30,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
