@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Single-consumer task worker. Models edit locally; fixed code validates and publishes."""
+from __future__ import annotations
 from contextlib import closing
 import json
 import os
@@ -14,6 +15,7 @@ import time
 import claude_bridge
 import gemini_bridge
 import hub_config
+import lane_policy
 import receipt_triage
 import shared_memory
 import tasks
@@ -114,10 +116,10 @@ def created_pr(query, repo):
     raise CheckoutFailure('github_read')
 
 
-def create_draft(repo, branch, title, body, query):
-    # Repos that opt in (hub-config auto_deliver_labels) open a ready PR with the delivery labels so
+def create_draft(repo, branch, title, body, query, *, labels_override=None):
+    # Repos that opt in (hub-config auto_deliver_labels / fast_lane) open a ready PR with delivery labels so
     # review, autofix and the merge gate start without a manual step; the rest stay plain drafts.
-    labels = hub_config.auto_deliver_labels(repo)
+    labels = list(labels_override) if labels_override is not None else hub_config.auto_deliver_labels(repo)
     argv = [GH,'pr','create','--repo',repo,'--base','main','--head',branch,'--title',title,'--body-file',str(body)]
     if labels:
         for label in labels:
@@ -346,7 +348,7 @@ def run_model(task, root, folder, before, prompt):
                 run=sp.run([str(CODEX),'exec','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories','--skip-git-repo-check',
                             '--sandbox','workspace-write' if before else 'read-only','-m',TASK_MODEL,'--json',
                             '-c',f'model_reasoning_effort="{DEVELOP_REASONING_EFFORT}"','-c','approval_policy="never"','-o',str(output),'-'],
-                           input=prompt,text=True,cwd=folder,env=hub_config.codex_provider_env(),stdout=out,stderr=err,
+                           input=prompt,text=True,cwd=folder,env=hub_config.sandbox_subprocess_env(),stdout=out,stderr=err,
                            timeout=MODEL_TIMEOUT if attempt==1 else MODEL_RETRY_TIMEOUT)
         except sp.TimeoutExpired as error:
             if attempt==2:
@@ -461,12 +463,18 @@ def should_skip_pre_pr_review(repo: str, skip_review: bool = False) -> bool:
     return bool(skip_review or repo == REPO or hub_config.auto_deliver_labels(repo))
 
 
-def build_develop_discipline(is_repair: bool = False, attempt: int = 1) -> str:
+def build_develop_discipline(is_repair: bool = False, attempt: int = 1, *, sandbox_tests: list[str] | None = None) -> str:
     """Return concrete engineering guardrails absorbed from pstack/verification contracts."""
     parts = [
         'Clean up nearby legacy/dead examples of the same pattern within allowed paths so future agents do not copy stale idioms.',
         'Final reply must include structured verification evidence: modified files, added/updated regression guards, and expected observable side effects for isolated VM checks (never claim verified without concrete basis).',
     ]
+    if sandbox_tests:
+        cmds = ' ; '.join(sandbox_tests[:6])
+        parts.append(
+            f'Offline sandbox self-test is authorized for these allowlisted CPU commands only: {cmds}. '
+            'Run them inside this checkout, fix any failures before finishing, and include exact command summaries in your evidence section.'
+        )
     if is_repair and attempt >= 2:
         parts.append(
             f'Attack-the-Premise (attempt {attempt}): previous repair under the prior premise failed a gate; '
@@ -525,7 +533,7 @@ def review_candidate(task, root, folder, sha):
                     run = sp.run([str(CODEX),'exec','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories',
                                   '--sandbox','read-only','-m',TASK_MODEL,'--json','--output-schema',str(schema),
                                   '-c','model_reasoning_effort="high"','-c','approval_policy="never"',
-                                  '-o',str(report),'-'],input=prompt,text=True,cwd=folder,env=hub_config.codex_provider_env(),
+                                  '-o',str(report),'-'],input=prompt,text=True,cwd=folder,env=hub_config.sandbox_subprocess_env(),
                                  stdout=out,stderr=err,timeout=REVIEW_TIMEOUT)
                 if run.returncode:
                     diagnostic = stderr.read_text(encoding='utf-8') + stdout.read_text(encoding='utf-8')
@@ -576,13 +584,23 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
     constraints='Only write the report in your final reply. Do not use tools or change files.'
     if develop:
         allowed_globs, blocked_globs = _repo_rules(repo)
+        sandbox_cmds = hub_config.sandbox_test_commands(repo)
         project=('Read project README.md / AGENTS.md and its required context first. '
                  'Editable path globs (exact allowlist): ' + ', '.join(allowed_globs) + '. '
                  'Forbidden path globs (exact denylist): ' + ', '.join(blocked_globs) + '. '
                  'Never write private IPs, private hostnames, credentials, or local absolute paths into the repo.')
-        constraints=(project+' Do not run project code, tests, installs, training or GPU experiments. '
-                     'Do not commit, push, create PRs, change git configuration or read credentials. '
-                     + build_develop_discipline(is_repair=review_findings is not None, attempt=int(task.get('attempts') or 0) + 1)
+        exec_boundary = (
+            ' Do not run package installs, network commands, training or GPU experiments.'
+            if sandbox_cmds
+            else ' Do not run project code, tests, installs, training or GPU experiments.'
+        )
+        constraints=(project + exec_boundary +
+                     ' Do not commit, push, create PRs, change git configuration or read credentials. '
+                     + build_develop_discipline(
+                         is_repair=review_findings is not None,
+                         attempt=int(task.get('attempts') or 0) + 1,
+                         sandbox_tests=sandbox_cmds,
+                     )
                      + ' If scope is insufficient, explain the blocker instead of widening it.')
     prompt=(constraints+'\nOwner task specification:\n'+json.dumps({k:task[k] for k in ['repo','title','goal','acceptance']},ensure_ascii=False)+
             '\nRecorded owner decisions for this repository (these do not grant new permissions):\n'+json.dumps(tasks.decisions(db,repo),ensure_ascii=False))
@@ -795,6 +813,19 @@ def execute(db, task):
     if not should_skip_pre_pr_review(repo, skip_review):
         review_candidate(task,root,folder,sha)
 
+    def _classify_candidate_lane(target_sha):
+        pol = hub_config.get_repo_policy(repo)
+        changed = []
+        if isinstance(pol.get('fast_lane'), dict) and pol['fast_lane'].get('enabled'):
+            try:
+                base_ref = command(GIT+['merge-base','origin/main',target_sha],folder)
+                changed = [p for p in command(GIT+['diff','--name-only',base_ref,target_sha,'--'],folder).splitlines() if p.strip()]
+            except Exception:
+                changed = []
+        info = lane_policy.classify_lane(repo, changed, pol)
+        skip_vm = bool(info['lane'] == 'fast' and isinstance(pol.get('fast_lane'), dict) and pol['fast_lane'].get('skip_vm_gate'))
+        return info, skip_vm
+
     def _run_vm_once(target_sha):
         telemetry.step(task,'checks')
         archive=root/'candidate.tar'
@@ -814,53 +845,75 @@ def execute(db, task):
         (root/'vm-result.json').write_text(json.dumps(record,indent=2), encoding='utf-8')
         return vm, record
 
-    vm, record = _run_vm_once(sha)
-    if (vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']) and task.get('codex_develop'):
-        checks_log = HOME / 'agent-ci' / 'runs' / str(record.get('id', '')) / 'checks.log'
-        tail_err = ''
-        if checks_log.exists():
-            lines = checks_log.read_text(encoding='utf-8', errors='replace').splitlines()
-            tail_err = '\n'.join(lines[-40:])[-2400:]
-        vm_finding = (
-            f'隔离 CPU VM 检查失败（vm={record.get("id")}, exit_code={record.get("exit_code")}）。'
-            '请根据以下 checks.log 尾部报错最小化修复并确保 python3 scripts/check.py 与 python3 scripts/summarize.py --check 全绿：\n'
-            + (tail_err or '未找到 checks.log，请核对隔离 CPU VM 环境依赖与单测。')
-        )
-        with db:
-            db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
-                       (identity, tasks.now(), 'running', f'隔离 VM 失败 ({record.get("id")})，自动交回 Codex 定向修复 1 轮。'))
-        sha_fixed, summary_fixed, extra_fixed = prepare(db, task, root, folder, sha, resultfile, review_findings=[vm_finding])
-        if sha_fixed:
+    lane_info, skip_vm_for_fast = _classify_candidate_lane(sha)
+    if skip_vm_for_fast:
+        record = {'id': 'fast-lane-skipped', 'exit_code': 0, 'disk_and_keys_removed': True}
+    else:
+        vm, record = _run_vm_once(sha)
+        max_vm_repairs = hub_config.vm_repair_rounds(repo) if task.get('codex_develop') else 0
+        for vm_round in range(1, max_vm_repairs + 1):
+            if not (vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']):
+                break
+            checks_log = HOME / 'agent-ci' / 'runs' / str(record.get('id', '')) / 'checks.log'
+            tail_err = ''
+            if checks_log.exists():
+                lines = checks_log.read_text(encoding='utf-8', errors='replace').splitlines()
+                tail_err = '\n'.join(lines[-40:])[-2400:]
+            premise_note = (
+                '\n【第 2 轮前提证伪】上一轮 VM 定向修补仍未通过，请先显式证伪上一轮隐含假设再修复根因。'
+                if vm_round >= 2 else ''
+            )
+            vm_finding = (
+                f'隔离 CPU VM 检查失败（第 {vm_round}/{max_vm_repairs} 轮定向修复，vm={record.get("id")}, exit_code={record.get("exit_code")}）。'
+                '请根据以下 checks.log 尾部报错最小化修复并确保仓库检查命令全绿：' + premise_note + '\n'
+                + (tail_err or '未找到 checks.log，请核对隔离 CPU VM 环境依赖与单测。')
+            )
+            with db:
+                db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                           (identity, tasks.now(), 'running', f'隔离 VM 失败 ({record.get("id")})，自动交回 Codex 定向修复第 {vm_round}/{max_vm_repairs} 轮。'))
+            repair_task = {**task, 'attempts': int(task.get('attempts') or 0) + vm_round - 1}
+            sha_fixed, summary_fixed, extra_fixed = prepare(db, repair_task, root, folder, sha, resultfile, review_findings=[vm_finding])
+            if not sha_fixed:
+                break
             sha, summary, extra = sha_fixed, summary_fixed, extra_fixed
             temporary=checkpoint.with_suffix('.next')
             temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
             temporary.replace(checkpoint)
             if not should_skip_pre_pr_review(repo, skip_review):
+                (root / 'codex-review.json').unlink(missing_ok=True)
                 review_candidate(task, root, folder, sha)
+            lane_info, _ = _classify_candidate_lane(sha)
             vm, record = _run_vm_once(sha)
-    if vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']:
-        raise RuntimeError('Candidate VM checks failed. See vm-result.json and guest logs before retrying.')
+        if vm.returncode or record['exit_code'] or not record['disk_and_keys_removed']:
+            raise RuntimeError('Candidate VM checks failed. See vm-result.json and guest logs before retrying.')
     telemetry.step(task,'draft')
     # A previous interrupted publication is read back, never overwritten.
     if (command(GIT+['remote','get-url','origin'],folder)!=origin
             or command(GIT+['remote','get-url','--push','origin'],folder)!=origin):
         raise RuntimeError('Model changed remote configuration')
-    remote=command(GIT+['ls-remote','origin','refs/heads/'+branch],folder)
-    if remote and remote.split()[0]!=sha:
-        raise RuntimeError('Remote task branch already differs. Inspect before retrying.')
-    if not remote:push_branch(folder,branch)
-    query='pulls?state=all&head='+repo.split('/')[0]+':'+branch+'&base=main'
-    prs=api(query, repo)
-    delivery_labels=hub_config.auto_deliver_labels(repo)
-    if prs:
-        pr=prs[0]
-    else:
-        body=root/'pr-body.md'
-        clean_summary = summary.replace(str(folder) + '/', '').replace(str(folder), '.')
-        review_note=('隔离 CPU VM 检查通过，已自动挂载 '+' + '.join(delivery_labels)+' 进入交付闭环。'
-                     if delivery_labels else 'Codex 独立审查通过。CPU VM 检查通过。')
-        body.write_text(task['goal']+'\n\n验收标准\n'+task['acceptance']+'\n\n执行报告\n'+clean_summary+'\n\n'+review_note, encoding='utf-8')
-        pr=create_draft(repo,branch,task['title'],body,query)
+    extra['delivery_lane'] = lane_info['lane']
+    delivery_labels = lane_info['labels']
+    safe_repo = re.sub(r'[^A-Za-z0-9._-]+', '__', repo.strip('/')) or 'default'
+    with hub_config.file_lock(tasks.ROOT/'locks'/f'publish-{safe_repo}.lock', blocking=True):
+        remote=command(GIT+['ls-remote','origin','refs/heads/'+branch],folder)
+        if remote and remote.split()[0]!=sha:
+            raise RuntimeError('Remote task branch already differs. Inspect before retrying.')
+        if not remote:push_branch(folder,branch)
+        query='pulls?state=all&head='+repo.split('/')[0]+':'+branch+'&base=main'
+        prs=api(query, repo)
+        if prs:
+            pr=prs[0]
+        else:
+            body=root/'pr-body.md'
+            clean_summary = summary.replace(str(folder) + '/', '').replace(str(folder), '.')
+            lane_note = f'交付车道：{lane_info["lane"]}（{"; ".join(lane_info["reasons"])}）'
+            if skip_vm_for_fast:
+                review_note = '快车道已跳过隔离 VM，由 CI 与交付门禁复验（标签：' + ' + '.join(delivery_labels) + '）。'
+            else:
+                review_note=('隔离 CPU VM 检查通过，已自动挂载 '+' + '.join(delivery_labels)+' 进入交付闭环。'
+                             if delivery_labels else 'Codex 独立审查通过。CPU VM 检查通过。')
+            body.write_text(task['goal']+'\n\n验收标准\n'+task['acceptance']+'\n\n执行报告\n'+clean_summary+'\n\n'+lane_note+'\n'+review_note, encoding='utf-8')
+            pr=create_draft(repo,branch,task['title'],body,query,labels_override=delivery_labels)
     if pr['head']['sha']!=sha or (pr['head']['repo'] or {}).get('full_name')!=repo or pr['base']['ref']!='main' or (pr['state']!='open' and not pr.get('merged_at')):
         raise RuntimeError('现有 PR 的提交或状态已变化，请核对交付记录。')
     plan_impact = tasks.parse_plan_impact(summary)
@@ -876,16 +929,127 @@ def execute(db, task):
             f"请运行 `python3 tasks.py replan-brief {identity}` 触发双模型 Delta Re-plan。 "
             + next_step
         )
+    completed_msg = (
+        '快车道已跳过隔离 VM，PR 已提交'
+        if skip_vm_for_fast
+        else '代码与隔离 CPU 检查完成，PR 已提交'
+    )
     return 'review',{'pr':pr['html_url'],'head':sha,'vm':record['id'],'report':str(resultfile),
-                     'completed':'代码与隔离 CPU 检查完成，PR 已提交',
+                     'completed':completed_msg,
                      'next':next_step,**extra}
 
-def main(*, develop_only=False):
-    with closing(tasks.connect()) as db, (tasks.ROOT/'worker.lock').open('a+b') as lock:
-        try:hub_config.acquire_lock(lock, blocking=False)
+def pid_alive(pid: int) -> bool:
+    """Cross-platform process liveness check (ctypes OpenProcess on Windows, signal 0 on POSIX)."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return exit_code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def acquire_worker_slot(root: Path, max_slots: int = 1):
+    """Acquire an exclusive lock for a free worker slot (single worker.lock when max_slots==1, slot pool when >1)."""
+    slots = max(1, int(max_slots or 1))
+    if slots == 1:
+        fp = (root / 'worker.lock').open('a+b')
+        try:
+            hub_config.acquire_lock(fp, blocking=False)
+            return 0, fp
         except BlockingIOError:
-            print('任务领取器已在运行。');return
-        run_queue(db, develop_only=develop_only)
+            fp.close()
+            return None
+    locks_dir = root / 'locks'
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    for slot_idx in range(slots):
+        lock_path = locks_dir / f'worker-slot-{slot_idx}.lock'
+        fp = lock_path.open('a+b')
+        try:
+            hub_config.acquire_lock(fp, blocking=False)
+        except BlockingIOError:
+            fp.close()
+            continue
+        try:
+            (locks_dir / f'worker-slot-{slot_idx}.pid').write_text(f'{os.getpid()}\n', encoding='utf-8')
+        except OSError:
+            pass
+        return slot_idx, fp
+    return None
+
+
+def recover_orphaned_running(db, *, develop_only: bool = False, max_slots: int = 1, separate_plan_lane: bool = False) -> list[str]:
+    """Requeue orphaned running tasks without disturbing live parallel worker slots or plan_worker."""
+    recovered_ids: list[str] = []
+    only_develop = bool(develop_only or separate_plan_lane)
+    rows = db.execute(
+        "SELECT id FROM tasks WHERE state='running' AND kind!='experiment' AND (?=0 OR kind='develop')",
+        (1 if only_develop else 0,),
+    ).fetchall()
+    for row in rows:
+        task = db.execute('SELECT * FROM tasks WHERE id=?', (row['id'],)).fetchone()
+        if not task:
+            continue
+        if max_slots > 1:
+            try:
+                res = json.loads(task['result'] or '{}')
+            except json.JSONDecodeError:
+                res = {}
+            wpid = res.get('worker_pid')
+            if isinstance(wpid, int) and wpid != os.getpid() and pid_alive(wpid):
+                continue
+        if tasks.requeue(db, task['id'], 'interrupted', receipt_triage.FAILURES['interrupted']):
+            _safe_print('中断的任务已自动排回队列：' + task['id'])
+            recovered_ids.append(task['id'])
+            continue
+        diagnosis = receipt_triage.diagnose('interrupted', task_id=task['id'])
+        hand_off_failure(db, task, 'interrupted', diagnosis)
+        recovered_ids.append(task['id'])
+    return recovered_ids
+
+
+def main(*, develop_only=False):
+    max_slots = hub_config.max_parallel_workers()
+    acquired = acquire_worker_slot(tasks.ROOT, max_slots)
+    if acquired is None:
+        print('任务领取器已在运行。')
+        return
+    slot_idx, lock = acquired
+    try:
+        with closing(tasks.connect()) as db:
+            run_queue(db, develop_only=develop_only, max_slots=max_slots, slot_idx=slot_idx)
+    finally:
+        hub_config.release_lock(lock)
+        lock.close()
 
 
 def arbitrate_review_with_gemini(task, head, finding_text):
@@ -929,18 +1093,9 @@ def arbitrate_review_with_gemini(task, head, finding_text):
     return {'verdict': verdict, 'reason': reason}
 
 
-def run_queue(db, *, develop_only=False):
-    # This process holds worker.lock, so a running task here was orphaned by a killed worker.
-    # It is requeued with a backoff and an audit entry (execute() re-verifies the saved candidate or
-    # the in-scope dirty worktree before any resumed work); once the budget is spent, the owner decides.
-    for row in db.execute("SELECT id FROM tasks WHERE state='running' AND kind!='experiment' AND (?=0 OR kind='develop')",
-                          (develop_only,)).fetchall():
-        task=db.execute('SELECT * FROM tasks WHERE id=?',(row['id'],)).fetchone()
-        if tasks.requeue(db,task['id'],'interrupted',receipt_triage.FAILURES['interrupted']):
-            print('中断的任务已自动排回队列：'+task['id'])
-            continue
-        diagnosis=receipt_triage.diagnose('interrupted',task_id=task['id'])
-        hand_off_failure(db,task,'interrupted',diagnosis)
+def run_queue(db, *, develop_only=False, max_slots=1, slot_idx=0):
+    sep_plan = hub_config.separate_plan_lane()
+    recover_orphaned_running(db, develop_only=develop_only, max_slots=max_slots, separate_plan_lane=sep_plan)
     context_path=os.environ.get('AGENT_AUTOLOOP_CONTEXT')
     if context_path:
         context=json.loads(Path(context_path).read_text(encoding='utf-8'))
@@ -1042,7 +1197,15 @@ def run_queue(db, *, develop_only=False):
                     if not changed:continue
                     db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',(identity,tasks.now(),state,'Owner card '+str(answer['card'])))
                 tasks.write_handoff(db,identity)
-    task=tasks.claim(db, kind='develop' if develop_only else None)
+    claim_kind = 'develop' if (develop_only or sep_plan) else None
+    task=tasks.claim(
+        db,
+        kind=claim_kind,
+        max_running=max_slots,
+        separate_plan_lane=sep_plan,
+        worker_pid=os.getpid() if max_slots > 1 else None,
+        worker_slot=slot_idx if max_slots > 1 else None,
+    )
     if not task:
         print('没有可领取的任务。');return
     if develop_only:

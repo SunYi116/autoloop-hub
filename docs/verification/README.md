@@ -6,6 +6,7 @@
 - [task-queue-and-worker.md](task-queue-and-worker.md) — 任务台账（`tasks.py`）、单消费者开发/规划执行器（`worker.py` / `plan_worker.py`）与 GPU 车道（`gpu_worker.py`）
 - [delivery-and-autofix.md](delivery-and-autofix.md) — PR 交付守门（`delivery-autofix.ts`）、自动修复（`autofix.py`）与多仓审查轮询（`reviews.py`）
 - [cron-guards-and-deploy.md](cron-guards-and-deploy.md) — 零 Token 定时守卫、三级自愈看门狗、审查退回挖矿与金丝雀热更新（`cron_*.py`、`ruminate_reviews.py`、`safe_deploy_hub.py`）
+- [dashboard-ui.md](dashboard-ui.md) — 三机拓扑看板隔离 Mock 靶场（`scripts/mock_dashboard_server.py`）与 Bombadil 探索性压测（`monitor.bombadil.ts`）
 
 ## 硬性验收铁律（防伪覆盖）
 1. **统一基线**：任何改动提交前必须全绿通过 `python3 scripts/sanitize_check.py` 与对应模块 `unittest`。

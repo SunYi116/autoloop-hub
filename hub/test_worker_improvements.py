@@ -190,5 +190,8 @@ class TestWorkerImprovements(unittest.TestCase):
         delivery_src = (ROOT / "hub" / "delivery-autofix.ts").read_text(encoding="utf-8")
         self.assertIn("[未实跑推断]", delivery_src)
 
+
+from test_autonomous_loop import TestAutonomousFactoryV2  # noqa: E402, F401
+
 if __name__ == "__main__":
     unittest.main()
