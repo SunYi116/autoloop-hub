@@ -199,6 +199,26 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             self.assertIn("sci-fi games", fr["context_md"])
             self.assertGreaterEqual(len(fr["files_loaded"]), 2)
 
+            # Path traversal & Windows-illegal session_id regression guard in run_harvest_triage
+            mal_hdir = Path(td) / "mal_harvest"
+            mal_hdir.mkdir()
+            (mal_hdir / "2027-01-02-web.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"session_id": "a/../../escape", "source": "web-export", "turns": [{"role": "user", "text": "记住我以后喜欢极简风"}]}),
+                    json.dumps({"session_id": "urn:uuid:1234/5678", "source": "web-export", "turns": [{"role": "user", "text": "已完成课程报告终稿.docx"}]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            mal_res = self_profile.run_harvest_triage(mal_hdir, bdir)
+            self.assertEqual(len(mal_res["written"]), 2)
+            for rel in mal_res["written"]:
+                self.assertNotIn("..", rel)
+                self.assertNotIn(":", rel)
+                self.assertTrue(rel.startswith("inbox-candidates/") or rel.startswith("portfolio/"))
+                target_file = (bdir / rel).resolve()
+                self.assertTrue(target_file.is_file())
+                self.assertIn(target_file.parent, ((bdir / "inbox-candidates").resolve(), (bdir / "portfolio").resolve()))
+
             # 4-way Section 3.0 triage: traceback -> bug_fix (never memory), deliverable -> portfolio, pref -> candidate, trivia -> discard
             self.assertEqual(
                 self_profile.triage_harvest_record({"turns": [{"role": "user", "text": 'Traceback (most recent call last): File "/tmp/hub/worker.py", line 10'}]})["route"],
