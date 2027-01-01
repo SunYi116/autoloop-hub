@@ -62,6 +62,16 @@
     "max_body_bytes": 65536,
     "max_per_minute": 30
   },
+  "repo_sync": {
+    "enabled": false,
+    "include_private": true,
+    "include_forks": false,
+    "include_archived": false,
+    "exclude_repos": [],
+    "default_tier": "proposal_only",
+    "auto_deliver_labels": false,
+    "inventory_path": "state/repos-inventory.json"
+  },
   "experiment_runners": {},
   "selfheal_repo": "",
   "codex_provider": {

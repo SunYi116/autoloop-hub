@@ -250,6 +250,10 @@ def build_mise(
         "recent_done": recent_done,
         "recent_blocked": recent_blocked,
         "open_prs": list(open_prs or [])[:12],
+        "managed_repos": {
+            "total": len(enabled_repos),
+            "repos": sorted(enabled_repos)[:30],
+        },
         "watchdog_alerts": _recent_watchdog_alerts(root),
         "decisions": decisions,
     }
