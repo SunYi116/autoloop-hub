@@ -223,6 +223,45 @@ def archive_processed_candidates(root: Path, filenames: list[str]) -> int:
     return moved
 
 
+def run_weekly_neat_freak_funnel(
+    root: Path,
+    *,
+    min_candidates: int = 1,
+    executor=None,
+) -> dict:
+    """Execute Stage-2 weekly `neat-freak` editing via Gemini/Codex and save confirmation proposal."""
+    import harvest_collector  # noqa: E402
+    import self_profile  # noqa: E402
+
+    root = Path(root)
+    batch = build_neat_distill_batch(root, min_candidates=min_candidates)
+    if not batch.get("ready"):
+        return {"ok": True, "status": "noop", "count": int(batch.get("count") or 0)}
+
+    if executor is not None:
+        raw_out = str(executor(batch["prompt"]) or "").strip()
+    else:
+        raw_out = self_profile._invoke_coach_model("gemini", batch["prompt"])
+    clean_out = harvest_collector.sanitize_private_text(raw_out).strip()[:3200]
+    if not clean_out:
+        return {"ok": False, "status": "empty_model_output", "count": batch["count"], "batch_digest": batch["batch_digest"]}
+
+    prop_path = root / "state" / "latest_memory_funnel_proposal.md"
+    header = (
+        f"# Weekly Neat-Freak Memory Proposal (`{batch['batch_digest']}`)\n"
+        f"- Candidates: `{batch['count']}` | Files: `{', '.join(c['file'] for c in batch['candidates'][:10])}`\n\n"
+    )
+    harvest_collector.write_private_text(prop_path, header + clean_out + "\n")
+    return {
+        "ok": True,
+        "status": "proposed",
+        "count": batch["count"],
+        "batch_digest": batch["batch_digest"],
+        "proposal_path": str(prop_path),
+        "proposal_md": clean_out,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Two-stage personal memory funnel (portfolio index + correction candidates).")
     ap.add_argument("--root", default=str(ROOT))
@@ -242,15 +281,23 @@ def main(argv: list[str] | None = None) -> int:
     p_batch = sub.add_parser("distill-batch", help="Build weekly neat-freak distillation batch JSON")
     p_batch.add_argument("--min", type=int, default=1, dest="min_cands")
 
+    p_weekly = sub.add_parser("run-weekly", help="Execute Stage-2 weekly neat-freak synthesis via Gemini/Codex")
+    p_weekly.add_argument("--min", type=int, default=1, dest="min_cands")
+
     args = ap.parse_args(argv)
     target_root = Path(args.root).expanduser().resolve()
     if args.cmd == "portfolio":
         res = record_portfolio_artifact(target_root, args.title, domain=args.domain, artifact_ref=args.ref, summary_lines=args.summary)
     elif args.cmd == "candidate":
         res = capture_correction_candidate(target_root, args.domain, args.feedback, source_context=args.context)
+    elif args.cmd == "run-weekly":
+        res = run_weekly_neat_freak_funnel(target_root, min_candidates=args.min_cands)
     else:
         res = build_neat_distill_batch(target_root, min_candidates=args.min_cands)
-    print(json.dumps(res, ensure_ascii=False, indent=2))
+    try:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    except UnicodeEncodeError:
+        print(json.dumps(res, ensure_ascii=True, indent=2))
     return 0
 
 

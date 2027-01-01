@@ -488,6 +488,122 @@ def _append_timeline_entries(brain_dir: Path, entries: list[str], *, today: date
     return tl_path
 
 
+HEALTH_SUMMARY_START = "<!-- health-summary:start -->"
+HEALTH_SUMMARY_END = "<!-- health-summary:end -->"
+
+
+def update_health_summary_in_now(brain_dir: Path, date_str: str, summary_line: str) -> dict:
+    """Idempotently refresh a single 1-line Apple Health summary inside `brain/self/now.md`."""
+    bdir = harvest_collector.mkdir_private(Path(brain_dir))
+    ensure_self_scaffold(bdir)
+    now_path = bdir / "self" / "now.md"
+    clean_sum = " ".join(harvest_collector.sanitize_private_text(summary_line).split()).strip()[:200]
+    clean_date = str(date_str or "").strip()
+    if not clean_sum:
+        return {"ok": False, "updated": False, "reason": "empty_summary"}
+
+    block = f"{HEALTH_SUMMARY_START}\n- 近期健康/精力摘要（`{clean_date}`）：{clean_sum}\n{HEALTH_SUMMARY_END}"
+    raw = now_path.read_text(encoding="utf-8", errors="replace") if now_path.is_file() else "# Now\n"
+    pattern = re.compile(
+        re.escape(HEALTH_SUMMARY_START) + r".*?" + re.escape(HEALTH_SUMMARY_END),
+        re.S,
+    )
+    if pattern.search(raw):
+        new_raw = pattern.sub(block, raw, count=1)
+    else:
+        lines = raw.splitlines()
+        insert_at = 1 if lines and lines[0].startswith("#") else 0
+        new_lines = lines[:insert_at] + ["", block, ""] + lines[insert_at:]
+        new_raw = "\n".join(new_lines)
+    new_raw = new_raw.rstrip() + "\n"
+    if new_raw == raw:
+        return {"ok": True, "updated": False, "file": "self/now.md"}
+    harvest_collector.write_private_text(now_path, new_raw)
+    return {"ok": True, "updated": True, "file": "self/now.md", "summary": clean_sum}
+
+
+def _invoke_coach_model(recommended_model: str, prompt: str) -> str:
+    """Invoke Codex (daily) or Gemini with Codex fallback (weekly/quarterly) for Mirror Coach."""
+    import shutil
+    import subprocess
+    import hub_config  # noqa: E402
+
+    def _run_agy() -> str:
+        bin_path = shutil.which("agy-ask") or str(Path.home() / ".local" / "bin" / "agy-ask")
+        if not Path(bin_path).exists() and not shutil.which("agy-ask"):
+            return ""
+        proc = subprocess.run(
+            [bin_path, "--review", prompt],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120, check=False, **hub_config.subprocess_kwargs(),
+        )
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+    def _run_codex() -> str:
+        bin_path = shutil.which("codex-worker") or str(Path.home() / ".local" / "bin" / "codex-worker")
+        if not Path(bin_path).exists() and not shutil.which("codex-worker"):
+            return ""
+        proc = subprocess.run(
+            [bin_path, "--mode", "review", prompt],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=150, check=False, **hub_config.subprocess_kwargs(),
+        )
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+    if recommended_model == "gemini":
+        out = _run_agy() or _run_codex()
+    else:
+        out = _run_codex() or _run_agy()
+    return harvest_collector.sanitize_private_text(out).strip()[:2400]
+
+
+def run_mirror_coach(
+    brain_dir: Path,
+    harvest_dir: Path,
+    state_dir: Path,
+    *,
+    cadence: str = "daily",
+    max_items: int = 6,
+    executor=None,
+) -> dict:
+    """Execute Section 3.4 Mirror Coach (0 anchors -> zero-LLM skip; real anchors -> Codex/Gemini -> state file)."""
+    bdir = Path(brain_dir)
+    hdir = Path(harvest_dir)
+    sdir = harvest_collector.mkdir_private(Path(state_dir))
+    anchors = harvest_collector.extract_high_friction_anchors(hdir, max_items=max_items)
+    brief = build_mirror_coach_brief(bdir, anchors, cadence=cadence)
+    out_path = sdir / f"latest_mirror_coach_{brief['cadence']}.md"
+
+    if brief.get("skip"):
+        output_md = str(brief.get("output_md") or "今日无特别建议。")
+        harvest_collector.write_private_text(out_path, output_md + "\n")
+        return {
+            "ok": True,
+            "cadence": brief["cadence"],
+            "skipped_llm": True,
+            "anchor_count": 0,
+            "model": brief["recommended_model"],
+            "output_path": str(out_path),
+            "output_md": output_md,
+        }
+
+    exec_fn = executor or _invoke_coach_model
+    raw_out = str(exec_fn(brief["recommended_model"], brief["prompt"]) or "").strip()
+    clean_out = harvest_collector.sanitize_private_text(raw_out).strip()[:2400]
+    if not clean_out:
+        clean_out = "今日无特别建议。" if brief["cadence"] == "daily" else "本周期无显著高摩擦锚点，保持当前节奏即可。"
+    harvest_collector.write_private_text(out_path, clean_out + "\n")
+    return {
+        "ok": True,
+        "cadence": brief["cadence"],
+        "skipped_llm": False,
+        "anchor_count": len(anchors),
+        "model": brief["recommended_model"],
+        "output_path": str(out_path),
+        "output_md": clean_out,
+    }
+
+
 def _split_auto_section(text: str) -> tuple[str, list[str], str]:
     lines = text.splitlines()
     idx = None
@@ -722,10 +838,12 @@ def main(argv: list[str] | None = None) -> int:
     p_tri = sub.add_parser("triage", help="Run 4-way Section 3.0 triage on harvest JSONL buffers")
     p_tri.add_argument("--harvest-dir", required=True, help="Private harvest directory")
     p_tri.add_argument("--state", default="", help="Optional triage state JSON path")
-    p_coach = sub.add_parser("coach", help="Extract high-friction anchors and build Mirror Coach brief")
+    p_coach = sub.add_parser("coach", help="Extract high-friction anchors and build or execute Mirror Coach brief")
     p_coach.add_argument("--harvest-dir", required=True, help="Private harvest directory")
     p_coach.add_argument("--cadence", default="daily", choices=("daily", "weekly", "quarterly"))
     p_coach.add_argument("--max-items", type=int, default=6)
+    p_coach.add_argument("--execute", action="store_true", help="Invoke Codex/Gemini and persist latest_mirror_coach_<cadence>.md")
+    p_coach.add_argument("--state-dir", default="", help="State output dir for --execute (default: <brain-dir>/../state)")
 
     args = ap.parse_args(argv)
     bdir = Path(args.brain_dir).expanduser().resolve()
@@ -763,10 +881,13 @@ def main(argv: list[str] | None = None) -> int:
         spath = Path(args.state).expanduser().resolve() if args.state else (bdir / ".triage_state.json")
         res = run_harvest_triage(Path(args.harvest_dir).expanduser().resolve(), bdir, state_path=spath)
     else:
-        anchors = harvest_collector.extract_high_friction_anchors(
-            Path(args.harvest_dir).expanduser().resolve(), max_items=args.max_items
-        )
-        res = build_mirror_coach_brief(bdir, anchors, cadence=args.cadence)
+        hdir = Path(args.harvest_dir).expanduser().resolve()
+        if args.execute:
+            sdir = Path(args.state_dir).expanduser().resolve() if args.state_dir else (bdir.parent / "state")
+            res = run_mirror_coach(bdir, hdir, sdir, cadence=args.cadence, max_items=args.max_items)
+        else:
+            anchors = harvest_collector.extract_high_friction_anchors(hdir, max_items=args.max_items)
+            res = build_mirror_coach_brief(bdir, anchors, cadence=args.cadence)
     try:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     except UnicodeEncodeError:
