@@ -4,8 +4,8 @@
 
 ## 模块索引
 - [task-queue-and-worker.md](task-queue-and-worker.md) — 任务台账（`tasks.py`）、并发开发/独立规划/日常车道执行器（`worker.py` / `plan_worker.py` / `routine_worker.py` / `gpu_worker.py`）、DeepSeek 排班主管与飞书对话（`scheduler_worker.py` / `ops_inbox.py` / `feishu_ops_chat.py`）及反思脑库（`reflect_worker.py` / `brain_index.py` / `brain_sync.py` / `memory_funnel.py`）
-- [delivery-and-autofix.md](delivery-and-autofix.md) — PR 交付守门与快慢车道分流（`delivery-autofix.ts` / `delivery-entry.py` / `lane_policy.py`）、自动修复（`autofix.py`）与多仓审查/透传（`reviews.py` / `collab/remote_ask.py`）
-- [cron-guards-and-deploy.md](cron-guards-and-deploy.md) — 零 Token 定时守卫、全日志/TS 三级自愈看门狗、审查退回挖矿与金丝雀热更新（`cron_*.py`、`ruminate_reviews.py`、`safe_deploy_hub.py`）
+- [delivery-and-autofix.md](delivery-and-autofix.md) — PR 交付守门与快慢车道分流（`delivery-autofix.ts` 的 `isFastLaneFilesSafe()` / `delivery-entry.py` 与 `worker.py` 侧 `lane_policy.py`）、自动修复（`autofix.py`）与多仓审查/透传（`reviews.py` / `collab/remote_ask.py`）
+- [cron-guards-and-deploy.md](cron-guards-and-deploy.md) — 零 Token 定时守卫、`SELFHEAL_LOG_GLOBS`/TS 三级自愈看门狗、审查退回挖矿与金丝雀热更新（`cron_*.py`、`ruminate_reviews.py`、`safe_deploy_hub.py`）
 - [dashboard-ui.md](dashboard-ui.md) — 三机拓扑看板隔离 Mock 靶场（`scripts/mock_dashboard_server.py`）与 Bombadil 探索性压测（`monitor.bombadil.ts`）
 
 ## 硬性验收铁律（防伪覆盖）

@@ -1,7 +1,7 @@
 # Cron Guards, Review Rumination & Canary Deploy
 
 ## Sub-features
-- 三级自愈看门狗与合入后验证（`hub/cron_watchdog.py`、`hub/post_merge_verify.py`：全量中台 cron/worker 日志、`tasks.error` 与 `delivery-autofix.ts` Node/TS 异常堆栈扫描 + 24h 去重自动建修复 PR）
+- 三级自愈看门狗与合入后验证（`hub/cron_watchdog.py`、`hub/post_merge_verify.py`：扫描 `SELFHEAL_LOG_GLOBS` 白名单日志、blocked 任务的 `tasks.error` 与 `delivery-autofix.ts` Node/TS 异常堆栈 + 24h 去重自动建修复 PR）
 - 批量摘要与实验归档守卫（`hub/cron_pr_batch_claude_digest.py`、`hub/cron_experiment_archive_guard.py`）
 - 记忆失效路径预筛与审查退回挖矿（`hub/cron_neat_freak_check.py`、`hub/ruminate_reviews.py`）
 - 5 点金丝雀安全热更新与一键回滚（`scripts/safe_deploy_hub.py`）
@@ -17,7 +17,7 @@ python3 hub/cron_neat_freak_check.py --audit-memory --json
 python3 hub/ruminate_reviews.py --days 30 --json
 python3 scripts/sanitize_check.py
 ```
-- 必须确认的副作用：记忆审计在 `< 3` 条可操作漂移时早退不误报、遇到 0 字节/损坏文件立即告警；`cron_watchdog.py` 能从全量中台日志/`tasks.error`/TS 堆栈提炼指纹建修复单且严格脱敏；`ruminate_reviews.py` 输出无 IP/本机路径；金丝雀失败时按快照恢复并清理新增文件。
+- 必须确认的副作用：记忆审计在 `< 3` 条可操作漂移时早退不误报、遇到 0 字节/损坏文件立即告警；`cron_watchdog.py` 能从 `SELFHEAL_LOG_GLOBS` 日志/blocked `tasks.error`/TS 堆栈提炼指纹建修复单且严格脱敏（新增 cron 日志名须同步加入 `SELFHEAL_LOG_GLOBS`）；`ruminate_reviews.py` 输出无 IP/本机路径；金丝雀失败时按快照恢复并清理新增文件。
 
 ## Gotchas
 - `safe_deploy_hub.py` 仅将 `hub/`、`scripts/`、`configs/`、`docs/`、`README.md`、`AGENTS.md` 纳入热部署范围；辅助目录（`collab/`、`skills/`、`dashboard/`、`optional/`、`apps/`）在混合提交中会被显式忽略并记录，若整次提交仅改辅助目录则返回 `skipped_non_hub_only`（不改 `deployed_sha.txt`，提示通过 `scripts/setup.py` 同步），而 `.github/`、`ops/` 等高危目录仍严格阻断。

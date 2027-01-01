@@ -22,5 +22,5 @@ python3 scripts/sanitize_check.py
 ## Gotchas
 - `autofix.py` 在模块导入期解析 `sys.argv[1]`，请用 CI 同款 `python3 -m unittest -v hub/test_*.py`（不要裸跑 `unittest discover` 以免把 `discover` 当成 repo 参数）。
 - `tasks.py` 的 `not_before` 拒绝无时区 naive 时间，所有测试时间必须带 UTC offset。
-- `brain_sync.enabled` 与 `routine.enabled`、`feishu_chat.enabled` 默认关闭，且 `feishu_ops_chat.py` 必须配置非空 `owner_open_ids` 才会受理消息。
+- `brain_sync.enabled` 与 `feishu_chat.enabled` 默认关闭（`routine.enabled` 默认开启），且 `feishu_ops_chat.py` 必须配置非空 `owner_open_ids` 才会受理消息。
 - 修改 `worker.py` 的交付/修复 prompt 时，需保持 `build_develop_discipline()` 与 `review_candidate()` 静态举证要求同步。

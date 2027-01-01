@@ -1,12 +1,12 @@
 # PR Delivery, Autofix & Review Ledger
 
 ## Sub-features
-- PR 交付门禁、快慢车道分流与超轮次 Gemini 仲裁（`hub/delivery-autofix.ts`、`hub/delivery-entry.py`、`hub/lane_policy.py`）
+- PR 交付门禁、快慢车道分流与超轮次 Gemini 仲裁（`hub/delivery-autofix.ts` 独立实现 `isFastLaneFilesSafe()`、`hub/delivery-entry.py`；开发 worker 侧由 `hub/lane_policy.py` 判定候选分流）
 - 隔离 checkout 自动修复与守卫测试卡点（`hub/autofix.py`、`build_autofix_discipline`）
 - 多仓 `/autoloop revise` 审查轮询与自定义 Codex provider 透传（`hub/reviews.py`、`collab/codex-worker`、`collab/remote_ask.py`）
 
 ## How to trigger
-- PR 挂载 `deliver` + `autofix` 标签触发 `delivery-autofix.ts`（`lane_policy.py` 判定文档/轻量快车道跳过 VM 并在合并前实时复核变更文件），审查未通过或 VM 失败派发 `delivery.repair` 事件给 `autofix.py`；交互端用 `collab/codex-worker --mode review|debug`。
+- PR 挂载 `deliver` + `autofix` 标签触发 `delivery-autofix.ts`（其内置 `isFastLaneFilesSafe()` 判定快车道跳过 VM 并在合并前实时复核变更文件；`worker.py` 侧由 `lane_policy.py` 同步判定，修改任一侧快车道规则时须两端同步），审查未通过或 VM 失败派发 `delivery.repair` 事件给 `autofix.py`；交互端用 `collab/codex-worker --mode review|debug`。
 
 ## Verification commands & side effects
 ```bash
