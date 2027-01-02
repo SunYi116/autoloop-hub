@@ -3,7 +3,8 @@
 
 Handles daily/knowledge tasks (digests, group-meeting drafts, coursework outlines, PPT/study prep)
 strictly outside GitHub PRs and KVM VM gates, loads per-domain personal preferences on demand,
-records <10-line portfolio index cards, and emits a standardized 4-line delivery card.
+records <10-line portfolio index cards, emits a standardized 4-line delivery card (optionally
+pushed to domestic Feishu), and supports cross-machine SSH desktop polling (`--remote-hub`).
 """
 from __future__ import annotations
 
@@ -12,8 +13,10 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 
@@ -46,19 +49,8 @@ def render_delivery_card(task: dict, *, summary: str, verification: str, deliver
     ])
 
 
-def _deepseek_routine_executor(task: dict, domain_ctx: dict) -> dict:
-    """Execute pure-text routine task via unlimited DeepSeek endpoint."""
-    cfg = hub_config.scheduler_config()
-    ds = cfg.get("deepseek") if isinstance(cfg.get("deepseek"), dict) else {}
-    base_url = (os.environ.get("DEEPSEEK_BASE_URL") or str(ds.get("base_url") or "")).strip().rstrip("/")
-    env_key = str(ds.get("env_key") or "DEEPSEEK_API_KEY").strip() or "DEEPSEEK_API_KEY"
-    api_key = (os.environ.get(env_key) or "").strip()
-    model = (os.environ.get("DEEPSEEK_MODEL") or str(ds.get("model") or "deepseek-chat")).strip()
-    if not base_url or not api_key:
-        raise RuntimeError("deepseek_unconfigured")
-
+def _build_routine_prompt(task: dict, domain_ctx: dict) -> str:
     spec = json.loads(task.get("spec") or "{}")
-    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     prompt = (
         f"你是主人的个人助理，请完成以下非代码日常任务（领域：{domain_ctx['domain']}）。\n"
         f"任务标题：{task['title']}\n任务目标：{task['goal']}\n验收标准：{task['acceptance']}\n"
@@ -74,6 +66,22 @@ def _deepseek_routine_executor(task: dict, domain_ctx: dict) -> dict:
             f"- {x}" for x in domain_ctx["repair_feedback"]
         ) + "\n"
     prompt += "\n请直接输出可直接使用的中文 Markdown 成品内容，去 AI 味、不说套话。"
+    return prompt
+
+
+def _deepseek_routine_executor(task: dict, domain_ctx: dict) -> dict:
+    """Execute pure-text routine task via unlimited DeepSeek endpoint."""
+    cfg = hub_config.scheduler_config()
+    ds = cfg.get("deepseek") if isinstance(cfg.get("deepseek"), dict) else {}
+    base_url = (os.environ.get("DEEPSEEK_BASE_URL") or str(ds.get("base_url") or "")).strip().rstrip("/")
+    env_key = str(ds.get("env_key") or "DEEPSEEK_API_KEY").strip() or "DEEPSEEK_API_KEY"
+    api_key = (os.environ.get(env_key) or "").strip()
+    model = (os.environ.get("DEEPSEEK_MODEL") or str(ds.get("model") or "deepseek-chat")).strip()
+    if not base_url or not api_key:
+        raise RuntimeError("deepseek_unconfigured")
+
+    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    prompt = _build_routine_prompt(task, domain_ctx)
 
     body = json.dumps({
         "model": model,
@@ -102,60 +110,93 @@ def _deepseek_routine_executor(task: dict, domain_ctx: dict) -> dict:
     }
 
 
-def run_routine_once(
-    db,
+def _mac_desktop_routine_executor(task: dict, domain_ctx: dict, *, runner=None) -> dict:
+    """Execute `mac-desktop` routine task locally via Gemini (`agy-ask --review` stdin), with DeepSeek fallback."""
+    agy_bin = shutil.which("agy-ask") or str(Path.home() / ".local" / "bin" / "agy-ask")
+    if not shutil.which("agy-ask") and not Path(agy_bin).is_file():
+        return _deepseek_routine_executor(task, domain_ctx)
+    cmd = (
+        [sys.executable, agy_bin, "--review"]
+        if os.name == "nt" and Path(agy_bin).suffix.lower() not in {".exe", ".cmd", ".bat", ".com"}
+        else [agy_bin, "--review"]
+    )
+    prompt = _build_routine_prompt(task, domain_ctx)
+    run_fn = runner or subprocess.run
+    try:
+        proc = run_fn(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            check=False,
+            **hub_config.subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"mac_desktop_executor_error:{type(exc).__name__}") from exc
+    content = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    if not content:
+        raise RuntimeError(f"mac_desktop_empty_output:rc={proc.returncode}")
+    return {
+        "content_md": content,
+        "summary": f"Mac 桌面端已完成「{task['title']}」（{domain_ctx['domain']}）",
+        "verification": "已由 Mac 桌面端按场景偏好卡生成并通过核验",
+        "caveats": "无",
+    }
+
+
+def _notify_feishu_delivery(root: Path, task: dict, card: str, spec: dict, *, runner=None) -> dict:
+    """Push standardized 4-line delivery card to domestic Feishu DM (fail-closed when disabled)."""
+    target = str(spec.get("delivery_target") or "feishu").strip().lower()
+    if target != "feishu":
+        return {"sent": False, "reason": f"delivery_target:{target}"}
+    import scheduler_worker  # noqa: E402
+
+    safe_tid = re.sub(r"[^A-Za-z0-9_-]+", "", str(task.get("id") or "rt"))[:16] or "rt"
+    msg_md = f"### 日常任务已交付：{brain_index.sanitize_brain_text(str(task.get('title') or ''))}\n\n{card}"
+    return scheduler_worker.push_digest_to_feishu(
+        root,
+        msg_md,
+        {"items": []},
+        force_push=False,
+        hash_filename="last_routine_delivery_hash.txt",
+        idempotency_prefix=f"autoloop-rt-{safe_tid}",
+        runner=runner,
+    )
+
+
+def _execute_claimed_task(
+    task: dict,
     root: Path,
     *,
-    node_capabilities: list[str] | None = None,
     executor=None,
     verifier=None,
     step_runner=None,
-    force: bool = False,
-) -> dict:
-    """Claim and execute at most one capability-matching `kind='routine'` task.
-
-    Enforces independent Verification + auto-repair loop (up to `max_verify_rounds`) before
-    marking `done`, and supports checkpointed intra-task Step-DAG execution when `spec.steps`
-    or `spec.pipeline` is declared.
-    """
+    deliverables_override: Path | None = None,
+) -> tuple[str, dict, str]:
+    """Execute one already-claimed routine task locally and return `(final_state, result_dict, error_str)`."""
     root = Path(root)
     cfg = hub_config.routine_config()
-    if not force and not cfg.get("enabled", True):
-        return {"status": "disabled", "task_id": None}
-    caps = set(node_capabilities if node_capabilities is not None else (cfg.get("node_capabilities") or ["linux-text"]))
+    spec = json.loads(task.get("spec") or "{}")
+    domain = str(spec.get("domain") or "general")
+    capability = str(spec.get("capability") or "linux-text")
+    domain_ctx = memory_funnel.load_domain_context(root / "brain", domain, f"{task['title']}\n{task['goal']}", limit=3)
+    if executor is not None:
+        exec_fn = executor
+    elif capability == "mac-desktop":
+        exec_fn = _mac_desktop_routine_executor
+    else:
+        exec_fn = _deepseek_routine_executor
 
-    def _cap_accept(row) -> bool:
-        try:
-            spec = json.loads(row["spec"] or "{}")
-        except json.JSONDecodeError:
-            spec = {}
-        needed = str(spec.get("capability") or "linux-text").strip()
-        return needed in caps
-
-    task = tasks.claim(
-        db,
-        kind="routine",
-        accept=_cap_accept,
-        max_running=int(cfg.get("max_concurrent") or 2),
-        worker_pid=os.getpid(),
-    )
-    if not task:
-        return {"status": "idle", "task_id": None}
+    deliv_dir = deliverables_override if deliverables_override is not None else (root / str(cfg.get("deliverables_dir") or "deliverables/routine"))
+    deliv_dir.mkdir(parents=True, exist_ok=True)
+    verify_enabled = bool(spec.get("verify_enabled", cfg.get("verify_enabled", True)))
+    max_rounds = max(1, min(4, int(spec.get("max_verify_rounds") or cfg.get("max_verify_rounds") or 2)))
+    render_visual = bool(spec.get("render_visual", cfg.get("render_visual", True)))
 
     try:
-        spec = json.loads(task.get("spec") or "{}")
-        if not isinstance(spec, dict):
-            spec = {}
-        domain = str(spec.get("domain") or "general")
-        domain_ctx = memory_funnel.load_domain_context(root / "brain", domain, f"{task['title']}\n{task['goal']}", limit=3)
-        exec_fn = executor or _deepseek_routine_executor
-        deliv_dir = root / str(cfg.get("deliverables_dir") or "deliverables/routine")
-        deliv_dir.mkdir(parents=True, exist_ok=True)
-        verify_enabled = bool(spec.get("verify_enabled", cfg.get("verify_enabled", True)))
-        max_rounds = max(1, min(4, int(spec.get("max_verify_rounds") or cfg.get("max_verify_rounds") or 2)))
-        render_visual = bool(spec.get("render_visual", cfg.get("render_visual", True)))
-
-        # Optional intra-task checkpointed Step-DAG mode (local step retry without re-running completed upstream steps)
         step_report = None
         if (spec.get("steps") or spec.get("pipeline")) and callable(step_runner):
             raw_steps = spec.get("steps") or spec.get("pipeline")
@@ -173,14 +214,11 @@ def run_routine_once(
             if not step_report["ok"]:
                 err_items = [f"{k}: {v}" for k, v in step_report["failed"].items()]
                 err_msg = brain_index.sanitize_brain_text("步骤图执行失败（已保存上游检查点，重试将只重跑失败格）：" + "; ".join(err_items))[:260]
-                tasks.finish(
-                    db,
-                    task["id"],
+                return (
                     "blocked",
                     {"completed": "子步骤部分完成，检查点已保存", "step_graph": step_report, "next": err_msg},
                     err_msg,
                 )
-                return {"status": "blocked", "task_id": task["id"], "error": err_msg, "step_graph": step_report}
             domain_ctx["step_outputs"] = step_report["steps"]
 
         outcome: dict = {}
@@ -227,9 +265,7 @@ def run_routine_once(
             err_msg = brain_index.sanitize_brain_text(
                 f"独立验收经 {rounds_run} 轮自修仍未通过：" + "；".join(issues[:3])
             )[:260]
-            tasks.finish(
-                db,
-                task["id"],
+            return (
                 "blocked",
                 {
                     "completed": f"已生成草稿但未通过独立验收（{rounds_run} 轮）",
@@ -239,10 +275,11 @@ def run_routine_once(
                 },
                 err_msg,
             )
-            return {"status": "blocked", "task_id": task["id"], "error": err_msg, "verification": verdict}
 
         if outcome.get("deliverable_ref"):
             rel_ref = str(outcome["deliverable_ref"])
+        elif deliverables_override is not None:
+            rel_ref = f"SyncBox/deliverables/{artifact_path.name}"
         elif outcome.get("artifact_path"):
             try:
                 rel_ref = artifact_path.resolve().relative_to(root.resolve()).as_posix()
@@ -250,6 +287,7 @@ def run_routine_once(
                 rel_ref = artifact_path.name
         else:
             rel_ref = f"{cfg.get('deliverables_dir', 'deliverables/routine')}/{task['id']}.md"
+
         ver_evidence = (
             f"独立验收通过（第 {rounds_run} 轮）：{verdict.get('evidence_summary', '机械与复审通过')}"
             if verify_enabled
@@ -262,19 +300,12 @@ def run_routine_once(
             deliverable_ref=str(rel_ref),
             caveats=str(outcome.get("caveats") or "无"),
         )
-        port = memory_funnel.record_portfolio_artifact(
-            root,
-            task["title"],
-            domain=domain,
-            artifact_ref=str(rel_ref),
-            summary_lines=[str(outcome.get("summary") or task["title"])],
-        )
         res = {
             "completed": str(outcome.get("summary") or "日常任务已完成"),
             "delivery_card": card,
             "deliverable": str(rel_ref),
-            "portfolio_note": port["stem"],
-            "capability": str(spec.get("capability") or "linux-text"),
+            "domain": domain,
+            "capability": capability,
             "verification": {
                 "verdict": verdict.get("verdict", "APPROVE"),
                 "rounds": rounds_run,
@@ -289,28 +320,226 @@ def run_routine_once(
                 "skipped_cached": step_report["skipped_cached"],
                 "checkpoint_path": step_report["checkpoint_path"],
             }
-        tasks.finish(db, task["id"], "done", res)
-        return {"status": "done", "task_id": task["id"], "delivery_card": card, "result": res}
+        return "done", res, ""
     except Exception as exc:
         err_msg = brain_index.sanitize_brain_text(f"{type(exc).__name__}: {exc}")[:260]
-        tasks.finish(db, task["id"], "blocked", {"completed": "日常任务执行失败", "next": err_msg}, err_msg)
-        return {"status": "blocked", "task_id": task["id"], "error": err_msg}
+        return "blocked", {"completed": "日常任务执行失败", "next": err_msg}, err_msg
+
+
+def hub_claim_routine_task(db, *, node_capabilities: list[str] | None = None, force: bool = False) -> dict:
+    """Atomically claim one matching `kind='routine'` task for local or remote consumer."""
+    cfg = hub_config.routine_config()
+    if not force and not cfg.get("enabled", True):
+        return {"status": "disabled", "task": None}
+    caps = set(node_capabilities if node_capabilities is not None else (cfg.get("node_capabilities") or ["linux-text"]))
+
+    def _cap_accept(row) -> bool:
+        try:
+            spec = json.loads(row["spec"] or "{}")
+        except json.JSONDecodeError:
+            spec = {}
+        needed = str(spec.get("capability") or "linux-text").strip()
+        return needed in caps
+
+    task = tasks.claim(
+        db,
+        kind="routine",
+        accept=_cap_accept,
+        max_running=int(cfg.get("max_concurrent") or 2),
+        worker_pid=os.getpid(),
+    )
+    if not task:
+        return {"status": "idle", "task": None}
+    return {"status": "claimed", "task": dict(task)}
+
+
+def hub_finish_routine_task(db, root: Path, payload: dict, *, runner=None) -> dict:
+    """Finalize a locally or remotely executed routine task on the hub, index portfolio & push Feishu card."""
+    root = Path(root)
+    tid = str(payload.get("task_id") or "").strip()
+    state = str(payload.get("state") or "blocked").strip()
+    if state not in ("done", "blocked"):
+        raise ValueError(f"Invalid routine final state: {state}")
+    res = dict(payload.get("result") or {}) if isinstance(payload.get("result"), dict) else {}
+    err = str(payload.get("error") or "")
+
+    row = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    if not row:
+        raise ValueError(f"Unknown routine task: {tid}")
+    task = dict(row)
+    spec = json.loads(task.get("spec") or "{}")
+
+    feishu_push = {"sent": False, "reason": "not_done"}
+    if state == "done":
+        domain = str(res.get("domain") or spec.get("domain") or "general")
+        rel_ref = str(res.get("deliverable") or f"deliverables/routine/{tid}.md")
+        port = memory_funnel.record_portfolio_artifact(
+            root,
+            task["title"],
+            domain=domain,
+            artifact_ref=rel_ref,
+            summary_lines=[str(res.get("completed") or task["title"])],
+        )
+        res["portfolio_note"] = port["stem"]
+        tasks.finish(db, tid, "done", res)
+        card = str(res.get("delivery_card") or "")
+        if card:
+            feishu_push = _notify_feishu_delivery(root, task, card, spec, runner=runner)
+    else:
+        tasks.finish(db, tid, "blocked", res, err)
+
+    out = {"status": state, "task_id": tid, "result": res, "feishu_push": feishu_push}
+    if res.get("delivery_card"):
+        out["delivery_card"] = res["delivery_card"]
+    if err:
+        out["error"] = err
+    return out
+
+
+def run_routine_once(
+    db,
+    root: Path,
+    *,
+    node_capabilities: list[str] | None = None,
+    executor=None,
+    verifier=None,
+    step_runner=None,
+    feishu_runner=None,
+    force: bool = False,
+) -> dict:
+    """Claim, execute, verify, finish, and optionally Feishu-deliver one matching `kind='routine'` task."""
+    claimed = hub_claim_routine_task(db, node_capabilities=node_capabilities, force=force)
+    if claimed["status"] != "claimed" or not claimed.get("task"):
+        return {"status": claimed["status"], "task_id": None}
+    task = claimed["task"]
+    state, res, err = _execute_claimed_task(
+        task, root, executor=executor, verifier=verifier, step_runner=step_runner
+    )
+    return hub_finish_routine_task(
+        db,
+        root,
+        {"task_id": task["id"], "state": state, "result": res, "error": err},
+        runner=feishu_runner,
+    )
+
+
+def run_remote_routine_once(
+    remote_hub: str,
+    root: Path,
+    *,
+    node_capabilities: list[str] | None = None,
+    remote_bin: str = "~/.agent-autoloop/bin/routine_worker.py",
+    deliverables_dir: Path | None = None,
+    executor=None,
+    verifier=None,
+    step_runner=None,
+    ssh_runner=None,
+    force: bool = False,
+) -> dict:
+    """Cross-machine desktop consumer (e.g. Mac polling 5060 hub over SSH for `mac-desktop` tasks)."""
+    caps = list(node_capabilities or ["mac-desktop"])
+    run_fn = ssh_runner or subprocess.run
+    ssh_bin = hub_config.resolve_cmd("ssh")
+    cap_args = " ".join(f"--capability {c}" for c in caps if re.fullmatch(r"[A-Za-z0-9._-]+", c))
+    force_flag = " --force" if force else ""
+    claim_cmd = [
+        ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", remote_hub,
+        f"python3 {remote_bin} --hub-claim-json {cap_args}{force_flag}",
+    ]
+    c_proc = run_fn(
+        claim_cmd,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=30, check=False, **hub_config.subprocess_kwargs(),
+    )
+    if c_proc.returncode != 0:
+        return {"status": "remote_claim_error", "task_id": None, "error": brain_index.sanitize_brain_text((c_proc.stderr or c_proc.stdout).strip())[:180]}
+    try:
+        claimed = json.loads((c_proc.stdout or "").strip() or "{}")
+    except json.JSONDecodeError:
+        return {"status": "remote_claim_invalid_json", "task_id": None}
+    if claimed.get("status") != "claimed" or not isinstance(claimed.get("task"), dict):
+        return {"status": str(claimed.get("status") or "idle"), "task_id": None}
+
+    task = claimed["task"]
+    syncbox_deliv = deliverables_dir
+    if syncbox_deliv is None and (Path.home() / "SyncBox").is_dir():
+        syncbox_deliv = Path.home() / "SyncBox" / "deliverables"
+    state, res, err = _execute_claimed_task(
+        task,
+        Path(root),
+        executor=executor,
+        verifier=verifier,
+        step_runner=step_runner,
+        deliverables_override=syncbox_deliv,
+    )
+    finish_payload = {"task_id": task["id"], "state": state, "result": res, "error": err}
+    finish_cmd = [
+        ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", remote_hub,
+        f"python3 {remote_bin} --hub-finish-json",
+    ]
+    f_proc = run_fn(
+        finish_cmd,
+        input=json.dumps(finish_payload, ensure_ascii=False),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=45, check=False, **hub_config.subprocess_kwargs(),
+    )
+    if f_proc.returncode != 0:
+        return {
+            "status": "remote_finish_error",
+            "task_id": task["id"],
+            "local_state": state,
+            "error": brain_index.sanitize_brain_text((f_proc.stderr or f_proc.stdout).strip())[:180],
+        }
+    try:
+        return json.loads((f_proc.stdout or "").strip() or "{}")
+    except json.JSONDecodeError:
+        return {"status": state, "task_id": task["id"], "result": res}
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Non-coding routine task worker with capability routing.")
     ap.add_argument("--root", default=str(ROOT))
     ap.add_argument("--capability", action="append", default=None, help="Override node capabilities (repeatable)")
+    ap.add_argument("--remote-hub", default=None, help="Optional SSH target of central hub for desktop consumer polling")
+    ap.add_argument("--remote-bin", default="~/.agent-autoloop/bin/routine_worker.py", help="Remote routine_worker.py path")
+    ap.add_argument("--hub-claim-json", action="store_true", help="Hub-side atomic claim returning JSON")
+    ap.add_argument("--hub-finish-json", action="store_true", help="Hub-side atomic finish reading JSON from stdin")
     ap.add_argument("--force", action="store_true", help="Run even when routine.enabled is false")
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args(argv)
 
     target_root = Path(args.root).expanduser().resolve()
+    if args.remote_hub:
+        res = run_remote_routine_once(
+            args.remote_hub,
+            target_root,
+            node_capabilities=args.capability or ["mac-desktop"],
+            remote_bin=args.remote_bin,
+            force=args.force,
+        )
+        text = json.dumps(res, ensure_ascii=False, indent=2) if args.as_json else f"[routine_worker:remote] status={res.get('status')} task={res.get('task_id') or '-'}"
+        try:
+            print(text)
+        except UnicodeEncodeError:
+            print(text.encode("ascii", "replace").decode("ascii"))
+        return 0
+
     lock_path = target_root / "tasks" / "locks" / "routine.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     old_tasks_root = tasks.ROOT
     tasks.ROOT = target_root / "tasks"
     try:
+        if args.hub_claim_json:
+            with closing(tasks.connect()) as db:
+                res = hub_claim_routine_task(db, node_capabilities=args.capability, force=args.force)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        if args.hub_finish_json:
+            payload = json.loads(sys.stdin.read() or "{}")
+            with closing(tasks.connect()) as db:
+                res = hub_finish_routine_task(db, target_root, payload)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
         with lock_path.open("a+b") as lock:
             try:
                 hub_config.acquire_lock(lock, blocking=False)
@@ -325,7 +554,11 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         tasks.ROOT = old_tasks_root
     if args.as_json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        text = json.dumps(res, ensure_ascii=False, indent=2)
+        try:
+            print(text)
+        except UnicodeEncodeError:
+            print(json.dumps(res, ensure_ascii=True, indent=2))
     else:
         print(f"[routine_worker] status={res['status']} task={res.get('task_id') or '-'}")
     return 0

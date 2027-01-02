@@ -802,6 +802,94 @@ class TestPhase2PersonalHub(unittest.TestCase):
                 tasks.ROOT = old_root
                 tasks.REPOSITORIES = old_repos
 
+    def test_remote_mac_desktop_routine_consumer_roundtrip_and_feishu_delivery(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            hub_root = Path(td) / "hub"
+            mac_root = Path(td) / "mac"
+            deliv_dir = Path(td) / "SyncBox" / "deliverables"
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            tasks.ROOT = hub_root / "tasks"
+            tasks.REPOSITORIES = ("org/demo",)
+            try:
+                db = tasks.connect()
+                tid = ops_inbox.enqueue_routine_task(
+                    db,
+                    "制作组会 6 页学术 PPT 大纲",
+                    "根据最新实验进展整理 6 页蓝海军风 PPT 大纲",
+                    domain="academic-ppt",
+                    delivery_target="feishu",
+                )
+                row = db.execute("SELECT spec FROM tasks WHERE id=?", (tid,)).fetchone()
+                self.assertEqual(json.loads(row["spec"])["capability"], "mac-desktop")
+
+                sent_feishu: list[str] = []
+
+                def fake_feishu(cmd, **kwargs):
+                    sent_feishu.append(str(kwargs.get("input") or ""))
+                    return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+                # Bridge SSH calls in-process to hub_claim_routine_task & hub_finish_routine_task
+                def fake_ssh(cmd, **kwargs):
+                    remote_cmd = cmd[-1]
+                    if "--hub-claim-json" in remote_cmd:
+                        claimed = routine_worker.hub_claim_routine_task(db, node_capabilities=["mac-desktop"], force=True)
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(claimed, ensure_ascii=False), stderr="")
+                    if "--hub-finish-json" in remote_cmd:
+                        payload = json.loads(kwargs.get("input") or "{}")
+                        with patch.object(hub_config, "feishu_chat_config", return_value={"enabled": True, "owner_open_ids": ["ou_1"], "lark_bin": "lark-cli"}):
+                            fin = routine_worker.hub_finish_routine_task(db, hub_root, payload, runner=fake_feishu)
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(fin, ensure_ascii=False), stderr="")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unknown")
+
+                # 1. Remote consumer claims mac-desktop task, runs locally, finishes on hub, pushes 4-line Feishu card
+                out = routine_worker.run_remote_routine_once(
+                    "demo-hub",
+                    mac_root,
+                    node_capabilities=["mac-desktop"],
+                    deliverables_dir=deliv_dir,
+                    executor=lambda t, ctx: {"content_md": "# 组会 PPT 6 页大纲\n\n- 第 1 页：核心结论", "summary": "已完成 6 页 PPT 大纲"},
+                    verifier=lambda t, p, md, sp: {"verdict": "APPROVE", "approved": True, "blocking_issues": [], "evidence_summary": "版面与脱敏通过"},
+                    ssh_runner=fake_ssh,
+                    force=True,
+                )
+                self.assertEqual(out["status"], "done")
+                self.assertEqual(out["task_id"], tid)
+                self.assertTrue((deliv_dir / f"{tid}.md").is_file())
+                self.assertEqual(db.execute("SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()["state"], "done")
+                self.assertTrue(out["feishu_push"]["sent"])
+                self.assertEqual(len(sent_feishu), 1)
+                self.assertIn("SyncBox/deliverables/", sent_feishu[0])
+                self.assertFalse((hub_root / "state" / "last_feishu_digest_hash.txt").exists())
+
+                # 2. Second poll sees idle (0 executor calls)
+                called_idle = []
+                out_idle = routine_worker.run_remote_routine_once(
+                    "demo-hub", mac_root, node_capabilities=["mac-desktop"],
+                    executor=lambda *a: called_idle.append(1), ssh_runner=fake_ssh, force=True,
+                )
+                self.assertEqual(out_idle["status"], "idle")
+                self.assertEqual(called_idle, [])
+
+                # 3. Local executor crash MUST finish task as blocked on hub (never orphaned in running!)
+                tid2 = ops_inbox.enqueue_routine_task(db, "渲染汇报 PPTX 视觉检查", "整理并渲染 PPT", domain="academic-ppt")
+                out_err = routine_worker.run_remote_routine_once(
+                    "demo-hub", mac_root, node_capabilities=["mac-desktop"],
+                    deliverables_dir=deliv_dir,
+                    executor=lambda *a: (_ for _ in ()).throw(RuntimeError("local font missing")),
+                    ssh_runner=fake_ssh,
+                    force=True,
+                )
+                self.assertEqual(out_err["status"], "blocked")
+                self.assertEqual(db.execute("SELECT state FROM tasks WHERE id=?", (tid2,)).fetchone()["state"], "blocked")
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
 
 if __name__ == "__main__":
     unittest.main()
