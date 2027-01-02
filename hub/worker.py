@@ -701,8 +701,11 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
 def repair_authorized(db, task, head):
     row = db.execute('SELECT result FROM tasks WHERE id=?', (task['id'],)).fetchone()
     authorization = json.loads(row['result']).get('review_repair') or {}
-    codex = task.get('codex_develop') and authorization.get('policy') == 'codex-develop'
-    return (codex and authorization.get('head') == head
+    policy_ok = (
+        (task.get('codex_develop') and authorization.get('policy') == 'codex-develop')
+        or authorization.get('policy') == 'owner-batch-override'
+    )
+    return (policy_ok and authorization.get('head') == head
             and type(authorization.get('remaining')) is int and authorization['remaining'] > 0)
 
 

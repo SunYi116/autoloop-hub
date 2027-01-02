@@ -87,6 +87,22 @@ class TestCronDoctorAndSecondOpinion(unittest.TestCase):
             self.assertEqual(len(sent_alerts), 1)
             self.assertIn("Gemini Helium (High)", sent_alerts[0])
             self.assertEqual(rep2["feishu_alert"]["reason"], "duplicate_alert")
+            # Must NOT overwrite digest dedup hash, and must fail-closed when feishu_chat.enabled=False
+            self.assertFalse((root / "state" / "last_feishu_digest_hash.txt").exists())
+            self.assertTrue((root / "state" / "last_doctor_alert_hash.txt").is_file())
+            with patch.dict(os.environ, {"TEST_DS_KEY": "dummy-key"}, clear=False), \
+                 patch.object(hub_config, "scheduler_config", return_value={"auto_enqueue_repos": ["org/autoloop-hub"], "deepseek": {"base_url": "https://api.example.invalid/v1", "env_key": "TEST_DS_KEY", "model": "deepseek-flash-2"}}), \
+                 patch.object(hub_config, "load_hub_config", return_value={"selfheal_repo": "org/autoloop-hub"}), \
+                 patch.object(hub_config, "get_default_repo", return_value="org/demo-research"), \
+                 patch.object(hub_config, "feishu_chat_config", return_value={"enabled": False, "owner_open_ids": ["ou_1"], "lark_bin": "lark-cli"}), \
+                 patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"):
+                rep_off = cron_doctor.run_doctor(
+                    root, vm_ci_path=vmci, brain_dir=bdir, emit_alert=True,
+                    runner=fake_run, http_probe=lambda *a: {"ok": True, "status": "ok"},
+                )
+            self.assertFalse(rep_off["feishu_alert"]["sent"])
+            self.assertEqual(rep_off["feishu_alert"]["reason"], "feishu_chat_disabled_or_no_owner")
+            self.assertEqual(len(sent_alerts), 1)
 
     def test_readonly_guard_downgrades_develop_and_second_opinion_injects_fix_guidance(self) -> None:
         # 1. Read-only task MUST be downgraded from develop to plan even on auto_enqueue_repos
@@ -165,6 +181,10 @@ class TestCronDoctorAndSecondOpinion(unittest.TestCase):
                     self.assertIn("off-by-one", r_obj["owner_override"]["fix_guidance"])
                     self.assertEqual(r_obj["review_repair"]["head"], "abc123456789")
                     self.assertEqual(r_obj["review_repair"]["remaining"], 1)
+                    # Verify worker.repair_authorized actually accepts owner-batch-override!
+                    import worker
+                    self.assertTrue(worker.repair_authorized(db, {"id": "blk-so-1"}, "abc123456789"))
+                    self.assertFalse(worker.repair_authorized(db, {"id": "blk-so-1"}, "other-head"))
                 db.close()
             finally:
                 tasks.ROOT = old_root

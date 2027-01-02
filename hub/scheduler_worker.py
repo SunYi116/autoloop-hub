@@ -603,13 +603,15 @@ def push_digest_to_feishu(
     batch_card: dict,
     *,
     force_push: bool = False,
+    hash_filename: str = "last_feishu_digest_hash.txt",
+    idempotency_prefix: str = "autoloop-digest",
     runner=None,
 ) -> dict:
     """Push evening/morning digest (with Mirror Coach advice & owner approval items) to domestic Feishu DM.
 
     Fail-closed & zero-spam:
       - Requires `feishu_chat.enabled=true` and non-empty `owner_open_ids`.
-      - Deduplicates by SHA-256 content hash (`state/last_feishu_digest_hash.txt`) + Feishu `--idempotency-key`.
+      - Deduplicates by SHA-256 content hash (`state/<hash_filename>`) + Feishu `--idempotency-key`.
     """
     fcfg = hub_config.feishu_chat_config()
     owners = [str(x).strip() for x in (fcfg.get("owner_open_ids") or []) if str(x).strip()]
@@ -622,7 +624,8 @@ def push_digest_to_feishu(
         return {"sent": False, "reason": "empty_summary"}
 
     content_hash = hashlib.sha256(clean_md.encode("utf-8")).hexdigest()[:16]
-    hash_file = Path(root) / "state" / "last_feishu_digest_hash.txt"
+    safe_hash_name = Path(str(hash_filename or "last_feishu_digest_hash.txt")).name
+    hash_file = Path(root) / "state" / safe_hash_name
     if not force_push and hash_file.is_file():
         try:
             if hash_file.read_text(encoding="utf-8").strip() == content_hash:
@@ -638,7 +641,7 @@ def push_digest_to_feishu(
                 lark_bin, "im", "+messages-send",
                 "--user-id", owners[0],
                 "--markdown", "-",
-                "--idempotency-key", f"autoloop-digest-{content_hash}",
+                "--idempotency-key", f"{idempotency_prefix}-{content_hash}",
                 "--as", "bot",
             ],
             input=clean_md,

@@ -7,7 +7,6 @@ broken CLI imports, git drift, or brain merge conflicts) BEFORE scheduled tasks 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -237,7 +236,13 @@ def check_memory_and_brain(
         res["publish_shared_memory"] = {"ok": True, "status": "not_present"}
 
     bcfg = hub_config.brain_sync_config()
-    bdir = Path(brain_dir) if brain_dir is not None else Path(os.path.expanduser(str(bcfg.get("repo_dir") or (root / "brain"))))
+    if brain_dir is not None:
+        bdir = Path(brain_dir)
+    else:
+        raw_bdir = os.path.expanduser(str(bcfg.get("repo_dir") or "brain"))
+        bdir = Path(raw_bdir)
+        if not bdir.is_absolute():
+            bdir = root / bdir
     if (bdir / ".git").exists():
         try:
             st = run_fn(
@@ -278,15 +283,17 @@ def check_repo_drift(
         return {"ok": True, "status": "skipped_no_repo", "behind": 0}
     run_fn = runner or subprocess.run
     rdir = Path(repo_dir)
+    git_bin = hub_config.resolve_cmd("git")
+    sp_kw = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "check": False, **hub_config.subprocess_kwargs()}
     try:
-        run_fn(["git", "-C", str(rdir), "fetch", "origin", "main", "--quiet"], capture_output=True, text=True, timeout=30, check=False)
-        branch = (run_fn(["git", "-C", str(rdir), "branch", "--show-current"], capture_output=True, text=True, timeout=10, check=False).stdout or "").strip()
-        dirty = bool((run_fn(["git", "-C", str(rdir), "status", "--porcelain"], capture_output=True, text=True, timeout=10, check=False).stdout or "").strip())
-        cnt_p = run_fn(["git", "-C", str(rdir), "rev-list", "--count", "HEAD..origin/main"], capture_output=True, text=True, timeout=10, check=False)
+        run_fn([git_bin, "-C", str(rdir), "fetch", "origin", "main", "--quiet"], timeout=30, **sp_kw)
+        branch = (run_fn([git_bin, "-C", str(rdir), "branch", "--show-current"], timeout=10, **sp_kw).stdout or "").strip()
+        dirty = bool((run_fn([git_bin, "-C", str(rdir), "status", "--porcelain"], timeout=10, **sp_kw).stdout or "").strip())
+        cnt_p = run_fn([git_bin, "-C", str(rdir), "rev-list", "--count", "HEAD..origin/main"], timeout=10, **sp_kw)
         behind = int((cnt_p.stdout or "0").strip()) if cnt_p.returncode == 0 and (cnt_p.stdout or "").strip().isdigit() else 0
         updated = False
         if auto_ff and behind > 0 and branch == "main" and not dirty:
-            ff = run_fn(["git", "-C", str(rdir), "merge", "--ff-only", "origin/main"], capture_output=True, text=True, timeout=30, check=False)
+            ff = run_fn([git_bin, "-C", str(rdir), "merge", "--ff-only", "origin/main"], timeout=30, **sp_kw)
             if ff.returncode == 0:
                 updated = True
                 behind = 0
@@ -350,19 +357,18 @@ def run_doctor(
         import scheduler_worker  # noqa: E402
 
         alert_md = "### Autoloop 全链路体检告警\n" + "\n".join(f"- {brain_index.sanitize_brain_text(f)}" for f in failures)
-        h = hashlib.sha256(alert_md.encode("utf-8")).hexdigest()[:16]
-        state_file = root / "state" / "last_doctor_alert_hash.txt"
-        prev = state_file.read_text(encoding="utf-8").strip() if state_file.is_file() else ""
-        if prev != h:
-            push_res = scheduler_worker.push_digest_to_feishu(root, alert_md, {"items": []}, force_push=True, runner=runner)
-            report["feishu_alert"] = push_res
-            if push_res.get("sent"):
-                state_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp = state_file.with_suffix(".txt.tmp")
-                tmp.write_text(h + "\n", encoding="utf-8")
-                tmp.replace(state_file)
-        else:
-            report["feishu_alert"] = {"sent": False, "reason": "duplicate_alert", "hash": h}
+        push_res = scheduler_worker.push_digest_to_feishu(
+            root,
+            alert_md,
+            {"items": []},
+            force_push=False,
+            hash_filename="last_doctor_alert_hash.txt",
+            idempotency_prefix="autoloop-doctor",
+            runner=runner,
+        )
+        if not push_res.get("sent") and push_res.get("reason") == "duplicate_digest":
+            push_res = {**push_res, "reason": "duplicate_alert"}
+        report["feishu_alert"] = push_res
     return report
 
 
