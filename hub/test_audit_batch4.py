@@ -174,6 +174,41 @@ class TestAuditBatch4MemoryBrainAndCLI(unittest.TestCase):
             res = brain_index.rebuild_brain_index(bdir)
             self.assertTrue(res["ok"], f"Placeholders/multiline/hex should not trigger sensitive_pattern: {res}")
 
+    def test_mobile_intake_health_full_merges_same_day_and_rounds_floats(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hdir = root / "harvest"
+            bdir = root / "brain"
+            self_profile.ensure_self_scaffold(bdir)
+            # First sync (e.g. morning sleep)
+            mobile_intake.ingest_mobile_payload(
+                hdir,
+                {"kind": "health_full", "date": "2027-01-02", "sleep_hours": 7.25, "resting_heart_rate": 57},
+                brain_dir=bdir,
+            )
+            # Second sync (e.g. 23:30 full day without watch wearing)
+            mobile_intake.ingest_mobile_payload(
+                hdir,
+                {
+                    "kind": "health_full",
+                    "date": "2027-01-02",
+                    "steps": 8420,
+                    "walking_running_distance": 5.839123456,
+                    "flights_climbed": 9,
+                },
+                brain_dir=bdir,
+            )
+            body = (bdir / "self" / "health" / "2027-01-02.md").read_text(encoding="utf-8")
+            self.assertIn("sleep_hours: 7.25", body)
+            self.assertIn("resting_heart_rate: 57", body)
+            self.assertIn("steps: 8420", body)
+            self.assertIn("walking_running_distance: 5.84", body)
+            self.assertIn("flights_climbed: 9", body)
+            now_txt = (bdir / "self" / "now.md").read_text(encoding="utf-8")
+            self.assertIn("睡眠 7.25", now_txt)
+            self.assertIn("步数 8420", now_txt)
+            self.assertIn("步行距离 5.84", now_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

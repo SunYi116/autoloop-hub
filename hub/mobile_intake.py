@@ -182,14 +182,53 @@ def verify_bearer_token(auth_header: str, expected_token: str) -> bool:
     return bool(provided) and hmac.compare_digest(provided, exp)
 
 
+def _format_health_value(raw_v: object) -> str:
+    """Format a health metric value cleanly (round noisy >2-decimal floats to 2 dp)."""
+    if isinstance(raw_v, bool):
+        return str(raw_v)
+    if isinstance(raw_v, (list, dict)):
+        return json.dumps(raw_v, ensure_ascii=False)
+    s = str(raw_v).strip()
+    if re.fullmatch(r"-?\d+\.\d{3,}", s):
+        try:
+            return f"{float(s):.2f}".rstrip("0").rstrip(".")
+        except ValueError:
+            pass
+    return s
+
+
+def _parse_existing_health_metrics(path: Path) -> dict[str, str]:
+    """Read existing `- key: value` metric lines from a same-day `self/health/YYYY-MM-DD.md` archive."""
+    if not path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    for ln in text.splitlines():
+        m = re.match(r"^\s*-\s*([^:\n]{1,48}):\s*(.+?)\s*$", ln)
+        if not m:
+            continue
+        k = m.group(1).strip()
+        v = m.group(2).strip()
+        if not k or not v or k.lower() in {"date", "app"} or "| App:" in v:
+            continue
+        out[k] = v
+    return out
+
+
 def _build_health_now_summary(raw_metrics: dict[str, object]) -> str:
     """Build a crisp 1-line energy/sleep summary for `brain/self/now.md` from full health metrics."""
     picks: list[str] = []
     aliases = (
-        ("睡眠", ("sleep_hours", "sleep", "sleep_duration_hours", "睡眠时长")),
+        ("睡眠", ("sleep_hours", "sleep", "sleep_duration_hours", "睡眠时长", "睡眠")),
         ("步数", ("steps", "step_count", "步数")),
+        ("步行距离", ("walking_running_distance", "distance_km", "步行距离")),
+        ("爬楼", ("flights_climbed", "爬楼", "已爬楼层")),
         ("静息心率", ("resting_heart_rate", "rhr", "静息心率")),
         ("HRV", ("hrv", "hrv_ms", "心率变异性")),
+        ("血氧", ("spo2", "blood_oxygen", "血氧")),
         ("活动能量", ("active_energy", "active_energy_kcal", "活动能量")),
         ("锻炼", ("exercise_minutes", "锻炼分钟")),
     )
@@ -197,7 +236,7 @@ def _build_health_now_summary(raw_metrics: dict[str, object]) -> str:
     for label, keys in aliases:
         for k in keys:
             if k in low_map and not isinstance(low_map[k], (list, dict)):
-                val = " ".join(harvest_collector.sanitize_private_text(str(low_map[k])).split())[:24]
+                val = " ".join(harvest_collector.sanitize_private_text(_format_health_value(low_map[k])).split())[:24]
                 if val:
                     picks.append(f"{label} {val}")
                     break
@@ -221,7 +260,7 @@ def ingest_mobile_payload(
         raise ValueError(f"unsupported mobile intake kind: {kind}")
 
     ts = time.time() if now_ts is None else float(now_ts)
-    date_str = time.strftime("%Y-%m-%d", time.gmtime(ts))
+    date_str = time.strftime("%Y-%m-%d", time.localtime(ts))
     hdir = harvest_collector.mkdir_private(Path(harvest_dir))
     mobile_dir = harvest_collector.mkdir_private(hdir / "mobile")
 
@@ -257,10 +296,7 @@ def ingest_mobile_payload(
             clean_k = " ".join(harvest_collector.sanitize_private_text(raw_k).split())[:48]
             if not clean_k:
                 continue
-            if isinstance(raw_v, (list, dict)):
-                val_s = json.dumps(raw_v, ensure_ascii=False)
-            else:
-                val_s = str(raw_v)
+            val_s = _format_health_value(raw_v)
             clean_v = " ".join(harvest_collector.sanitize_private_text(val_s).split()).strip()[:260]
             if not clean_v:
                 continue
@@ -280,16 +316,30 @@ def ingest_mobile_payload(
             bdir = harvest_collector.mkdir_private(Path(brain_dir))
             harvest_collector.mkdir_private(bdir / "self")
             h_self_dir = harvest_collector.mkdir_private(bdir / "self" / "health")
-            h_date = str(raw_metrics.get("date") or date_str).strip()
+            h_date = str(payload.get("date") or raw_metrics.get("date") or date_str).strip()
             if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", h_date):
                 h_date = date_str
             health_md_path = h_self_dir / f"{h_date}.md"
+            # Merge with any existing same-day health_full metrics so morning/evening or partial syncs never wipe earlier readings.
+            merged_metrics = _parse_existing_health_metrics(health_md_path)
+            for k, v in rendered:
+                if k.lower() == "date":
+                    continue
+                merged_metrics[k] = v
+            merged_lines = [
+                f"# Apple Health Full ({h_date})",
+                "<!-- kind: health_full -->",
+                "",
+                f"- Date: `{h_date}` | App: `{source_app}`",
+            ]
+            for mk, mv in list(merged_metrics.items())[:40]:
+                merged_lines.append(harvest_collector.sanitize_private_text(f"- {mk}: {mv}"))
             harvest_collector.write_private_text(
                 health_md_path,
-                f"# Apple Health Full ({h_date})\n<!-- kind: health_full -->\n\n" + "\n".join(lines[1:]).rstrip() + "\n",
+                "\n".join(merged_lines).rstrip() + "\n",
             )
             health_archive_rel = f"self/health/{h_date}.md"
-            one_liner = _build_health_now_summary(raw_metrics)
+            one_liner = _build_health_now_summary(merged_metrics)
             if one_liner:
                 upd = self_profile.update_health_summary_in_now(bdir, h_date, one_liner)
                 now_summary_updated = bool(upd.get("updated"))
