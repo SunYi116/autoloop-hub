@@ -146,24 +146,33 @@ class TestAuditBatch4MemoryBrainAndCLI(unittest.TestCase):
         fake_id = "110101" + "19900101" + "1234"
         fake_bank = "622202" + "1234567890" + "123"
         fake_phone = "138" + "0013" + "8000"
-        raw = f"id={fake_id} card={fake_bank} tel={fake_phone} 密码：Abc12345 ts=1798884423 ms=1798884423000"
+        hex_sha = "a" + fake_phone + "f"
+        raw = (
+            f"身份证{fake_id} 卡号{fake_bank} 手机{fake_phone} "
+            f"密码：Abc12345 ts=1798884423 ms=1798884423000 sha={hex_sha}\n"
+            f"注意不要提交密码：\n- 一律走环境变量\n"
+        )
         clean = brain_index.sanitize_brain_text(raw)
         self.assertNotIn(fake_id, clean)
         self.assertNotIn(fake_bank, clean)
-        self.assertNotIn(fake_phone, clean)
+        self.assertNotIn("手机" + fake_phone, clean)
         self.assertNotIn("Abc12345", clean)
         self.assertIn("密码：<redacted>", clean)
         self.assertIn("ts=1798884423", clean)
         self.assertIn("ms=1798884423000", clean)
+        self.assertIn(f"sha={hex_sha}", clean)
+        self.assertIn("注意不要提交密码：\n- 一律走环境变量", clean)
 
         with tempfile.TemporaryDirectory() as td:
             bdir = Path(td)
             (bdir / "skill.md").write_text(
-                'curl -H "Authorization: Bearer $MN_CLI_TOKEN" -H "X-Key: api_key=${MY_KEY}" https://example.com\n',
+                'curl -H "Authorization: Bearer $MN_CLI_TOKEN" -H "X-Key: api_key=${MY_KEY}" https://example.com\n'
+                "注意不要提交密码：\n- 一律走环境变量\n"
+                f"commit={hex_sha}\n",
                 encoding="utf-8",
             )
             res = brain_index.rebuild_brain_index(bdir)
-            self.assertTrue(res["ok"], f"Shell env placeholders should not trigger sensitive_pattern: {res}")
+            self.assertTrue(res["ok"], f"Placeholders/multiline/hex should not trigger sensitive_pattern: {res}")
 
 
 if __name__ == "__main__":
