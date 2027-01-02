@@ -885,6 +885,36 @@ class TestPhase2PersonalHub(unittest.TestCase):
                 )
                 self.assertEqual(out_err["status"], "blocked")
                 self.assertEqual(db.execute("SELECT state FROM tasks WHERE id=?", (tid2,)).fetchone()["state"], "blocked")
+
+                # 4. Security & contract guards:
+                #    (a) leading-dash remote_hub rejected (prevents SSH option injection)
+                bad_hub = routine_worker.run_remote_routine_once("-oProxyCommand=evil", mac_root, ssh_runner=fake_ssh)
+                self.assertEqual(bad_hub["status"], "invalid_remote_hub")
+
+                #    (b) remote_bin shell metacharacters are safely quoted and SSH timeout returns structured error
+                seen_cmds: list[list[str]] = []
+
+                def timeout_ssh(cmd, **kwargs):
+                    seen_cmds.append(list(cmd))
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+
+                r_to = routine_worker.run_remote_routine_once(
+                    "demo-hub", mac_root, remote_bin="/tmp/a;rm -rf /", ssh_runner=timeout_ssh,
+                )
+                self.assertEqual(r_to["status"], "remote_claim_error")
+                self.assertEqual(r_to["error"], "TimeoutExpired")
+                self.assertIn("--", seen_cmds[0])
+                self.assertIn("'/tmp/a;rm -rf /'", seen_cmds[0][-1])
+
+                #    (c) hub_finish_routine_task rejects non-routine develop task AND rejects replay on already-done task
+                tasks.add(db, {"id": "dev-other-1", "repo": "org/demo", "kind": "develop", "title": "t", "goal": "g", "acceptance": "a"})
+                tasks.claim(db, kind="develop")
+                with self.assertRaises(ValueError):
+                    routine_worker.hub_finish_routine_task(db, hub_root, {"task_id": "dev-other-1", "state": "done", "result": {}})
+                port_before = len(list((hub_root / "brain" / "portfolio").glob("*.md")))
+                with self.assertRaises(ValueError):
+                    routine_worker.hub_finish_routine_task(db, hub_root, {"task_id": tid, "state": "done", "result": {}})
+                self.assertEqual(len(list((hub_root / "brain" / "portfolio").glob("*.md"))), port_before)
                 db.close()
             finally:
                 tasks.ROOT = old_root

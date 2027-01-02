@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -110,8 +111,16 @@ def _deepseek_routine_executor(task: dict, domain_ctx: dict) -> dict:
     }
 
 
+def _safe_print_json(payload: dict, *, indent: int | None = None) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=indent)
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(json.dumps(payload, ensure_ascii=True, indent=indent))
+
+
 def _mac_desktop_routine_executor(task: dict, domain_ctx: dict, *, runner=None) -> dict:
-    """Execute `mac-desktop` routine task locally via Gemini (`agy-ask --review` stdin), with DeepSeek fallback."""
+    """Execute `mac-desktop` routine task locally via Gemini (`agy-ask --review` stdin); falls back to DeepSeek when `agy-ask` is not installed."""
     agy_bin = shutil.which("agy-ask") or str(Path.home() / ".local" / "bin" / "agy-ask")
     if not shutil.which("agy-ask") and not Path(agy_bin).is_file():
         return _deepseek_routine_executor(task, domain_ctx)
@@ -367,6 +376,10 @@ def hub_finish_routine_task(db, root: Path, payload: dict, *, runner=None) -> di
     if not row:
         raise ValueError(f"Unknown routine task: {tid}")
     task = dict(row)
+    if task.get("kind") != "routine":
+        raise ValueError(f"Task {tid} is not a routine task (kind={task.get('kind')})")
+    if task.get("state") != "running":
+        raise ValueError(f"Routine task {tid} is not running (state={task.get('state')})")
     spec = json.loads(task.get("spec") or "{}")
 
     feishu_push = {"sent": False, "reason": "not_done"}
@@ -423,6 +436,15 @@ def run_routine_once(
     )
 
 
+def _quote_remote_bin(remote_bin: str) -> str:
+    raw = str(remote_bin or "").strip()
+    if not raw:
+        raise ValueError("remote_bin cannot be empty")
+    if raw.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(raw[2:])
+    return shlex.quote(raw)
+
+
 def run_remote_routine_once(
     remote_hub: str,
     root: Path,
@@ -437,20 +459,30 @@ def run_remote_routine_once(
     force: bool = False,
 ) -> dict:
     """Cross-machine desktop consumer (e.g. Mac polling 5060 hub over SSH for `mac-desktop` tasks)."""
+    clean_hub = str(remote_hub or "").strip()
+    if not clean_hub or clean_hub.startswith("-") or any(ch.isspace() for ch in clean_hub):
+        return {"status": "invalid_remote_hub", "task_id": None}
+    safe_bin = _quote_remote_bin(remote_bin)
     caps = list(node_capabilities or ["mac-desktop"])
     run_fn = ssh_runner or subprocess.run
     ssh_bin = hub_config.resolve_cmd("ssh")
-    cap_args = " ".join(f"--capability {c}" for c in caps if re.fullmatch(r"[A-Za-z0-9._-]+", c))
+    valid_caps = [c for c in caps if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(c))]
+    if not valid_caps:
+        valid_caps = ["mac-desktop"]
+    cap_args = " ".join(f"--capability {shlex.quote(c)}" for c in valid_caps)
     force_flag = " --force" if force else ""
     claim_cmd = [
-        ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", remote_hub,
-        f"python3 {remote_bin} --hub-claim-json {cap_args}{force_flag}",
+        ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", clean_hub,
+        f"python3 {safe_bin} --hub-claim-json {cap_args}{force_flag}",
     ]
-    c_proc = run_fn(
-        claim_cmd,
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=30, check=False, **hub_config.subprocess_kwargs(),
-    )
+    try:
+        c_proc = run_fn(
+            claim_cmd,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, check=False, **hub_config.subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"status": "remote_claim_error", "task_id": None, "error": type(exc).__name__}
     if c_proc.returncode != 0:
         return {"status": "remote_claim_error", "task_id": None, "error": brain_index.sanitize_brain_text((c_proc.stderr or c_proc.stdout).strip())[:180]}
     try:
@@ -474,15 +506,18 @@ def run_remote_routine_once(
     )
     finish_payload = {"task_id": task["id"], "state": state, "result": res, "error": err}
     finish_cmd = [
-        ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", remote_hub,
-        f"python3 {remote_bin} --hub-finish-json",
+        ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", clean_hub,
+        f"python3 {safe_bin} --hub-finish-json",
     ]
-    f_proc = run_fn(
-        finish_cmd,
-        input=json.dumps(finish_payload, ensure_ascii=False),
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=45, check=False, **hub_config.subprocess_kwargs(),
-    )
+    try:
+        f_proc = run_fn(
+            finish_cmd,
+            input=json.dumps(finish_payload, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=45, check=False, **hub_config.subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"status": "remote_finish_error", "task_id": task["id"], "local_state": state, "error": type(exc).__name__}
     if f_proc.returncode != 0:
         return {
             "status": "remote_finish_error",
@@ -532,13 +567,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.hub_claim_json:
             with closing(tasks.connect()) as db:
                 res = hub_claim_routine_task(db, node_capabilities=args.capability, force=args.force)
-            print(json.dumps(res, ensure_ascii=False))
+            _safe_print_json(res)
             return 0
         if args.hub_finish_json:
             payload = json.loads(sys.stdin.read() or "{}")
             with closing(tasks.connect()) as db:
                 res = hub_finish_routine_task(db, target_root, payload)
-            print(json.dumps(res, ensure_ascii=False))
+            _safe_print_json(res)
             return 0
         with lock_path.open("a+b") as lock:
             try:
