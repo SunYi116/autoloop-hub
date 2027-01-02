@@ -168,13 +168,20 @@ def build_mirror_coach_brief(
     self_ctx = load_self_context(brain_dir, mode="friend", max_chars=1800)
     if norm_cadence == "daily":
         model = "codex"
-        scope_rule = "仅输出 0–1 条战术级建议（严格 <=5 行），聚焦今天具体 Prompt 边界、沟通摩擦或作息提醒；若无真实盲区只写「今日无特别建议」。"
+        scope_rule = (
+            "1) 输出 0–1 条战术级建议（<=5 行），聚焦今天具体 Prompt 边界、沟通摩擦或作息提醒；"
+            "2) 附 1 行「🛠️ 省力自动化雷达」：若今天对话中发现主人重复手动做的杂活/来回复制/可交 AI 自动跑的步骤，"
+            "指出具体可合入 autoloop-hub 的小功能或定时任务（无明显机会写「无」，绝不硬凑）。"
+        )
     elif norm_cadence == "weekly":
         model = "gemini"
-        scope_rule = "输出 2–3 条中观复盘：跨 7 天识别是否某模块反复打补丁该重构、有无低收益内耗、精力是否偏离 now.md 主线。"
+        scope_rule = (
+            "1) 输出 2–3 条中观复盘：跨 7 天识别是否某模块反复打补丁该重构、有无低收益内耗、精力是否偏离 now.md 主线；"
+            "2) 必含「🛠️ 省力自动化建议（可合入 autoloop-hub）」：从本周真实对话锚点提炼 1–2 个能帮主人省精力的自动化新功能方案（含触发时机与预期收益），供主人一键立项开发。"
+        )
     else:
         model = "gemini"
-        scope_rule = "结合季度 timeline/ 与 identity.md 做宏观方向与认知演变复盘，提出 2–3 个高杠杆取舍问题。"
+        scope_rule = "结合季度 timeline/ 与 identity.md 做宏观方向与认知演变复盘，提出 2–3 个高杠杆取舍问题及中台架构演进建议。"
 
     prompt = (
         "你是主人的镜像教练（不灌鸡汤、不硬凑大道理、每条必须绑定下方真实事件锚点并给出立即可用的替代做法）。\n"
@@ -535,19 +542,10 @@ def _invoke_coach_model(recommended_model: str, prompt: str) -> str:
         return [bin_path, *extra_args]
 
     def _run_agy() -> str:
-        bin_path = shutil.which("agy-ask") or str(Path.home() / ".local" / "bin" / "agy-ask")
-        if not Path(bin_path).exists() and not shutil.which("agy-ask"):
-            return ""
-        try:
-            proc = subprocess.run(
-                _build_cmd(bin_path, ["--review"]),
-                input=prompt,
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=120, check=False, **hub_config.subprocess_kwargs(),
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return ""
-        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+        import channel_failover  # noqa: E402
+
+        res = channel_failover.invoke_gemini_with_failover(prompt, root=hub_config.ROOT, timeout=120)
+        return str(res.get("output") or "").strip() if res.get("ok") else ""
 
     def _run_codex() -> str:
         bin_path = shutil.which("codex-worker") or str(Path.home() / ".local" / "bin" / "codex-worker")
