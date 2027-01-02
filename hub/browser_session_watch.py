@@ -2,12 +2,14 @@
 """Read-only persistent Chrome session health monitor, change watcher & SyncBox downloads bridge.
 
 Security & compliance invariants:
-  - Strictly loopback-only CDP probing (`127.0.0.1` / `localhost` / `::1`) bypassing HTTP proxies.
+  - Strictly loopback-only CDP probing (`127.0.0.1` / `localhost` / `::1`) with HTTP proxies
+    AND HTTP redirects disabled, rejecting userinfo/path/query/fragment in `cdp_url`.
   - Strictly read-only: NEVER fills passwords, NEVER clicks login/CAPTCHA, NEVER submits forms.
     When a session expires or redirects to login, emits an actionable owner human-takeover alert.
   - Private site lists live strictly in `~/.agent-autoloop/browser-sites.json` (never in public repos).
   - Bridges `~/SyncBox/inbox/browser-downloads/` into compact text-only `brain/portfolio/` index cards
-    (never commits binary downloads into Git).
+    and auto-prunes aged/over-cap downloads (default 14d / 500 MB) and stale browser artifacts (7d)
+    so 3-machine SyncBox replication never fills host SSDs.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -34,44 +37,78 @@ import hub_config  # noqa: E402
 import memory_funnel  # noqa: E402
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-DEFAULT_LOGIN_PATTERNS = ("/login", "/signin", "/auth", "accounts.google.com", "请登录", "扫码登录", "sign in")
+DEFAULT_LOGIN_PATTERNS = ("/login", "/signin", "/auth/", "accounts.google.com", "请登录", "扫码登录", "sign in")
 IGNORE_DOWNLOAD_SUFFIXES = frozenset({".crdownload", ".part", ".tmp", ".download"})
 INDEXABLE_DOWNLOAD_SUFFIXES = frozenset({".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".md", ".txt", ".html", ".json"})
+SAFE_PREVIEW_SUFFIXES = frozenset({".md", ".txt", ".csv"})
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect blocker so loopback CDP probes can never be redirected off-host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, D102
+        raise urllib.error.HTTPError(req.full_url, code, "redirect_blocked", headers, fp)
+
+
+def _safe_int(val, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _sanitize_inline(val: str, limit: int = 160) -> str:
+    clean = harvest_collector.sanitize_private_text(str(val or ""))
+    clean = clean.replace("`", "'").replace("\r", " ").replace("\n", " ")
+    return " ".join(clean.split())[:limit]
 
 
 def _validate_loopback_cdp_url(cdp_url: str) -> str:
-    raw = str(cdp_url or "http://127.0.0.1:9223").strip().rstrip("/")
+    raw = str(cdp_url or "http://127.0.0.1:9223").strip()
     parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in LOOPBACK_HOSTS:
-        raise ValueError(f"cdp_url must target loopback only: {raw}")
-    return raw
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or host not in LOOPBACK_HOSTS:
+        raise ValueError("cdp_url must target loopback host (127.0.0.1 / localhost / ::1) over http(s)")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("cdp_url must not include userinfo credentials")
+    if (parsed.path not in ("", "/")) or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError("cdp_url must not include path, query, or fragment")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("cdp_url contains invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("cdp_url port out of range")
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"{parsed.scheme}://{host_fmt}:{port}" if port is not None else f"{parsed.scheme}://{host_fmt}"
 
 
 def check_cdp_health(cdp_url: str = "http://127.0.0.1:9223", *, timeout: float = 5.0, opener=None) -> dict:
-    """Verify persistent Chrome CDP is reachable on loopback and enumerate open page tabs."""
+    """Verify persistent Chrome CDP is reachable on loopback (no proxy, no redirect) and list open page tabs."""
     base = _validate_loopback_cdp_url(cdp_url)
-    op = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    op = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     try:
         with op.open(f"{base}/json/version", timeout=timeout) as r1:
             ver = json.loads(r1.read(262144).decode("utf-8", errors="replace"))
         with op.open(f"{base}/json/list", timeout=timeout) as r2:
-            raw_tabs = json.loads(r2.read(524288).decode("utf-8", errors="replace"))
+            raw_tabs = json.loads(r2.read(2_097_152).decode("utf-8", errors="replace"))
         tabs = []
         if isinstance(raw_tabs, list):
             for t in raw_tabs:
                 if isinstance(t, dict) and t.get("type") == "page":
                     tabs.append({
-                        "title": harvest_collector.sanitize_private_text(str(t.get("title") or ""))[:140],
-                        "url": harvest_collector.sanitize_private_text(str(t.get("url") or ""))[:300],
+                        "title": _sanitize_inline(str(t.get("title") or ""), 140),
+                        "url": _sanitize_inline(str(t.get("url") or ""), 300),
                     })
         return {
             "ok": True,
-            "browser": str(ver.get("Browser") or "Chrome") if isinstance(ver, dict) else "Chrome",
+            "browser": _sanitize_inline(str(ver.get("Browser") or "Chrome"), 80) if isinstance(ver, dict) else "Chrome",
             "page_tabs": len(tabs),
             "tabs": tabs,
         }
     except (urllib.error.URLError, http.client.HTTPException, OSError, json.JSONDecodeError, ValueError) as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:160], "page_tabs": 0, "tabs": []}
+        return {"ok": False, "error": _sanitize_inline(f"{type(exc).__name__}: {exc}", 160), "page_tabs": 0, "tabs": []}
 
 
 def _load_state(path: Path) -> dict:
@@ -79,8 +116,10 @@ def _load_state(path: Path) -> dict:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                data.setdefault("site_hashes", {})
-                data.setdefault("seen_downloads", {})
+                if not isinstance(data.get("site_hashes"), dict):
+                    data["site_hashes"] = {}
+                if not isinstance(data.get("seen_downloads"), dict):
+                    data["seen_downloads"] = {}
                 return data
         except (OSError, ValueError):
             pass
@@ -93,16 +132,42 @@ def _save_state(path: Path, state: dict) -> None:
 
 
 def _match_open_tab(target_url: str, cdp_tabs: list[dict]) -> dict | None:
+    """Match target URL against open CDP tabs: prefer exact/path-prefix match, fallback to same-host."""
     tp = urllib.parse.urlparse(target_url)
     host = (tp.hostname or "").lower()
+    tpath = (tp.path or "/").rstrip("/") or "/"
     if not host:
         return None
+    same_host_fallback: dict | None = None
     for tab in cdp_tabs:
         u = str(tab.get("url") or "")
         up = urllib.parse.urlparse(u)
-        if (up.hostname or "").lower() == host:
-            return {"final_url": u, "title": str(tab.get("title") or ""), "text": str(tab.get("title") or "")}
-    return None
+        if (up.hostname or "").lower() != host:
+            continue
+        obs = {"final_url": u, "title": str(tab.get("title") or ""), "text": str(tab.get("title") or "")}
+        upath = (up.path or "/").rstrip("/") or "/"
+        if upath == tpath or (tpath != "/" and upath.startswith(tpath + "/")):
+            return obs
+        if same_host_fallback is None:
+            same_host_fallback = obs
+    return same_host_fallback
+
+
+def _site_id_for(raw: dict, url: str) -> str:
+    base = re.sub(r"[^a-z0-9_-]+", "-", str(raw.get("id") or raw.get("name") or "").lower()).strip("-")[:48]
+    if base:
+        return base
+    return f"site-{hashlib.sha256(url.encode('utf-8')).hexdigest()[:8]}"
+
+
+def _normalize_patterns(raw_patterns) -> list[str]:
+    if isinstance(raw_patterns, str):
+        s = raw_patterns.strip().lower()
+        return [s] if s else list(DEFAULT_LOGIN_PATTERNS)
+    if isinstance(raw_patterns, (list, tuple)):
+        out = [str(p).strip().lower() for p in raw_patterns if isinstance(p, str) and str(p).strip()]
+        return out or list(DEFAULT_LOGIN_PATTERNS)
+    return list(DEFAULT_LOGIN_PATTERNS)
 
 
 def inspect_watched_sites(
@@ -117,16 +182,19 @@ def inspect_watched_sites(
     results: list[dict] = []
     attention: list[str] = []
     site_hashes = state.setdefault("site_hashes", {})
+    if not isinstance(site_hashes, dict):
+        site_hashes = {}
+        state["site_hashes"] = site_hashes
 
     for raw in sites:
         if not isinstance(raw, dict):
             continue
-        sid = re.sub(r"[^a-z0-9_-]+", "-", str(raw.get("id") or raw.get("name") or "site").lower()).strip("-")[:48] or "site"
-        name = harvest_collector.sanitize_private_text(str(raw.get("name") or sid))[:80]
         url = str(raw.get("url") or "").strip()
-        mode = str(raw.get("mode") or "login_check").strip().lower()
         if not url.lower().startswith(("https://", "http://")):
             continue
+        sid = _site_id_for(raw, url)
+        name = _sanitize_inline(str(raw.get("name") or sid), 80)
+        mode = str(raw.get("mode") or "login_check").strip().lower()
 
         obs = None
         if callable(probe_fn):
@@ -145,14 +213,18 @@ def inspect_watched_sites(
         final_url = str(obs.get("final_url") or url)
         title = str(obs.get("title") or "")
         body_text = str(obs.get("text") or title)
-        patterns = [str(p).lower() for p in (raw.get("login_redirect_patterns") or DEFAULT_LOGIN_PATTERNS) if str(p).strip()]
-        blob_low = f"{final_url}\n{title}\n{body_text[:1000]}".lower()
-        expected = str(raw.get("expected_text") or "").strip()
+        patterns = _normalize_patterns(raw.get("login_redirect_patterns"))
+        blob_low = f"{final_url}\n{title}\n{body_text[:4000]}".lower()
+        expected = _sanitize_inline(str(raw.get("expected_text") or ""), 80)
 
         login_hit = next((p for p in patterns if p in blob_low), None)
         missing_expected = bool(expected and expected.lower() not in blob_low)
         if login_hit or missing_expected:
-            reason = f"命中登录跳转（{login_hit}）" if login_hit else f"缺少预期登录态内容（{expected[:40]}）"
+            reason = (
+                f"命中登录跳转（{_sanitize_inline(login_hit, 40)}）"
+                if login_hit
+                else f"缺少预期登录态内容（{expected[:40]}）"
+            )
             results.append({"id": sid, "name": name, "status": "login_expired", "detail": reason})
             attention.append(f"浏览器登录态需续登：「{name}」{reason}（请通过远程桌面在 5060 持久 Chrome 手动登录）")
             continue
@@ -182,37 +254,47 @@ def scan_browser_downloads(
 ) -> dict:
     """Index newly downloaded files from SyncBox browser-downloads into compact private brain portfolio cards."""
     ddir = Path(downloads_dir).expanduser()
-    if not ddir.is_dir():
-        return {"indexed": [], "total_seen": len(state.get("seen_downloads") or {})}
     seen = state.setdefault("seen_downloads", {})
+    if not isinstance(seen, dict):
+        seen = {}
+        state["seen_downloads"] = seen
+    if not ddir.is_dir():
+        return {"indexed": [], "total_seen": len(seen)}
     indexed: list[str] = []
     for fp in sorted(ddir.iterdir()):
-        if fp.name.startswith(".") or fp.is_symlink() or not fp.is_file():
+        if fp.name.startswith("."):
+            continue
+        try:
+            st = fp.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
             continue
         ext = fp.suffix.lower()
         if ext in IGNORE_DOWNLOAD_SUFFIXES or ext not in INDEXABLE_DOWNLOAD_SUFFIXES:
             continue
-        try:
-            st = fp.stat()
-        except OSError:
-            continue
-        sig = f"{st.st_size}:{int(st.st_mtime)}"
+        sig = f"{st.st_size}:{int(st.st_mtime_ns)}"
         if seen.get(fp.name) == sig:
             continue
         size_kb = max(1, round(st.st_size / 1024))
+        safe_stem = _sanitize_inline(fp.stem, 80) or "file"
+        safe_name = _sanitize_inline(fp.name, 120) or "file"
         summary = [f"从 5060 持久浏览器下载并同步至 SyncBox（{ext.lstrip('.').upper()}，约 {size_kb} KB）"]
-        if ext in (".md", ".txt", ".csv", ".json") and st.st_size <= 262144:
+        if ext in SAFE_PREVIEW_SUFFIXES and st.st_size <= 262144:
             try:
-                snippet = " ".join(harvest_collector.sanitize_private_text(fp.read_text(encoding="utf-8", errors="replace")[:300]).split())
+                # Sanitize full bounded text BEFORE slicing so secrets crossing the slice boundary cannot leak.
+                raw_full = fp.read_text(encoding="utf-8", errors="replace")
+                sanitized_full = harvest_collector.sanitize_private_text(raw_full)
+                snippet = " ".join(sanitized_full.split())
                 if snippet:
                     summary.append(f"内容预览：{snippet[:120]}")
             except OSError:
                 pass
         card = memory_funnel.record_portfolio_artifact(
             root,
-            f"浏览器下载：{fp.stem}",
+            f"浏览器下载：{safe_stem}",
             domain="browser-download",
-            artifact_ref=f"SyncBox/inbox/browser-downloads/{fp.name}",
+            artifact_ref=f"SyncBox/inbox/browser-downloads/{safe_name}",
             summary_lines=summary,
         )
         seen[fp.name] = sig
@@ -228,10 +310,11 @@ def prune_old_downloads(
     max_total_mb: int = 500,
     now_ts: float | None = None,
 ) -> dict:
-    """Auto-prune aged or over-cap downloads in SyncBox so 3-machine sync never fills SSDs.
+    """Auto-prune aged or over-cap non-temporary files in SyncBox downloads so 3-machine sync never fills SSDs.
 
-    Keeps lightweight text-only index cards in `brain/portfolio/` while evicting stale/oldest
-    already-indexed binary files (never deletes active `.crdownload`/`.part` or files <1h old).
+    Protects active `.crdownload`/`.part` files and any file created or modified within the last hour
+    (using `max(st_mtime, st_ctime)` so fresh downloads carrying old HTTP `Last-Modified` timestamps
+    are never evicted prematurely). Lightweight text cards remain safely in `brain/portfolio/`.
     """
     ddir = Path(downloads_dir).expanduser()
     if not ddir.is_dir():
@@ -243,46 +326,49 @@ def prune_old_downloads(
 
     entries: list[tuple[float, int, Path]] = []
     for fp in sorted(ddir.iterdir()):
-        if fp.name.startswith(".") or fp.is_symlink() or not fp.is_file():
+        if fp.name.startswith("."):
+            continue
+        try:
+            st = fp.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
             continue
         if fp.suffix.lower() in IGNORE_DOWNLOAD_SUFFIXES:
             continue
-        try:
-            st = fp.stat()
-        except OSError:
-            continue
-        entries.append((st.st_mtime, st.st_size, fp))
+        eff_ts = max(float(st.st_mtime), float(st.st_ctime))
+        entries.append((eff_ts, int(st.st_size), fp))
 
     removed: list[str] = []
     freed = 0
     kept: list[tuple[float, int, Path]] = []
 
-    # Pass 1: age-based TTL eviction (only files older than retention_days)
-    for mtime, sz, fp in entries:
-        if mtime < cutoff:
+    # Pass 1: age-based TTL eviction (protecting files touched within the last hour)
+    for eff_ts, sz, fp in entries:
+        if eff_ts < cutoff and (now - eff_ts) >= 3600:
             try:
                 fp.unlink()
                 seen.pop(fp.name, None)
-                removed.append(fp.name)
+                removed.append(_sanitize_inline(fp.name, 120))
                 freed += sz
                 continue
             except OSError:
                 pass
-        kept.append((mtime, sz, fp))
+        kept.append((eff_ts, sz, fp))
 
-    # Pass 2: total size cap eviction (oldest first; protect files modified within last hour)
+    # Pass 2: total size cap eviction (oldest first; protect files touched within the last hour)
     total_sz = sum(sz for _, sz, _ in kept)
     if total_sz > max_bytes:
         kept.sort(key=lambda x: x[0])
-        for mtime, sz, fp in kept:
+        for eff_ts, sz, fp in kept:
             if total_sz <= max_bytes:
                 break
-            if (now - mtime) < 3600:
+            if (now - eff_ts) < 3600:
                 continue
             try:
                 fp.unlink()
                 seen.pop(fp.name, None)
-                removed.append(fp.name)
+                removed.append(_sanitize_inline(fp.name, 120))
                 freed += sz
                 total_sz -= sz
             except OSError:
@@ -299,10 +385,13 @@ def prune_browser_artifacts(artifacts_dir: Path, *, retention_days: int = 7, now
     cutoff = now - max(1, int(retention_days)) * 86400
     removed = 0
     for fp in sorted(adir.iterdir()):
-        if fp.name.startswith(".") or fp.is_symlink() or not fp.is_file():
+        if fp.name.startswith("."):
             continue
         try:
-            if fp.stat().st_mtime < cutoff:
+            st = fp.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if max(float(st.st_mtime), float(st.st_ctime)) < cutoff:
                 fp.unlink()
                 removed += 1
         except OSError:
@@ -320,17 +409,20 @@ def run_browser_watch_cycle(
     cdp_opener=None,
     now_ts: float | None = None,
 ) -> dict:
-    """Run one complete read-only browser health + session watch + downloads bridge tick."""
+    """Run one complete read-only browser health + session watch + downloads bridge & retention tick."""
     root = Path(root)
     sp = Path(sites_path) if sites_path is not None else (root / "browser-sites.json")
     cfg: dict = {}
+    attention: list[str] = []
     if sp.is_file():
         try:
-            loaded = json.loads(sp.read_text(encoding="utf-8"))
+            loaded = json.loads(sp.read_text(encoding="utf-8-sig"))
             if isinstance(loaded, dict):
                 cfg = loaded
-        except (OSError, ValueError):
-            cfg = {}
+            else:
+                attention.append("浏览器巡检配置 `browser-sites.json` 根节点不是 JSON 对象，已忽略")
+        except (OSError, ValueError) as exc:
+            attention.append(f"浏览器巡检配置 `browser-sites.json` 解析失败（{type(exc).__name__}），请检查语法")
 
     eff_cdp = str(cdp_url or cfg.get("cdp_url") or "http://127.0.0.1:9223")
     eff_dl = Path(downloads_dir) if downloads_dir is not None else Path(
@@ -340,21 +432,24 @@ def run_browser_watch_cycle(
     state = _load_state(state_path)
 
     cdp = check_cdp_health(eff_cdp, opener=cdp_opener)
-    attention: list[str] = []
     if not cdp["ok"]:
         attention.append(f"5060 持久浏览器 CDP 离线（{cdp.get('error', 'unreachable')}），请检查 autoloop-chrome-hub.service")
 
-    sites_out = inspect_watched_sites(
-        cfg.get("sites") if isinstance(cfg.get("sites"), list) else [],
-        state=state,
-        cdp_tabs=cdp.get("tabs") or [],
-        probe_fn=probe_fn,
-    )
-    attention.extend(sites_out["attention"])
+    if cdp["ok"] or callable(probe_fn):
+        sites_out = inspect_watched_sites(
+            cfg.get("sites") if isinstance(cfg.get("sites"), list) else [],
+            state=state,
+            cdp_tabs=cdp.get("tabs") or [],
+            probe_fn=probe_fn,
+        )
+        attention.extend(sites_out["attention"])
+    else:
+        sites_out = {"results": [], "attention": []}
+
     dl_out = scan_browser_downloads(eff_dl, root, state=state)
-    dl_retention = int(cfg.get("download_retention_days") or 14)
-    dl_max_mb = int(cfg.get("download_max_total_mb") or 500)
-    art_retention = int(cfg.get("artifact_retention_days") or 7)
+    dl_retention = _safe_int(cfg.get("download_retention_days"), 14, 1, 365)
+    dl_max_mb = _safe_int(cfg.get("download_max_total_mb"), 500, 10, 50000)
+    art_retention = _safe_int(cfg.get("artifact_retention_days"), 7, 1, 90)
     pruned_dl = prune_old_downloads(
         eff_dl,
         seen_downloads=state.get("seen_downloads"),
