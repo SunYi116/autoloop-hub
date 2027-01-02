@@ -1127,6 +1127,25 @@ class TestPhase2PersonalHub(unittest.TestCase):
             self.assertEqual(r2["downloads_indexed"], [])
             self.assertTrue(any("作业板" in a and "新变化" in a for a in r2["attention"]))
 
+            # Run 3: TTL pruning removes downloads older than retention_days & stale browser artifacts (keeping brain card)
+            import os as _os
+            import time as _time
+            now_t = _time.time()
+            _os.utime(dl_dir / "paper_2027.pdf", (now_t - 20 * 86400, now_t - 20 * 86400))
+            art_dir = root / "browser" / "artifacts"
+            art_dir.mkdir(parents=True)
+            old_shot = art_dir / "old.png"
+            old_shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+            _os.utime(old_shot, (now_t - 10 * 86400, now_t - 10 * 86400))
+
+            r3 = browser_session_watch.run_browser_watch_cycle(
+                root, sites_path=sites_p, downloads_dir=dl_dir, probe_fn=fake_probe, cdp_opener=_FakeOpener(), now_ts=now_t
+            )
+            self.assertIn("paper_2027.pdf", r3["downloads_pruned"])
+            self.assertFalse((dl_dir / "paper_2027.pdf").exists())
+            self.assertEqual(r3["artifacts_pruned"], 1)
+            self.assertFalse(old_shot.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

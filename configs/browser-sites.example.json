@@ -1,6 +1,9 @@
 {
   "cdp_url": "http://127.0.0.1:9223",
   "downloads_dir": "~/SyncBox/inbox/browser-downloads",
+  "download_retention_days": 14,
+  "download_max_total_mb": 500,
+  "artifact_retention_days": 7,
   "sites": [
     {
       "id": "example-portal",

@@ -220,6 +220,96 @@ def scan_browser_downloads(
     return {"indexed": indexed, "total_seen": len(seen)}
 
 
+def prune_old_downloads(
+    downloads_dir: Path,
+    *,
+    seen_downloads: dict[str, str] | None = None,
+    retention_days: int = 14,
+    max_total_mb: int = 500,
+    now_ts: float | None = None,
+) -> dict:
+    """Auto-prune aged or over-cap downloads in SyncBox so 3-machine sync never fills SSDs.
+
+    Keeps lightweight text-only index cards in `brain/portfolio/` while evicting stale/oldest
+    already-indexed binary files (never deletes active `.crdownload`/`.part` or files <1h old).
+    """
+    ddir = Path(downloads_dir).expanduser()
+    if not ddir.is_dir():
+        return {"removed": [], "freed_bytes": 0}
+    now = time.time() if now_ts is None else float(now_ts)
+    cutoff = now - max(1, int(retention_days)) * 86400
+    max_bytes = max(10, int(max_total_mb)) * 1024 * 1024
+    seen = seen_downloads if isinstance(seen_downloads, dict) else {}
+
+    entries: list[tuple[float, int, Path]] = []
+    for fp in sorted(ddir.iterdir()):
+        if fp.name.startswith(".") or fp.is_symlink() or not fp.is_file():
+            continue
+        if fp.suffix.lower() in IGNORE_DOWNLOAD_SUFFIXES:
+            continue
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+        entries.append((st.st_mtime, st.st_size, fp))
+
+    removed: list[str] = []
+    freed = 0
+    kept: list[tuple[float, int, Path]] = []
+
+    # Pass 1: age-based TTL eviction (only files older than retention_days)
+    for mtime, sz, fp in entries:
+        if mtime < cutoff:
+            try:
+                fp.unlink()
+                seen.pop(fp.name, None)
+                removed.append(fp.name)
+                freed += sz
+                continue
+            except OSError:
+                pass
+        kept.append((mtime, sz, fp))
+
+    # Pass 2: total size cap eviction (oldest first; protect files modified within last hour)
+    total_sz = sum(sz for _, sz, _ in kept)
+    if total_sz > max_bytes:
+        kept.sort(key=lambda x: x[0])
+        for mtime, sz, fp in kept:
+            if total_sz <= max_bytes:
+                break
+            if (now - mtime) < 3600:
+                continue
+            try:
+                fp.unlink()
+                seen.pop(fp.name, None)
+                removed.append(fp.name)
+                freed += sz
+                total_sz -= sz
+            except OSError:
+                pass
+    return {"removed": removed, "freed_bytes": freed}
+
+
+def prune_browser_artifacts(artifacts_dir: Path, *, retention_days: int = 7, now_ts: float | None = None) -> int:
+    """Delete stale temporary Playwright screenshots/traces older than retention_days."""
+    adir = Path(artifacts_dir).expanduser()
+    if not adir.is_dir():
+        return 0
+    now = time.time() if now_ts is None else float(now_ts)
+    cutoff = now - max(1, int(retention_days)) * 86400
+    removed = 0
+    for fp in sorted(adir.iterdir()):
+        if fp.name.startswith(".") or fp.is_symlink() or not fp.is_file():
+            continue
+        try:
+            if fp.stat().st_mtime < cutoff:
+                fp.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def run_browser_watch_cycle(
     root: Path,
     *,
@@ -228,6 +318,7 @@ def run_browser_watch_cycle(
     cdp_url: str | None = None,
     probe_fn=None,
     cdp_opener=None,
+    now_ts: float | None = None,
 ) -> dict:
     """Run one complete read-only browser health + session watch + downloads bridge tick."""
     root = Path(root)
@@ -261,6 +352,17 @@ def run_browser_watch_cycle(
     )
     attention.extend(sites_out["attention"])
     dl_out = scan_browser_downloads(eff_dl, root, state=state)
+    dl_retention = int(cfg.get("download_retention_days") or 14)
+    dl_max_mb = int(cfg.get("download_max_total_mb") or 500)
+    art_retention = int(cfg.get("artifact_retention_days") or 7)
+    pruned_dl = prune_old_downloads(
+        eff_dl,
+        seen_downloads=state.get("seen_downloads"),
+        retention_days=dl_retention,
+        max_total_mb=dl_max_mb,
+        now_ts=now_ts,
+    )
+    pruned_art = prune_browser_artifacts(root / "browser" / "artifacts", retention_days=art_retention, now_ts=now_ts)
     _save_state(state_path, state)
 
     report = {
@@ -269,6 +371,9 @@ def run_browser_watch_cycle(
         "cdp": {"ok": cdp["ok"], "browser": cdp.get("browser", ""), "page_tabs": cdp.get("page_tabs", 0)},
         "sites": sites_out["results"],
         "downloads_indexed": dl_out["indexed"],
+        "downloads_pruned": pruned_dl["removed"],
+        "downloads_freed_bytes": pruned_dl["freed_bytes"],
+        "artifacts_pruned": pruned_art,
         "attention": attention,
     }
     harvest_collector.write_private_text(
