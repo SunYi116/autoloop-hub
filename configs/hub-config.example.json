@@ -51,7 +51,10 @@
     "enabled": true,
     "node_capabilities": ["linux-text"],
     "max_concurrent": 2,
-    "deliverables_dir": "deliverables/routine"
+    "deliverables_dir": "deliverables/routine",
+    "verify_enabled": true,
+    "max_verify_rounds": 2,
+    "render_visual": true
   },
   "mobile_intake": {
     "enabled": false,

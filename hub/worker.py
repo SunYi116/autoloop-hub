@@ -14,6 +14,7 @@ import time
 
 import brain_index
 import claude_bridge
+import codex_failover
 import gemini_bridge
 import hub_config
 import lane_policy
@@ -527,40 +528,83 @@ def review_candidate(task, root, folder, sha):
         )
         call = telemetry.start('codex-task-review',TASK_MODEL,task['id'])
         status = None
+        reviewer_slot = 'linux:codex'
+        used_failover = False
         try:
-            parsed = None
-            try:
-                with stdout.open('w') as out, stderr.open('w') as err:
-                    run = sp.run([str(CODEX),'exec','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories',
-                                  '--sandbox','read-only','-m',TASK_MODEL,'--json','--output-schema',str(schema),
-                                  '-c','model_reasoning_effort="high"','-c','approval_policy="never"',
-                                  '-o',str(report),'-'],input=prompt,text=True,cwd=folder,env=hub_config.sandbox_subprocess_env(),
-                                 stdout=out,stderr=err,timeout=REVIEW_TIMEOUT)
-                if run.returncode:
-                    diagnostic = stderr.read_text(encoding='utf-8') + stdout.read_text(encoding='utf-8')
-                    if re.search(r'rate limit|usage limit|limit reached|hit your limit|\b429\b', diagnostic, re.I):
-                        status = 429
-                        raise claude_bridge.BridgeFailure('codex_review_limit', 'Codex 审查达到用量限制。')
-                    raise ValueError('Codex exited without a valid review')
-                parsed = _parse_review_payload(json.loads(report.read_text(encoding='utf-8')))
-            except sp.TimeoutExpired:
-                parsed = _salvage_review_stdout(stdout)
-                if parsed is None:
-                    raise
-            if parsed is None:
-                raise ValueError('Invalid review findings')
-            verdict = {'sha':sha,'findings':parsed['findings'],'suggestions':parsed['suggestions']}
+            review_env = hub_config.sandbox_subprocess_env()
+            cmd_args = [
+                str(CODEX), 'exec', '--ephemeral', '--ignore-user-config', *hub_config.codex_provider_args(),
+                '--disable', 'memories', '--sandbox', 'read-only', '-m', TASK_MODEL, '--json',
+                '--output-schema', str(schema), '-c', 'model_reasoning_effort="high"',
+                '-c', 'approval_policy="never"', '-o', str(report), '-',
+            ]
+
+            def _primary_codex_review():
+                ok_env, env_err = codex_failover.check_codex_provider_env(review_env)
+                if not ok_env:
+                    return None, codex_failover.classify_codex_failure(env_err, returncode=1)
+                run_res = codex_failover.run_subprocess_safe(
+                    cmd_args,
+                    input_text=prompt,
+                    cwd=folder,
+                    env=review_env,
+                    stdout_path=stdout,
+                    stderr_path=stderr,
+                    timeout=REVIEW_TIMEOUT,
+                )
+                if run_res['timed_out']:
+                    salvaged = _salvage_review_stdout(stdout)
+                    if salvaged is not None:
+                        return salvaged, {'category': 'ok', 'is_quota': False, 'summary': 'salvaged'}
+                    return None, codex_failover.classify_codex_failure(run_res['stderr'], timed_out=True)
+                err_txt = stderr.read_text(encoding='utf-8', errors='replace') if stderr.is_file() else ''
+                out_txt = stdout.read_text(encoding='utf-8', errors='replace') if stdout.is_file() else ''
+                if run_res['returncode']:
+                    return None, codex_failover.classify_codex_failure(err_txt, out_txt, returncode=run_res['returncode'])
+                try:
+                    parsed_local = _parse_review_payload(json.loads(report.read_text(encoding='utf-8')))
+                except (OSError, ValueError, KeyError):
+                    parsed_local = _salvage_review_stdout(stdout)
+                if parsed_local is None:
+                    return None, {'category': 'runtime', 'is_quota': False, 'summary': 'Invalid review payload'}
+                return parsed_local, {'category': 'ok', 'is_quota': False, 'summary': 'ok'}
+
+            fallbacks = [('linux:dsh', lambda: codex_failover.run_deepseek_review_fallback(prompt))]
+            fo = codex_failover.review_with_failover(
+                _primary_codex_review,
+                primary_slot='linux:codex',
+                fallback_reviewers=fallbacks,
+            )
+            if not fo['ok']:
+                pfail = fo.get('primary_failure') or {}
+                if pfail.get('is_quota'):
+                    status = 429
+                    raise claude_bridge.BridgeFailure('codex_review_limit', 'Codex 审查达到用量/余额限制且备用槽位不可用。')
+                raise ValueError(str(pfail.get('summary') or 'Codex exited without a valid review'))
+
+            parsed = fo['verdict']
+            reviewer_slot = str(fo.get('slot') or 'linux:codex')
+            used_failover = bool(fo.get('failover'))
+            verdict = {
+                'sha': sha,
+                'findings': parsed['findings'],
+                'suggestions': parsed['suggestions'],
+                'reviewer_slot': reviewer_slot,
+                'failover': used_failover,
+            }
             pending = receipt_path.with_suffix('.next')
             pending.write_text(json.dumps(verdict,ensure_ascii=False), encoding='utf-8')
             pending.replace(receipt_path)
             status = 200
+        except claude_bridge.BridgeFailure:
+            raise
         except (OSError, ValueError, KeyError, sp.SubprocessError) as error:
-            raise claude_bridge.BridgeFailure('review_unavailable', 'Codex 未完成独立审查。') from error
+            raise claude_bridge.BridgeFailure('review_unavailable', 'Codex 未完成独立审查且备用槽位不可用。') from error
         finally:
             telemetry.finish(call,codex_usage(stdout) if stdout.is_file() else None,status)
     if verdict['findings']:
         raise claude_bridge.BridgeFailure('review_failed','Codex 审查提出问题：'+verdict['findings'][0][:300])
-    telemetry.step(task,'codex_review_passed',TASK_MODEL)
+    telemetry.step(task,'failover_review_passed' if verdict.get('failover') else 'codex_review_passed', verdict.get('reviewer_slot') or TASK_MODEL)
 
 def split_proposal(report):
     prefix='AUTOLOOP_NEXT_TASK '

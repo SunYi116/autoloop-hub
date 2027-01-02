@@ -25,6 +25,8 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
 import brain_index  # noqa: E402
 import hub_config  # noqa: E402
 import memory_funnel  # noqa: E402
+import routine_verifier  # noqa: E402
+import step_graph  # noqa: E402
 import tasks  # noqa: E402
 
 ROOT = hub_config.ROOT
@@ -67,6 +69,10 @@ def _deepseek_routine_executor(task: dict, domain_ctx: dict) -> dict:
         prompt += "\n【近期同类成品索引（供衔接参考）】\n" + "\n".join(p["content"] for p in domain_ctx["portfolio"]) + "\n"
     if spec.get("attachments"):
         prompt += "\n【附件摘要】\n" + json.dumps(spec["attachments"], ensure_ascii=False)[:2000] + "\n"
+    if domain_ctx.get("repair_feedback"):
+        prompt += "\n【独立验收退回问题（必须逐条修复，不可敷衍）】\n" + "\n".join(
+            f"- {x}" for x in domain_ctx["repair_feedback"]
+        ) + "\n"
     prompt += "\n请直接输出可直接使用的中文 Markdown 成品内容，去 AI 味、不说套话。"
 
     body = json.dumps({
@@ -102,9 +108,16 @@ def run_routine_once(
     *,
     node_capabilities: list[str] | None = None,
     executor=None,
+    verifier=None,
+    step_runner=None,
     force: bool = False,
 ) -> dict:
-    """Claim and execute at most one capability-matching `kind='routine'` task."""
+    """Claim and execute at most one capability-matching `kind='routine'` task.
+
+    Enforces independent Verification + auto-repair loop (up to `max_verify_rounds`) before
+    marking `done`, and supports checkpointed intra-task Step-DAG execution when `spec.steps`
+    or `spec.pipeline` is declared.
+    """
     root = Path(root)
     cfg = hub_config.routine_config()
     if not force and not cfg.get("enabled", True):
@@ -133,19 +146,109 @@ def run_routine_once(
     domain = str(spec.get("domain") or "general")
     domain_ctx = memory_funnel.load_domain_context(root / "brain", domain, f"{task['title']}\n{task['goal']}", limit=3)
     exec_fn = executor or _deepseek_routine_executor
+    deliv_dir = root / str(cfg.get("deliverables_dir") or "deliverables/routine")
+    deliv_dir.mkdir(parents=True, exist_ok=True)
+    verify_enabled = bool(spec.get("verify_enabled", cfg.get("verify_enabled", True)))
+    max_rounds = max(1, min(4, int(spec.get("max_verify_rounds") or cfg.get("max_verify_rounds") or 2)))
+    render_visual = bool(spec.get("render_visual", cfg.get("render_visual", True)))
 
     try:
-        outcome = exec_fn(task, domain_ctx)
-        content_md = str(outcome.get("content_md") or "").strip()
-        deliv_dir = root / str(cfg.get("deliverables_dir") or "deliverables/routine")
-        deliv_dir.mkdir(parents=True, exist_ok=True)
+        # Optional intra-task checkpointed Step-DAG mode (local step retry without re-running completed upstream steps)
+        step_report = None
+        if (spec.get("steps") or spec.get("pipeline")) and callable(step_runner):
+            raw_steps = spec.get("steps") or spec.get("pipeline")
+            ckpt_dir = root / "state" / "checkpoints"
+            step_report = step_graph.run_step_graph(
+                task["id"],
+                raw_steps,
+                step_runner,
+                checkpoint_dir=ckpt_dir,
+                work_dir=deliv_dir,
+                invalidate_from=spec.get("invalidate_from"),
+                max_parallel=int(spec.get("step_max_parallel") or 2),
+                fail_fast=bool(spec.get("step_fail_fast", False)),
+            )
+            if not step_report["ok"]:
+                err_items = [f"{k}: {v}" for k, v in step_report["failed"].items()]
+                err_msg = brain_index.sanitize_brain_text("步骤图执行失败（已保存上游检查点，重试将只重跑失败格）：" + "; ".join(err_items))[:260]
+                tasks.finish(
+                    db,
+                    task["id"],
+                    "blocked",
+                    {"completed": "子步骤部分完成，检查点已保存", "step_graph": step_report, "next": err_msg},
+                    err_msg,
+                )
+                return {"status": "blocked", "task_id": task["id"], "error": err_msg, "step_graph": step_report}
+            domain_ctx["step_outputs"] = step_report["steps"]
+
+        outcome: dict = {}
+        verdict: dict = {"verdict": "APPROVE", "approved": True, "blocking_issues": [], "evidence_summary": "跳过独立验收"}
         out_file = deliv_dir / f"{task['id']}.md"
-        out_file.write_text(content_md + "\n", encoding="utf-8")
+        artifact_path: Path = out_file
+        rounds_run = 0
+        repair_feedback: list[str] = []
+
+        for round_idx in range(1, max_rounds + 1):
+            rounds_run = round_idx
+            round_ctx = dict(domain_ctx)
+            if repair_feedback:
+                round_ctx["repair_feedback"] = list(repair_feedback)
+                round_ctx["repair_round"] = round_idx
+            outcome = exec_fn(task, round_ctx)
+            content_md = str(outcome.get("content_md") or "").strip()
+            if outcome.get("artifact_path"):
+                artifact_path = Path(str(outcome["artifact_path"]))
+                if not artifact_path.is_absolute():
+                    artifact_path = (root / artifact_path).resolve()
+            else:
+                out_file.write_text(content_md + "\n", encoding="utf-8")
+                artifact_path = out_file
+
+            if not verify_enabled:
+                break
+            if callable(verifier):
+                verdict = verifier(task, artifact_path, content_md, spec)
+            else:
+                verdict = routine_verifier.verify_deliverable(
+                    task,
+                    artifact_path,
+                    content_md=content_md,
+                    spec=spec,
+                    render_visual=render_visual,
+                )
+            if verdict.get("approved"):
+                break
+            repair_feedback = list(verdict.get("blocking_issues") or ["独立验收未通过"])
+
+        if verify_enabled and not verdict.get("approved"):
+            issues = list(verdict.get("blocking_issues") or ["独立验收未通过"])
+            err_msg = brain_index.sanitize_brain_text(
+                f"独立验收经 {rounds_run} 轮自修仍未通过：" + "；".join(issues[:3])
+            )[:260]
+            tasks.finish(
+                db,
+                task["id"],
+                "blocked",
+                {
+                    "completed": f"已生成草稿但未通过独立验收（{rounds_run} 轮）",
+                    "verification": verdict,
+                    "blocking_issues": issues,
+                    "next": err_msg,
+                },
+                err_msg,
+            )
+            return {"status": "blocked", "task_id": task["id"], "error": err_msg, "verification": verdict}
+
         rel_ref = outcome.get("deliverable_ref") or f"{cfg.get('deliverables_dir', 'deliverables/routine')}/{task['id']}.md"
+        ver_evidence = (
+            f"独立验收通过（第 {rounds_run} 轮）：{verdict.get('evidence_summary', '机械与复审通过')}"
+            if verify_enabled
+            else str(outcome.get("verification") or "已完成生成与基础校验")
+        )
         card = render_delivery_card(
             task,
             summary=str(outcome.get("summary") or task["title"]),
-            verification=str(outcome.get("verification") or "已完成生成与基础校验"),
+            verification=ver_evidence,
             deliverable_ref=str(rel_ref),
             caveats=str(outcome.get("caveats") or "无"),
         )
@@ -162,8 +265,20 @@ def run_routine_once(
             "deliverable": str(rel_ref),
             "portfolio_note": port["stem"],
             "capability": str(spec.get("capability") or "linux-text"),
+            "verification": {
+                "verdict": verdict.get("verdict", "APPROVE"),
+                "rounds": rounds_run,
+                "evidence_summary": verdict.get("evidence_summary", ""),
+                "suggestions": verdict.get("suggestions", []),
+            },
             "next": "查看成品；如有修改偏好可直接回复，将进入夜间记忆漏斗。",
         }
+        if step_report is not None:
+            res["step_graph"] = {
+                "completed": step_report["completed"],
+                "skipped_cached": step_report["skipped_cached"],
+                "checkpoint_path": step_report["checkpoint_path"],
+            }
         tasks.finish(db, task["id"], "done", res)
         return {"status": "done", "task_id": task["id"], "delivery_card": card, "result": res}
     except Exception as exc:

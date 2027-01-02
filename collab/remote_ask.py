@@ -8,9 +8,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -282,6 +284,99 @@ def codex_provider_overrides() -> list[str]:
     return flags
 
 
+def _codex_provider_env_key() -> tuple[str | None, str | None]:
+    """Return (provider_name, env_key) from $CODEX_HOME/config.toml if a custom provider declares env_key."""
+    codex_home = Path(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"))
+    cfg_path = codex_home / "config.toml"
+    if not cfg_path.is_file():
+        return None, None
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    provider, providers = _parse_codex_provider_config(text)
+    if not provider or provider == "openai":
+        return provider, None
+    pcfg = providers.get(provider)
+    if isinstance(pcfg, dict) and isinstance(pcfg.get("env_key"), str) and pcfg["env_key"].strip():
+        return provider, pcfg["env_key"].strip()
+    return provider, None
+
+
+def _kill_proc_group(proc: subprocess.Popen, grace_s: float = 2.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.time() + max(0.2, grace_s)
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.1)
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_popen_with_group(
+    cmd: list[str],
+    *,
+    input_text: str | None = None,
+    cwd: str | None = None,
+    timeout: float = 600,
+) -> tuple[int, str, str, bool]:
+    popen_kw: dict = {
+        "cwd": cwd,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name != "nt":
+        popen_kw["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kw)
+    try:
+        out, err = proc.communicate(input=input_text, timeout=timeout)
+        return proc.returncode, out or "", err or "", False
+    except subprocess.TimeoutExpired:
+        _kill_proc_group(proc)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        return -1, "", f"timeout after {timeout}s (process group terminated)", True
+
+
+def _classify_codex_err(err_text: str, timed_out: bool = False) -> str:
+    if timed_out:
+        return "timeout"
+    low = (err_text or "").lower()
+    if any(k in low for k in ("out of credits", "add credits", "rate limit", "usage limit", "insufficient_quota", "429")):
+        return "quota_or_credits"
+    if any(k in low for k in ("failed to refresh token", "missing environment variable", "unauthorized", "401", "403")):
+        return "auth"
+    if any(k in low for k in ("timed out", "connection refused", "connection reset", "proxy", "dns")):
+        return "network"
+    return "runtime"
+
+
 def build_codex_cmd(req: dict, codex_bin: str, out_path: Path) -> list[str]:
     mode = req.get("mode", "review")
     model = req.get("model") or os.environ.get("AUTOLOOP_CODEX_MODEL") or "gpt-6.2-sol"
@@ -290,6 +385,7 @@ def build_codex_cmd(req: dict, codex_bin: str, out_path: Path) -> list[str]:
     return [
         codex_bin,
         "exec",
+        "--ephemeral",
         "--ignore-user-config",
         *codex_provider_overrides(),
         "--disable", "memories",
@@ -314,27 +410,19 @@ def run_gemini(req: dict) -> dict:
         return {"ok": True, "dry_run": True, "cmd": cmd}
     with tempfile.TemporaryDirectory(prefix="autoloop-gemini-") as workdir:
         try:
-            res = subprocess.run(
-                cmd,
-                cwd=workdir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=wait + 15,
-            )
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": f"timeout after {wait}s"}
+            rc, out_s, err_s, timed_out = _run_popen_with_group(cmd, cwd=workdir, timeout=wait + 15)
         except OSError as exc:
             return {"ok": False, "error": f"failed to launch agy: {exc}"}
+        if timed_out:
+            return {"ok": False, "error": f"timeout after {wait}s", "error_category": "timeout"}
     try:
-        data = json.loads(res.stdout)
+        data = json.loads(out_s)
     except ValueError:
         data = {}
-    if res.returncode == 0 and data.get("status") == "SUCCESS":
+    if rc == 0 and data.get("status") == "SUCCESS":
         return {"ok": True, "response": data.get("response", ""), "duration": data.get("duration_seconds")}
-    msg = (res.stderr + " " + str(data.get("error", ""))).strip()
-    return {"ok": False, "error": msg or f"agy exited {res.returncode}"}
+    msg = (err_s + " " + str(data.get("error", ""))).strip()
+    return {"ok": False, "error": msg or f"agy exited {rc}"}
 
 
 def run_codex(req: dict) -> dict:
@@ -342,33 +430,39 @@ def run_codex(req: dict) -> dict:
     try:
         codex_bin = resolve_cli(req.get("bin"), "CODEX_BIN", "codex")
     except FileNotFoundError as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": str(exc), "error_category": "runtime"}
     cwd = os.path.expanduser(req.get("cwd") or ".")
     if not Path(cwd).is_dir():
-        return {"ok": False, "error": f"working directory not found: {cwd}"}
+        return {"ok": False, "error": f"working directory not found: {cwd}", "error_category": "runtime"}
     with tempfile.NamedTemporaryFile(prefix="autoloop-codex-out-", suffix=".md", delete=False) as tf:
         out_path = Path(tf.name)
     try:
         cmd = build_codex_cmd(req, codex_bin, out_path)
         if req.get("dry_run"):
             return {"ok": True, "dry_run": True, "cwd": cwd, "cmd": cmd}
-        res = subprocess.run(
+        # Fast-fail preflight if custom codex_provider requires an env_key that is missing from env
+        prov_name, env_key = _codex_provider_env_key()
+        if env_key and not (os.environ.get(env_key) or "").strip():
+            return {
+                "ok": False,
+                "error": f"Missing environment variable `{env_key}` for Codex provider `{prov_name}` (load shell env or switch reviewer slot)",
+                "error_category": "auth",
+            }
+        rc, out_s, err_s, timed_out = _run_popen_with_group(
             cmd,
-            input=req["prompt"],
+            input_text=req["prompt"],
             cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=wait,
         )
+        if timed_out:
+            return {"ok": False, "error": f"timeout after {wait}s (process group terminated)", "error_category": "timeout"}
         reply = out_path.read_text(encoding="utf-8").strip() if out_path.exists() else ""
-        if res.returncode == 0 and reply:
+        if rc == 0 and reply:
             return {"ok": True, "response": reply}
-        err = (res.stderr or res.stdout or f"codex exited {res.returncode}").strip()
-        return {"ok": False, "error": err[-1200:]}
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"timeout after {wait}s"}
+        err = (err_s or out_s or f"codex exited {rc}").strip()
+        return {"ok": False, "error": err[-1200:], "error_category": _classify_codex_err(err, False)}
+    except OSError as exc:
+        return {"ok": False, "error": f"failed to launch codex: {exc}", "error_category": "runtime"}
     finally:
         out_path.unlink(missing_ok=True)
 
