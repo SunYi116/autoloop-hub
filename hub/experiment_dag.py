@@ -90,6 +90,7 @@ def enqueue_experiment_pipeline(
         raise ValueError("train_tasks must be a list")
 
     notify_feishu = bool(pipeline.get("notify_feishu", True))
+    staged_payloads: list[tuple[str, dict]] = []
     train_ids: list[str] = []
     for idx, tdef in enumerate(train_defs):
         if not isinstance(tdef, dict):
@@ -109,8 +110,8 @@ def enqueue_experiment_pipeline(
         deps = list(tdef.get("dependencies") or [])
         if idx > 0 and tdef.get("chain_prev", False):
             deps = list(dict.fromkeys(deps + [train_ids[-1]]))
-        created = tasks.add(
-            db,
+        staged_payloads.append((
+            "train",
             {
                 "id": tid,
                 "repo": repo,
@@ -123,9 +124,8 @@ def enqueue_experiment_pipeline(
                 "spec": tspec,
                 "not_before": HOLD_NOT_BEFORE if redline else tdef.get("not_before"),
             },
-            source=source,
-        )
-        train_ids.append(created)
+        ))
+        train_ids.append(tid)
 
     eval_id: str | None = None
     eval_def = pipeline.get("val_eval")
@@ -144,8 +144,8 @@ def enqueue_experiment_pipeline(
             raise ValueError(f"Refusing to auto-enqueue redline eval stage: {eid}")
         espec["auto_accept"] = False if redline else bool(espec.get("auto_accept", True))
         deps = list(dict.fromkeys(list(eval_def.get("dependencies") or []) + train_ids))
-        eval_id = tasks.add(
-            db,
+        staged_payloads.append((
+            "eval",
             {
                 "id": eid,
                 "repo": repo,
@@ -158,8 +158,8 @@ def enqueue_experiment_pipeline(
                 "spec": espec,
                 "not_before": HOLD_NOT_BEFORE if redline else eval_def.get("not_before"),
             },
-            source=source,
-        )
+        ))
+        eval_id = eid
 
     archive_id: str | None = None
     arch_def = pipeline.get("archive_pr")
@@ -167,8 +167,8 @@ def enqueue_experiment_pipeline(
         aid = str(arch_def.get("id") or f"{pid}-archive-results").strip()
         upstream = [eval_id] if eval_id else list(train_ids)
         deps = list(dict.fromkeys(list(arch_def.get("dependencies") or []) + upstream))
-        archive_id = tasks.add(
-            db,
+        staged_payloads.append((
+            "archive",
             {
                 "id": aid,
                 "repo": repo,
@@ -185,20 +185,33 @@ def enqueue_experiment_pipeline(
                 "priority": int(arch_def.get("priority", 2)),
                 "dependencies": deps,
             },
-            source=source,
-        )
+        ))
+        archive_id = aid
 
-    task_ids = list(train_ids)
-    if eval_id:
-        task_ids.append(eval_id)
-    if archive_id:
-        task_ids.append(archive_id)
+    # Commit only after ALL stages pass redline and schema validation (no partial DB writes on rejection).
+    created_trains: list[str] = []
+    created_eval: str | None = None
+    created_archive: str | None = None
+    for role, payload in staged_payloads:
+        created = tasks.add(db, payload, source=source)
+        if role == "train":
+            created_trains.append(created)
+        elif role == "eval":
+            created_eval = created
+        elif role == "archive":
+            created_archive = created
+
+    task_ids = list(created_trains)
+    if created_eval:
+        task_ids.append(created_eval)
+    if created_archive:
+        task_ids.append(created_archive)
     return {
         "ok": True,
         "pipeline_id": pid,
-        "train_ids": train_ids,
-        "eval_id": eval_id,
-        "archive_id": archive_id,
+        "train_ids": created_trains,
+        "eval_id": created_eval,
+        "archive_id": created_archive,
         "task_ids": task_ids,
     }
 
@@ -264,7 +277,7 @@ def on_experiment_accepted(
     spec: dict,
     receipt: dict,
     *,
-    root: Path = ROOT,
+    root: Path | None = None,
     runner=None,
 ) -> dict:
     """Post-accept hook called by `gpu_worker.py` after `tasks.accept(db, identity)`.
@@ -274,7 +287,11 @@ def on_experiment_accepted(
     3. If `spec.notify_feishu` is true and `feishu_chat.enabled=true`, pushes a deduplicated
        conclusion card to domestic Feishu DM.
     """
-    root = Path(root)
+    if root is not None:
+        resolved_root = Path(root)
+    else:
+        resolved_root = tasks.ROOT.parent if tasks.ROOT.name == "tasks" else hub_config.ROOT
+    root = resolved_root
     pid = str(spec.get("pipeline_id") or task.get("id") or "exp").strip()
     enqueued_followups: list[str] = []
 
@@ -284,13 +301,11 @@ def on_experiment_accepted(
             if not isinstance(fdef, dict):
                 continue
             fid = str(fdef.get("id") or f"{task['id']}-next-{idx + 1}").strip()
-            fspec = dict(fdef.get("spec") or {}) if fdef.get("kind", "experiment") == "experiment" else {}
+            fkind = str(fdef.get("kind") or "experiment").strip()
+            fspec = dict(fdef.get("spec") or {}) if fkind == "experiment" else {}
             redline = is_redline_experiment_stage({**fdef, "id": fid, "spec": fspec})
-            if redline:
-                # Never silently unlock redline follow-ups; gate with far-future not_before + auto_accept=False
-                if fdef.get("kind", "experiment") == "experiment":
-                    fspec["auto_accept"] = False
-            fkind = str(fdef.get("kind") or "experiment")
+            if redline and fkind == "experiment":
+                fspec["auto_accept"] = False
             if fkind == "experiment":
                 fspec.setdefault("pipeline_id", pid)
             payload = {
@@ -362,7 +377,10 @@ def main(argv: list[str] | None = None) -> int:
             _safe_print_json(res)
             return 0
         md = render_experiment_comparison_md(db, args.pipeline_id)
-        print(md)
+        try:
+            print(md)
+        except UnicodeEncodeError:
+            print(md.encode("ascii", "replace").decode("ascii"))
         return 0
 
 

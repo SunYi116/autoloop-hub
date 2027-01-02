@@ -71,7 +71,8 @@ class TestExperimentDag(unittest.TestCase):
                 self.assertEqual(row_ar["kind"], "develop")
                 self.assertEqual(json.loads(row_ar["dependencies"]), ["s2-val-eval"])
 
-                # 2. Redline test/heldout eval is REJECTED by default
+                # 2. Redline test/heldout eval is REJECTED atomically (even with non-empty train_tasks -> 0 partial DB rows!)
+                before_cnt = db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
                 with self.assertRaises(ValueError):
                     experiment_dag.enqueue_experiment_pipeline(
                         db,
@@ -79,10 +80,12 @@ class TestExperimentDag(unittest.TestCase):
                             "pipeline_id": "bad-test-pipe",
                             "repo": "org/demo-research",
                             "runner": "demo-runner",
-                            "train_tasks": [],
+                            "train_tasks": [{"id": "bad-partial-train", "title": "Should not persist"}],
                             "val_eval": {"id": "bad-heldout-eval", "title": "Final heldout eval", "spec": {"split": "test"}},
                         },
                     )
+                after_cnt = db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+                self.assertEqual(after_cnt, before_cnt, "Rejected pipeline must not leave partial train tasks in tasks.db")
 
                 # 3. With gate_redline=True, redline stage is pinned with far-future not_before & auto_accept=False
                 gated = experiment_dag.enqueue_experiment_pipeline(
