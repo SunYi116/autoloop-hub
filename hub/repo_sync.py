@@ -52,7 +52,7 @@ def _chmod_0600(path: Path) -> None:
 
 def _write_json_atomic(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     _chmod_0600(tmp)
     tmp.replace(path)
@@ -143,7 +143,13 @@ def sync_repos_into_config(
         eff_policy.get("default_blocked_paths")
         or [".env", ".env.*", "**/.env", "**/.env.*", "*.pem", "*.key", "*.pt", "*.ckpt", "*.safetensors"]
     )
-    default_auto_deliver = bool(eff_policy.get("auto_deliver_labels", False))
+    raw_auto_deliver = eff_policy.get("auto_deliver_labels", [])
+    if isinstance(raw_auto_deliver, list):
+        default_auto_deliver = [str(x).strip() for x in raw_auto_deliver if str(x).strip()]
+    elif raw_auto_deliver is True:
+        default_auto_deliver = ["deliver", "autofix"]
+    else:
+        default_auto_deliver = []
 
     repos_map = cfg.get("repos")
     if not isinstance(repos_map, dict):
@@ -249,14 +255,15 @@ def sync_repos_into_config(
 
     config_changed = bool(newly_added)
     if not dry_run:
-        if config_changed:
-            if cfg_path.is_file():
-                bak = cfg_path.with_suffix(".json.bak-repo-sync")
-                bak.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
-                _chmod_0600(bak)
-            _write_json_atomic(cfg_path, cfg)
-        if inventory_path is not None:
-            _write_json_atomic(Path(inventory_path), inventory)
+        with hub_config.file_lock(cfg_path.with_suffix(".lock"), blocking=True):
+            if config_changed:
+                if cfg_path.is_file():
+                    bak = cfg_path.with_suffix(".json.bak-repo-sync")
+                    bak.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+                    _chmod_0600(bak)
+                _write_json_atomic(cfg_path, cfg)
+            if inventory_path is not None:
+                _write_json_atomic(Path(inventory_path), inventory)
 
     return {
         "ok": True,

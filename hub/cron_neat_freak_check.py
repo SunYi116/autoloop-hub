@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     # 1. Check 3-model rules sync status
     sync_script = ROOT / "bin" / "sync_agent_rules.py"
     if sync_script.exists():
-        r = subprocess.run(["python3", str(sync_script), "--check"], text=True, capture_output=True)
+        r = subprocess.run([sys.executable, str(sync_script), "--check"], text=True, encoding="utf-8", errors="replace", capture_output=True)
         if r.returncode != 0:
             issues.append("三端规则失同步：" + (r.stdout + r.stderr).strip()[:200])
 
@@ -218,14 +218,16 @@ def main(argv: list[str] | None = None) -> int:
                 cnt_r = subprocess.run(["git", "rev-list", "--count", f"{last_sync}..{head_sha}"], cwd=mirror, text=True, capture_output=True)
                 new_commits = int(cnt_r.stdout.strip()) if cnt_r.returncode == 0 and cnt_r.stdout.strip().isdigit() else 0
                 if new_commits >= 3:
-                    import sqlite3
                     sys.path.insert(0, str(ROOT / "bin"))
                     import tasks
-                    conn = sqlite3.connect(str(db_path))
-                    prefix = f"{repo_name}-weekly-docs-sync-"
+                    conn = tasks.connect()
+                    safe_repo_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", repo_name).strip("-") or "repo"
+                    prefix = f"{safe_repo_slug}-weekly-docs-sync-"
                     active = conn.execute("SELECT id FROM tasks WHERE id LIKE ? AND state IN ('ready','running','review','blocked')", (prefix + "%",)).fetchone()
                     if not active:
                         tid = prefix + time.strftime("%Y%m%d")
+                        if conn.execute("SELECT 1 FROM tasks WHERE id=?", (tid,)).fetchone():
+                            tid = f"{tid}-{head_sha[:6]}"
                         task_obj = {
                             "id": tid,
                             "title": f"{repo_name}｜周度文档对齐（README 与项目文档，{new_commits} 项新合入）",
@@ -240,9 +242,12 @@ def main(argv: list[str] | None = None) -> int:
                             ),
                             "acceptance": "1. 仓库校验命令全绿；2. 仅改动文档文件（*.md），且所有提及脚本/路径在仓库真实存在；3. 无敏感信息或红线违例。",
                         }
-                        tasks.add(conn, task_obj, source="weekly-neat-freak")
-                        sync_state.write_text(head_sha + "\n", encoding="utf-8")
-                        enqueued_docs_task = tid
+                        try:
+                            tasks.add(conn, task_obj, source="weekly-neat-freak")
+                            sync_state.write_text(head_sha + "\n", encoding="utf-8")
+                            enqueued_docs_task = tid
+                        except ValueError as exc:
+                            issues.append(f"周度文档对齐入队失败：{str(exc)[:120]}")
                     conn.close()
 
     record = {

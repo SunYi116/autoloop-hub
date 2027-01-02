@@ -42,7 +42,7 @@ import skill_registry  # noqa: E402
 import tasks  # noqa: E402
 
 ROOT = hub_config.ROOT
-ALLOWED_CHAT_ACTIONS = frozenset({"intake_todo", "enqueue_routine", "capture_preference", "update_self_note", "evolve_skill", "batch_reply"})
+ALLOWED_CHAT_ACTIONS = frozenset({"intake_todo", "enqueue_routine", "capture_preference", "update_self_note", "evolve_skill"})
 TEXT_PREVIEW_EXTS = frozenset({".md", ".txt", ".json", ".csv", ".tsv", ".py", ".yaml", ".yml", ".log"})
 _BATCH_ALL_RE = re.compile(r"^\s*(?:全按推荐|全部推荐|全选推荐|all\s+recommended|ok\s+all)\s*$", re.I)
 _BATCH_ITEM_RE = re.compile(r"(\d+)\s*[:：\-]?\s*([ABCabc]|跳过|skip)", re.I)
@@ -247,7 +247,12 @@ def save_inbound_attachment(
             **hub_config.subprocess_kwargs(),
         )
 
-    size = dest_path.stat().st_size if dest_path.is_file() else 0
+    if not dest_path.is_file():
+        raise ValueError("attachment download did not produce a file")
+    size = dest_path.stat().st_size
+    if size <= 0:
+        dest_path.unlink(missing_ok=True)
+        raise ValueError("attachment downloaded empty (0 bytes)")
     if size > max_bytes:
         dest_path.unlink(missing_ok=True)
         raise ValueError(f"attachment exceeds {cfg.get('max_attachment_mb', 25)} MB limit")
@@ -483,16 +488,19 @@ def handle_inbound_event(
             if not title:
                 continue
             atts = session.get("attachments")[-3:] if act.get("use_recent_attachments") else None
-            tid = ops_inbox.enqueue_routine_task(
-                db,
-                title,
-                goal,
-                domain=act.get("domain"),
-                delivery_target=str(act.get("delivery_target") or "feishu"),
-                attachments=atts,
-                source="feishu-chat",
-            )
-            executed.append({"action": "enqueue_routine", "task_id": tid})
+            try:
+                tid = ops_inbox.enqueue_routine_task(
+                    db,
+                    title,
+                    goal,
+                    domain=act.get("domain"),
+                    delivery_target=str(act.get("delivery_target") or "feishu"),
+                    attachments=atts,
+                    source="feishu-chat",
+                )
+                executed.append({"action": "enqueue_routine", "task_id": tid})
+            except ValueError as exc:
+                skipped.append({"action": "enqueue_routine", "reason": str(exc)[:140]})
         elif aname == "capture_preference":
             fb = harvest_collector.sanitize_private_text(str(act.get("feedback") or "")).strip()
             if fb:
@@ -611,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
             stderr=sys.stderr,
             text=True,
             encoding="utf-8",
+            errors="replace",
             **hub_config.subprocess_kwargs(),
         )
         assert proc.stdout is not None
@@ -634,6 +643,9 @@ def main(argv: list[str] | None = None) -> int:
                     _send_feishu_reply(parsed["message_id"], parsed["chat_id"], res["reply"], fcfg)
             except Exception as exc:
                 print(f"[feishu_ops_chat] error handling event: {exc}", flush=True)
+        rc = proc.wait()
+        print(f"[feishu_ops_chat] listener EOF (rc={rc}); exiting non-zero for supervisor restart", flush=True)
+        return rc if rc != 0 else 1
     finally:
         tasks.ROOT = old_tasks_root
     return 0
