@@ -883,6 +883,20 @@ def execute(db, task):
             temporary=checkpoint.with_suffix('.next')
             temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
             temporary.replace(checkpoint)
+            # Keep DB review_repair.head synced with the VM-repaired SHA so remaining review auto-repair stays authorized.
+            with db:
+                cur_row = db.execute('SELECT result FROM tasks WHERE id=?', (identity,)).fetchone()
+                if cur_row:
+                    try:
+                        cur_res = json.loads(cur_row['result'] or '{}')
+                    except json.JSONDecodeError:
+                        cur_res = {}
+                    if isinstance(cur_res, dict) and isinstance(cur_res.get('review_repair'), dict):
+                        cur_res['review_repair']['head'] = sha
+                        db.execute(
+                            'UPDATE tasks SET result=?, updated=? WHERE id=?',
+                            (json.dumps(cur_res, ensure_ascii=False), tasks.now(), identity),
+                        )
             if task.get('codex_develop'):
                 with db:
                     row = db.execute('SELECT result FROM tasks WHERE id=?',(identity,)).fetchone()
@@ -969,6 +983,20 @@ def execute(db, task):
             temporary=checkpoint.with_suffix('.next')
             temporary.write_text(json.dumps({'sha':sha,'repo':repo,'summary':summary,'extra':extra},ensure_ascii=False), encoding='utf-8')
             temporary.replace(checkpoint)
+            # Keep DB review_repair.head synced with the VM-repaired SHA so remaining review auto-repair stays authorized.
+            with db:
+                cur_row = db.execute('SELECT result FROM tasks WHERE id=?', (identity,)).fetchone()
+                if cur_row:
+                    try:
+                        cur_res = json.loads(cur_row['result'] or '{}')
+                    except json.JSONDecodeError:
+                        cur_res = {}
+                    if isinstance(cur_res, dict) and isinstance(cur_res.get('review_repair'), dict):
+                        cur_res['review_repair']['head'] = sha
+                        db.execute(
+                            'UPDATE tasks SET result=?, updated=? WHERE id=?',
+                            (json.dumps(cur_res, ensure_ascii=False), tasks.now(), identity),
+                        )
             if not should_skip_pre_pr_review(repo, skip_review):
                 (root / 'codex-review.json').unlink(missing_ok=True)
                 review_candidate(task, root, folder, sha)
@@ -1120,6 +1148,10 @@ def recover_orphaned_running(db, *, develop_only: bool = False, max_slots: int =
         if tasks.requeue(db, task['id'], 'interrupted', receipt_triage.FAILURES['interrupted']):
             _safe_print('中断的任务已自动排回队列：' + task['id'])
             recovered_ids.append(task['id'])
+            continue
+        # Another parallel slot may have already recovered/moved this task out of 'running'.
+        latest = db.execute('SELECT state FROM tasks WHERE id=?', (task['id'],)).fetchone()
+        if not latest or latest['state'] != 'running':
             continue
         diagnosis = receipt_triage.diagnose('interrupted', task_id=task['id'])
         hand_off_failure(db, task, 'interrupted', diagnosis)

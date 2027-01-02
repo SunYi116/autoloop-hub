@@ -55,18 +55,21 @@ def run_remote(root, task, base, prompt, wait=1380):
     exchange.parent.mkdir(mode=0o700, exist_ok=True)
     exchange.mkdir(mode=0o700)
     (exchange / 'request.json').write_text(json.dumps(
-        {'repo': task['repo'], 'mode': task['kind'], 'base': base, 'prompt': prompt, 'expires': time.time()+wait,
+        {'repo': task['repo'], 'mode': task['kind'], 'base': base, 'prompt': prompt,
+         'expires': time.time()+wait, 'timeout_s': int(wait),
          'profile': PROFILE, 'task': task['id']},
         ensure_ascii=False), encoding='utf-8')
-    response = hub('', {'id': ticket, 'type': EVENT, 'subject': ticket,
-                        'summary': 'Mac Claude 开发 · ' + task['id']})
-    if RULE not in response.get('routed', []) or RULE in response.get('paused', []):
-        raise BridgeFailure('claude_worker', 'Mac Claude 开发入口不可用。')
-    event = int(response['event'])
-    deadline = time.monotonic() + wait
-    result = exchange / 'result.json'
-    while time.monotonic() < deadline:
-        if result.is_file():
+    import shutil as _shutil
+    try:
+        response = hub('', {'id': ticket, 'type': EVENT, 'subject': ticket,
+                            'summary': 'Mac Claude 开发 · ' + task['id']})
+        if RULE not in response.get('routed', []) or RULE in response.get('paused', []):
+            raise BridgeFailure('claude_worker', 'Mac Claude 开发入口不可用。')
+        event = int(response['event'])
+        deadline = time.monotonic() + wait
+        result = exchange / 'result.json'
+
+        def _parse_result_file():
             data = json.loads(result.read_text(encoding='utf-8'))
             if data.get('base') != base:
                 raise BridgeFailure('workspace', 'Claude 回传基线与任务不一致。')
@@ -85,11 +88,19 @@ def run_remote(root, task, base, prompt, wait=1380):
             if not isinstance(data.get('report'), str):
                 raise BridgeFailure('claude_worker', 'Claude 回执格式不正确。')
             return patch, data['report'], data.get('usage')
-        runs = hub('/' + str(event))['runs']
-        if runs and runs[-1].get('finishedAt') is not None:
-            break
-        time.sleep(3)
-    raise BridgeFailure('claude_worker', 'Mac Claude 未在时限内回传候选。')
+
+        while time.monotonic() < deadline:
+            if result.is_file():
+                return _parse_result_file()
+            runs = hub('/' + str(event))['runs']
+            if runs and runs[-1].get('finishedAt') is not None and not result.is_file():
+                break
+            time.sleep(3)
+        if result.is_file():
+            return _parse_result_file()
+        raise BridgeFailure('claude_worker', 'Mac Claude 未在时限内回传候选。')
+    finally:
+        _shutil.rmtree(exchange, ignore_errors=True)
 
 
 def exchange_call(action, ticket, payload=None):
@@ -119,10 +130,16 @@ def serve(action, ticket, *, directory='claude-exchange'):
         data = sys.stdin.buffer.read(MAX_TRANSFER + 1)
         if len(data) > MAX_TRANSFER:
             raise ValueError('Result exceeds transfer limit')
-        with tempfile.NamedTemporaryFile(dir=exchange) as pending:
-            pending.write(data)
-            pending.flush()
-            os.link(pending.name, exchange / 'result.json')
+        target = exchange / 'result.json'
+        if target.exists():
+            raise FileExistsError('Result already submitted')
+        tmp_path = exchange / f'.result.{os.getpid()}.{time.time_ns()}.tmp'
+        tmp_path.write_bytes(data)
+        try:
+            os.replace(tmp_path, target)
+        except OSError:
+            tmp_path.unlink(missing_ok=True)
+            raise
     else:
         raise ValueError('Unknown exchange action')
 
@@ -175,8 +192,11 @@ def mac_develop(request):
         run(['checkout', '--detach', base], repo, 35)
     elif head.stdout.decode().strip() != base:
         raise ValueError('Preserved workspace base changed')
-    seconds_left = int(request['expires'] - time.time())
-    if seconds_left < 15:
+    if isinstance(request.get('timeout_s'), (int, float)) and request['timeout_s'] > 0:
+        seconds_left = int(request['timeout_s'])
+    else:
+        seconds_left = int(request['expires'] - time.time())
+    if seconds_left <= 15:
         return {'failure': 'claude_worker'}
     claude = str(Path.home() / '.local/bin/claude')
     effort = ['--effort', profile['effort']] if profile['effort'] else []
@@ -195,7 +215,7 @@ def mac_develop(request):
     metadata = logs / (stamp + '.json')
     started = time.time()
     try:
-        with stdout.open('w') as out, stderr.open('w') as err:
+        with stdout.open('w', encoding='utf-8') as out, stderr.open('w', encoding='utf-8') as err:
             proc = subprocess.run(
                 [claude, '-p', '--model', profile['model'], *effort, '--output-format', 'json',
                  '--restricted', '--safe-mode', '--strict-mcp-config',
@@ -203,7 +223,7 @@ def mac_develop(request):
                  'Read,Glob,Grep' if analysis else 'Read,Glob,Grep,Edit,Write',
                  '--permission-mode', profile['permission_mode'], '--max-turns', '30',
                  '--no-session-persistence'],
-                cwd=repo, input=prompt, text=True, stdout=out, stderr=err,
+                cwd=repo, input=prompt, text=True, encoding='utf-8', errors='replace', stdout=out, stderr=err,
                 timeout=min(1200, seconds_left-15))
     except subprocess.TimeoutExpired:
         metadata.write_text(json.dumps({'started': started, 'ended': time.time(),

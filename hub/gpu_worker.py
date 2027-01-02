@@ -237,8 +237,13 @@ def run_preflight(spec: dict, *, hosts_path: Path | None = None) -> str | None:
     imports = list(spec.get('preflight_imports') or rcfg.get('preflight_imports') or [])
     if imports:
         py = rcfg.get('remote_python')
-        gpu_entry = next(iter((hosts.get('gpus') or {}).values()), {})
-        ssh = list(gpu_entry.get('ssh') or [])
+        ssh = list(rcfg.get('ssh') or [])
+        if not ssh:
+            for host in (hosts.get('gpus') or {}).values():
+                cand_ssh = list(host.get('ssh') or []) if isinstance(host, dict) else []
+                if cand_ssh:
+                    ssh = cand_ssh
+                    break
         if py and ssh:
             py_paths: list[str] = []
             if rcfg.get('remote_vendor'):
@@ -349,7 +354,15 @@ def recover_orphans(db) -> list[str]:
             pid_file.unlink(missing_ok=True)
         _kill_remote_pid(folder / 'remote_pid.json')
         receipt = folder / 'receipt.json'
-        result = json.loads(receipt.read_text(encoding='utf-8')) if receipt.exists() else {}
+        if receipt.exists():
+            try:
+                result = json.loads(receipt.read_text(encoding='utf-8'))
+                if not isinstance(result, dict):
+                    result = {'status': 'failed', 'error': 'corrupt receipt.json'}
+            except (OSError, json.JSONDecodeError):
+                result = {'status': 'failed', 'error': 'corrupt receipt.json'}
+        else:
+            result = {}
         result.setdefault('next', 'Inspect the experiment folder, then retry; finished arms are skipped.')
         tasks.finish(db, identity, 'blocked', result, 'GPU runner exited without a final receipt')
         log(f'recovered orphan {identity}')
@@ -394,25 +407,40 @@ def run_task(db, task: dict) -> None:
             proc = subprocess.Popen([sys.executable, str(runner), '--task', identity, '--spec', str(folder / 'spec.json'),
                                      '--workdir', str(folder)], stdout=out, stderr=subprocess.STDOUT,
                                     start_new_session=True)
-        (folder / 'runner.pid').write_text(str(proc.pid))
+        (folder / 'runner.pid').write_text(str(proc.pid), encoding='utf-8')
         log(f'started {identity} runner pid={proc.pid}')
         stopped = ''
-        while proc.poll() is None:
-            time.sleep(POLL_S)
-            state = db.execute('SELECT state FROM tasks WHERE id=?', (identity,)).fetchone()[0]
-            if state != 'running':
-                stopped = f'task moved to {state}'
-            elif time.time() - started > timeout_s:
-                stopped = f'timeout after {timeout_s}s'
-            if stopped:
-                stop(proc)
-                try:
-                    proc.wait(timeout=120)
-                except subprocess.TimeoutExpired:
-                    stop(proc, force=True)
-                    proc.wait()
+        try:
+            while proc.poll() is None:
+                time.sleep(POLL_S)
+                if proc.poll() is not None:
+                    break
+                state = db.execute('SELECT state FROM tasks WHERE id=?', (identity,)).fetchone()[0]
+                if state != 'running':
+                    stopped = f'task moved to {state}'
+                elif time.time() - started > timeout_s:
+                    stopped = f'timeout after {timeout_s}s'
+                if stopped:
+                    stop(proc)
+                    try:
+                        proc.wait(timeout=120)
+                    except subprocess.TimeoutExpired:
+                        stop(proc, force=True)
+                        proc.wait()
+                    _kill_remote_pid(folder / 'remote_pid.json')
+                    break
+        finally:
+            (folder / 'runner.pid').unlink(missing_ok=True)
         receipt_path = folder / 'receipt.json'
-        receipt = json.loads(receipt_path.read_text(encoding='utf-8')) if receipt_path.exists() else {}
+        if receipt_path.exists():
+            try:
+                receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+                if not isinstance(receipt, dict):
+                    receipt = {'status': 'failed', 'error': 'corrupt receipt.json'}
+            except (OSError, json.JSONDecodeError):
+                receipt = {'status': 'failed', 'error': 'corrupt receipt.json'}
+        else:
+            receipt = {}
         receipt['wall_s'] = round(time.time() - started)
         if db.execute('SELECT state FROM tasks WHERE id=?', (identity,)).fetchone()[0] != 'running':
             log(f'{identity} left running ({stopped}); runner stopped')

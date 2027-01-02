@@ -27,12 +27,19 @@ DENY = ['read_file(*)', 'write_file(*)', 'command(*)', 'mcp(*)',
         'read_url(*)', 'execute_url(*)', 'download_url(*)']
 
 
+def _task_home(root=None):
+    if root is not None:
+        return Path(root) / 'tasks'
+    return Path(os.environ.get('AUTOLOOP_TASK_HOME', str(HOME / 'tasks')))
+
+
 def plan(task_id, prompt, *, diagnostics, timeout=BRIDGE_TIMEOUT):
+    import shutil
     ticket = uuid.uuid4().hex
-    exchange = HOME / 'tasks' / DIRECTORY / ticket
-    exchange.parent.mkdir(mode=0o700, exist_ok=True)
+    exchange = _task_home() / DIRECTORY / ticket
+    exchange.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     exchange.mkdir(mode=0o700)
-    request = {'task': task_id, 'prompt': prompt, 'expires': time.time() + timeout}
+    request = {'task': task_id, 'prompt': prompt, 'expires': time.time() + timeout, 'timeout_s': int(timeout)}
     (exchange / 'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
     try:
         response = hub('', {'id': ticket, 'type': EVENT, 'subject': ticket,
@@ -49,14 +56,21 @@ def plan(task_id, prompt, *, diagnostics, timeout=BRIDGE_TIMEOUT):
                     return {'failure': 'format'}
                 diagnostics.write_text(json.dumps({'ticket': ticket, 'event': event,
                                                    'conversation': data.get('conversation'),
-                                                   'format_reason': data.get('format_reason')}, ensure_ascii=False))
+                                                   'format_reason': data.get('format_reason')}, ensure_ascii=False), encoding='utf-8')
                 return data
             runs = hub('/' + str(event))['runs']
             if runs and runs[-1].get('finishedAt') is not None and not result.is_file():
                 break
             time.sleep(3)
+        if result.is_file():
+            data = json.loads(result.read_text(encoding='utf-8'))
+            if data.get('task') != task_id:
+                return {'failure': 'format'}
+            return data
     except (OSError, URLError, ValueError, KeyError):
         pass
+    finally:
+        shutil.rmtree(exchange, ignore_errors=True)
     return {'failure': 'worker'}
 
 
@@ -182,6 +196,8 @@ def parse_response(data):
 
 
 def run_gemini(prompt, wait):
+    import shutil
+    agy_bin = shutil.which('agy') or str(Path.home() / '.local/bin/agy')
     settings = json.dumps({'useG1Credits': False, 'permissions': {'deny': DENY}})
     prompt += ('\n返回下列两个区段，标记各占一行，不要把整个回复包进代码块。'
                f'\n{REPORT_MARKER}\nWrite the Markdown report here in the same language as the prompt/brief (English brief -> English report), keeping quotes and code blocks verbatim.'
@@ -189,13 +205,20 @@ def run_gemini(prompt, wait):
                f'\n{DECISION_MARKER}\n'
                '只写一个很短的 JSON 对象 {"question":"","options":[]}。确需本人决定时，question 写一个简洁问题（含 1 句推荐理由），'
                'options 写 2 至 3 个互异的按钮文案（推荐项放第 1 个并加前缀「（推荐）」），每项不超过 25 字。')
+    cmd = [
+        agy_bin, '--settings', settings, '--sandbox',
+        '--disable-slash-commands', '-p', prompt, '--output-format', 'json',
+        '--print-timeout', f'{wait}s',
+    ]
+    model = _load_local_agy_model()
+    if model:
+        cmd.extend(['--model', model])
     with tempfile.TemporaryDirectory(prefix='autoloop-gemini-') as directory:
         try:
             result = subprocess.run(
-                [str(Path.home()/'.local/bin/agy'), '--settings', settings, '--sandbox',
-                 '--disable-slash-commands', '-p', prompt, '--output-format', 'json',
-                 '--print-timeout', f'{wait}s'],
-                cwd=directory, capture_output=True, text=True, timeout=wait + 8,
+                cmd,
+                cwd=directory, capture_output=True, text=True,
+                encoding='utf-8', errors='replace', timeout=wait + 8,
             )
         except subprocess.TimeoutExpired:
             return {'failure': 'timeout', 'elapsed': wait}
@@ -205,11 +228,13 @@ def run_gemini(prompt, wait):
         data = json.loads(result.stdout)
     except ValueError:
         data = {}
+    if not isinstance(data, dict):
+        data = {}
     if result.returncode or data.get('status') != 'SUCCESS':
-        message = result.stderr + ' ' + str(data.get('error', ''))
+        message = (result.stderr or '') + ' ' + str(data.get('error', ''))
         if re.search(r'429|resource.exhausted|quota|rate.limit', message, re.I):
             return {'failure': 'quota'}
-        if re.search(r'authenticat|unauthoriz|not logged|401|login', message, re.I):
+        if re.search(r'authenticat|unauthoriz|not logged|401|login|eligib', message, re.I):
             return {'failure': 'login'}
         return {'failure': 'worker'}
     return parse_response(data)
@@ -275,12 +300,11 @@ def ask_via_mac(prompt, *, timeout=120, root=None):
     """Hub-side synchronous raw Gemini call routed to `mac-main` via `internal.gemini.arbiter`."""
     import shutil
     ticket = uuid.uuid4().hex
-    base_dir = Path(root) if root is not None else HOME
-    exchange = base_dir / 'tasks' / DIRECTORY / ticket
+    exchange = _task_home(root) / DIRECTORY / ticket
     exchange.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     exchange.mkdir(mode=0o700)
     wait_s = max(45, min(600, int(timeout)))
-    request = {'task': 'raw-ask', 'mode': 'raw', 'prompt': prompt, 'expires': time.time() + wait_s}
+    request = {'task': 'raw-ask', 'mode': 'raw', 'prompt': prompt, 'expires': time.time() + wait_s, 'timeout_s': wait_s}
     (exchange / 'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
     try:
         response = hub('', {
@@ -329,7 +353,10 @@ def mac_main():
             or not re.fullmatch(r'[a-f0-9]{32}', ticket)):
         raise ValueError('Invalid Gemini bridge event')
     request = json.loads(exchange_call('take', ticket))
-    wait = min(840, int(request['expires'] - time.time()) - 15)
+    if isinstance(request.get('timeout_s'), (int, float)) and request['timeout_s'] > 0:
+        wait = min(840, int(request['timeout_s']) - 15)
+    else:
+        wait = min(840, int(request['expires'] - time.time()) - 15)
     if wait < 15 or len(request['prompt'].encode()) > 90000:
         result = {'failure': 'worker'}
     elif request.get('mode') == 'raw':

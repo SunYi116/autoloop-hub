@@ -148,7 +148,7 @@ def reconcile(db, repo=REPO):
                 tasks.write_handoff(db,task['id'])
         try:
             publish_receipt(row)
-        except (subprocess.SubprocessError, KeyError, TypeError):
+        except (CheckoutFailure, subprocess.SubprocessError, KeyError, TypeError):
             print(f'PR #{number} 的修订回执暂待补发。')
             continue
         with db:
@@ -208,7 +208,7 @@ def main(argv=None):
 def poll(db, repo):
     try:
         reconcile(db,repo)
-    except (subprocess.SubprocessError, KeyError, TypeError):
+    except (CheckoutFailure, subprocess.SubprocessError, KeyError, TypeError):
         # A reply failure should not stop intake. The next poll retries the persisted receipt.
         print('审查回执暂待补发。')
     # Merged-PR settlement already spans every enabled repository; one poller runs it.
@@ -229,7 +229,7 @@ def poll(db, repo):
         if can_resolve:
             try:
                 resolve_threads(db,pr,inline,repo)
-            except (subprocess.SubprocessError, KeyError, TypeError):
+            except (CheckoutFailure, subprocess.SubprocessError, KeyError, TypeError):
                 print(f'PR #{number} 的讨论暂未关闭，下一轮再核对。')
         if not ready:continue
         sources=[('issue',f'issues/{number}/comments'),('review',f'pulls/{number}/reviews'),('inline',f'pulls/{number}/comments')]

@@ -256,7 +256,9 @@ def load_state(path: Path = STATE_FILE) -> dict:
 
 def save_state(state: dict, path: Path = STATE_FILE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
 
 
 def build_emit_command(cli: Path, payload: dict) -> list[str]:
@@ -364,18 +366,26 @@ def trigger_delivery_retry(repo: str, number: int, reason: str) -> bool:
 
 
 def list_open_deliver_prs(repo: str, gh_bin: str) -> list[dict]:
-    res = subprocess.run(
-        [
-            gh_bin, "pr", "list", "-R", repo, "--state", "open",
-            "--json", "number,title,headRefOid,updatedAt,labels,statusCheckRollup",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        res = subprocess.run(
+            [
+                gh_bin, "pr", "list", "-R", repo, "--state", "open",
+                "--json", "number,title,headRefOid,updatedAt,labels,statusCheckRollup",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
     if res.returncode != 0 or not res.stdout.strip():
         return []
-    prs = json.loads(res.stdout)
+    try:
+        prs = json.loads(res.stdout)
+    except ValueError:
+        return []
     return [
         pr for pr in prs
         if any((lb.get("name") == "deliver") for lb in (pr.get("labels") or []))
@@ -383,15 +393,23 @@ def list_open_deliver_prs(repo: str, gh_bin: str) -> list[dict]:
 
 
 def latest_delivery_status(repo: str, head: str, gh_bin: str) -> tuple[str, str, float | None]:
-    res = subprocess.run(
-        [gh_bin, "api", f"repos/{repo}/commits/{head}/statuses"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        res = subprocess.run(
+            [gh_bin, "api", f"repos/{repo}/commits/{head}/statuses"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "", "", None
     if res.returncode != 0 or not res.stdout.strip():
         return "", "", None
-    statuses = json.loads(res.stdout)
+    try:
+        statuses = json.loads(res.stdout)
+    except ValueError:
+        return "", "", None
     for item in statuses:
         if item.get("context") == "delivery":
             return (
@@ -444,7 +462,9 @@ def check_prs(repos: list[str], state: dict, *, now: float, gh_bin: str, list_pr
                     if ok:
                         state["retries"][retry_key] = {"count": attempt, "last_at": now}
                         retried.append(retry_key)
-                continue
+                        continue
+                else:
+                    continue
             if age_s >= STALL_ALERT_S:
                 akey = f"pr:{repo}#{number}@{head[:12]}:{int(updated_ts or 0)}"
                 msg = f"PR #{number} ({head[:12]}) delivery=failure 停摆 {int(age_s // 60)} 分钟：{desc[:140]}"
@@ -589,22 +609,25 @@ def queue_selfheal_incidents(
             "scripts/sanitize_check.py clean, and cross-platform CI + independent review pass."
         )
         if not dry_run:
-            tasks.add(
-                db,
-                {
-                    "id": tid,
-                    "title": title,
-                    "goal": goal,
-                    "acceptance": acceptance,
-                    "priority": 1,
-                    "dependencies": [],
-                    "kind": "develop",
-                    "repo": target_repo,
-                    "spec": {},
-                },
-                source="watchdog-selfheal",
-            )
-            state["selfheal"][fp] = now
+            try:
+                tasks.add(
+                    db,
+                    {
+                        "id": tid,
+                        "title": title,
+                        "goal": goal,
+                        "acceptance": acceptance,
+                        "priority": 1,
+                        "dependencies": [],
+                        "kind": "develop",
+                        "repo": target_repo,
+                        "spec": {},
+                    },
+                    source="watchdog-selfheal",
+                )
+                state["selfheal"][fp] = now
+            except ValueError:
+                continue
         queued.append(tid)
     return queued
 
@@ -675,13 +698,16 @@ def maybe_rollback_recent_deploy(
 
 
 def latest_main_ci_runs(repo: str, gh_bin: str) -> list[dict]:
-    res = subprocess.run(
-        [
-            gh_bin, "run", "list", "-R", repo, "--branch", "main",
-            "--limit", "2", "--json", "headSha,status,conclusion,workflowName,url",
-        ],
-        capture_output=True, text=True, timeout=30,
-    )
+    try:
+        res = subprocess.run(
+            [
+                gh_bin, "run", "list", "-R", repo, "--branch", "main",
+                "--limit", "10", "--json", "headSha,status,conclusion,workflowName,url",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
     if res.returncode != 0 or not res.stdout.strip():
         return []
     try:
@@ -701,55 +727,65 @@ def check_post_merge_main_ci(
     runs_fn=latest_main_ci_runs,
     dry_run: bool = False,
 ) -> list[str]:
-    """Queue a clean `git revert` PR task when a newly merged commit turns `main` CI red."""
+    """Queue a clean `git revert` PR task when a newly merged commit turns `main` CI red (per-workflow)."""
     queued: list[str] = []
     state.setdefault("reverted_shas", {})
     for repo in repos:
         runs = runs_fn(repo, gh_bin)
         if len(runs) < 2:
             continue
-        latest, prev = runs[0], runs[1]
-        if latest.get("status") != "completed" or latest.get("conclusion") != "failure":
-            continue
-        if prev.get("conclusion") != "success":
-            continue
-        sha = str(latest.get("headSha") or "").strip()
-        if not sha or sha == str(prev.get("headSha") or "").strip():
-            continue
-        key = f"{repo}@{sha[:12]}"
-        if key in state["reverted_shas"]:
-            continue
-        tid = f"revert-main-{sha[:12]}"
-        if db.execute("SELECT id FROM tasks WHERE id=?", (tid,)).fetchone():
-            state["reverted_shas"][key] = now
-            continue
-        if not dry_run:
-            tasks.add(
-                db,
-                {
-                    "id": tid,
-                    "title": f"auto-revert: main CI regression on {sha[:12]}",
-                    "goal": (
-                        f"Post-merge CI workflow `{latest.get('workflowName')}` failed on `main` commit `{sha}` "
-                        "after the preceding `main` run succeeded. Run `git revert --no-edit "
-                        f"{sha}` on a new branch, verify all tests and sanitize checks pass, and open a clean "
-                        "Revert PR labeled `deliver` for independent GPT/Gemini review and Squash auto-merge "
-                        "(never force-push `main`)."
-                    ),
-                    "acceptance": (
-                        f"Clean revert PR for `{sha[:12]}` passes CI, sanitize gate, and independent review, "
-                        "restoring `main` to green without rewriting git history."
-                    ),
-                    "priority": 0,
-                    "dependencies": [],
-                    "kind": "develop",
-                    "repo": repo,
-                    "spec": {},
-                },
-                source="watchdog-post-merge-revert",
-            )
-            state["reverted_shas"][key] = now
-        queued.append(tid)
+        by_wf: dict[str, list[dict]] = {}
+        for r in runs:
+            wf = str(r.get("workflowName") or "default")
+            by_wf.setdefault(wf, []).append(r)
+        for wf_name, wf_runs in by_wf.items():
+            if len(wf_runs) < 2:
+                continue
+            latest, prev = wf_runs[0], wf_runs[1]
+            if latest.get("status") != "completed" or latest.get("conclusion") != "failure":
+                continue
+            if prev.get("conclusion") != "success":
+                continue
+            sha = str(latest.get("headSha") or "").strip()
+            if not sha or sha == str(prev.get("headSha") or "").strip():
+                continue
+            key = f"{repo}@{sha[:12]}"
+            if key in state["reverted_shas"]:
+                continue
+            tid = f"revert-main-{sha[:12]}"
+            if db.execute("SELECT id FROM tasks WHERE id=?", (tid,)).fetchone():
+                state["reverted_shas"][key] = now
+                continue
+            if not dry_run:
+                try:
+                    tasks.add(
+                        db,
+                        {
+                            "id": tid,
+                            "title": f"auto-revert: main CI regression on {sha[:12]}",
+                            "goal": (
+                                f"Post-merge CI workflow `{wf_name}` failed on `main` commit `{sha}` "
+                                "after the preceding `main` run succeeded. Run `git revert --no-edit "
+                                f"{sha}` on a new branch, verify all tests and sanitize checks pass, and open a clean "
+                                "Revert PR labeled `deliver` for independent GPT/Gemini review and Squash auto-merge "
+                                "(never force-push `main`)."
+                            ),
+                            "acceptance": (
+                                f"Clean revert PR for `{sha[:12]}` passes CI, sanitize gate, and independent review, "
+                                "restoring `main` to green without rewriting git history."
+                            ),
+                            "priority": 0,
+                            "dependencies": [],
+                            "kind": "develop",
+                            "repo": repo,
+                            "spec": {},
+                        },
+                        source="watchdog-post-merge-revert",
+                    )
+                    state["reverted_shas"][key] = now
+                except ValueError:
+                    continue
+            queued.append(tid)
     return queued
 
 
@@ -787,6 +823,12 @@ def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, ale
     db = tasks.connect()
     try:
         task_retried = auto_retry_transient_tasks(db, state, now=ts, dry_run=dry_run)
+        if not dry_run:
+            try:
+                import routine_worker
+                routine_worker.recover_expired_routine_orphans(db, now=ts)
+            except Exception:
+                pass
         selfheal_queued = queue_selfheal_incidents(db, state, now=ts, dry_run=dry_run)
         # Collect ONLY post-deploy hub tracebacks for Tier-3 runtime rollback check
         recent_incidents: list[dict] = []

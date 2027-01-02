@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """合规的同账号 Codex 限额到点自动续跑（零 Token 巡检，绝不换号、不解封非限额故障）。"""
+from __future__ import annotations
 import os
 import datetime as dt
 import json
@@ -21,28 +22,43 @@ except Exception:
     TZ = dt.timezone(dt.timedelta(hours=8))
 
 ROOT = hub_config.ROOT
-DB_PATH = ROOT / "tasks" / "tasks.db"
-WORK_ROOT = ROOT / "tasks" / "work"
+TASK_ROOT = Path(os.environ.get("AUTOLOOP_TASK_HOME") or (ROOT / "tasks"))
+DB_PATH = TASK_ROOT / "tasks.db"
+WORK_ROOT = TASK_ROOT / "work"
 LOG_FILE = ROOT / "logs" / "quota-resume.jsonl"
 GH = hub_config.resolve_cmd("gh", fallback="~/.local/bin/gh")
 REPO = hub_config.get_default_repo()
 
 LIMIT_RE = re.compile(r"(usage limit|rate limit|用量限制|try again at)", re.I)
 TIME_RE = re.compile(r"try again at\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?", re.I)
+QUOTA_KINDS = {"quota", "rate_limit", "usage_limit", "codex_review_limit", "claude_limit"}
 
 
-def find_limit_evidence(task_id: str, error_text: str):
+def _parse_iso_epoch(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        return dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def find_limit_evidence(task_id: str, error_text: str, *, updated_at: str | None = None):
     """返回 (is_limit_error, resume_epoch_seconds, detail)。"""
     folder = WORK_ROOT / task_id
     candidates = []
     if folder.exists():
-        for pattern in ("model-*.stdout", "codex-review-*.stdout", "failure-*.log"):
+        for pattern in (
+            "model-*.stdout", "model-*.stderr",
+            "codex-review-*.stdout", "codex-review-*.stderr",
+            "failure-*.log",
+        ):
             candidates.extend(folder.glob(pattern))
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
     matched_text = ""
-    ref_mtime = time.time()
-    for p in candidates[:4]:
+    ref_mtime = _parse_iso_epoch(updated_at) or time.time()
+    for p in candidates[:6]:
         try:
             tail = p.read_text(encoding="utf-8", errors="replace")[-3000:]
         except OSError:
@@ -95,7 +111,7 @@ def main():
     db = sqlite3.connect(str(DB_PATH))
     db.row_factory = sqlite3.Row
     try:
-        rows = db.execute("SELECT id, state, error, result FROM tasks WHERE state='blocked'").fetchall()
+        rows = db.execute("SELECT id, state, error, result, updated FROM tasks WHERE state='blocked'").fetchall()
         for row in rows:
             tid = row["id"]
             try:
@@ -104,9 +120,16 @@ def main():
                 res_meta = {}
             diag = res_meta.get("diagnosis") or {}
             current_reason = f"{row['error'] or ''} {diag.get('kind') or ''} {diag.get('summary') or ''}"
-            if not (diag.get("kind") in ("quota", "rate_limit", "usage_limit") or LIMIT_RE.search(current_reason)):
+            if not (diag.get("kind") in QUOTA_KINDS or LIMIT_RE.search(current_reason)):
                 continue
-            is_limit, resume_ts, detail = find_limit_evidence(tid, row["error"] or "")
+            is_limit, resume_ts, detail = find_limit_evidence(
+                tid,
+                row["error"] or "",
+                updated_at=row["updated"],
+            )
+            if not is_limit and diag.get("kind") in QUOTA_KINDS:
+                upd_ts = _parse_iso_epoch(row["updated"]) or now_ts
+                is_limit, resume_ts, detail = True, upd_ts + 3 * 3600, "fallback +3h from task updated"
             if not is_limit:
                 continue
             if now_ts < resume_ts:
@@ -140,29 +163,35 @@ def main():
     finally:
         db.close()
 
-    # 若本轮有任务因限额窗口重置而自动续跑，顺带唤醒带 deliver 标签且 delivery 失败的 OPEN PR
+    # 若本轮有任务因限额窗口重置而自动续跑，顺带通过中台重试命令唤醒各启用的仓库中 delivery 失败的 OPEN PR（绝不删 deliver 标签）
     refreshed_prs = []
     if resumed_ids and (Path(GH).exists() or hub_config.resolve_cmd("gh") != "gh"):
-        r = subprocess.run(
-            [GH, "pr", "list", "--repo", REPO, "--state", "open", "--label", "deliver",
-             "--json", "number,statusCheckRollup"],
-            text=True, encoding="utf-8", capture_output=True, timeout=20,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            for pr in json.loads(r.stdout):
-                checks = pr.get("statusCheckRollup") or []
-                deliv = [c for c in checks if (c.get("context") or c.get("name")) == "delivery"]
-                if deliv and (deliv[-1].get("state") or deliv[-1].get("conclusion")) == "FAILURE":
-                    num = str(pr["number"])
-                    rm_r = subprocess.run([GH, "pr", "edit", num, "--repo", REPO, "--remove-label", "deliver"],
-                                          capture_output=True, text=True, encoding="utf-8", timeout=20)
-                    if rm_r.returncode == 0:
-                        add_r = subprocess.run([GH, "pr", "edit", num, "--repo", REPO, "--add-label", "deliver"],
-                                               capture_output=True, text=True, encoding="utf-8", timeout=20)
-                        if add_r.returncode == 0:
-                            refreshed_prs.append(int(num))
-                        else:
-                            print(f"[cron_quota_resume] WARN re-adding deliver label failed for PR #{num}: {add_r.stderr.strip()}", file=sys.stderr)
+        try:
+            import cron_watchdog
+            retry_trigger = cron_watchdog.trigger_delivery_retry
+        except Exception:
+            retry_trigger = None
+        for repo in hub_config.get_all_repos():
+            try:
+                r = subprocess.run(
+                    [GH, "pr", "list", "--repo", repo, "--state", "open", "--label", "deliver",
+                     "--json", "number,statusCheckRollup"],
+                    text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=20,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if r.returncode == 0 and r.stdout.strip():
+                try:
+                    prs = json.loads(r.stdout)
+                except ValueError:
+                    continue
+                for pr in prs:
+                    checks = pr.get("statusCheckRollup") or []
+                    deliv = [c for c in checks if (c.get("context") or c.get("name")) == "delivery"]
+                    if deliv and (deliv[-1].get("state") or deliv[-1].get("conclusion")) == "FAILURE":
+                        num = int(pr["number"])
+                        if callable(retry_trigger) and retry_trigger(repo, num, "quota window reset retry"):
+                            refreshed_prs.append(f"{repo}#{num}")
 
     if resumed_ids or waiting:
         rec = {

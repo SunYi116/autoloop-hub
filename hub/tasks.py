@@ -186,7 +186,8 @@ def add(db, value, source='Owner submitted task'):
     spec_json = json.dumps(spec or {}, sort_keys=True)
     default_repo = ROUTINE_DEFAULT_REPO if kind == 'routine' else DEFAULT_REPO
     repo = value.get('repo', default_repo)
-    if kind != 'routine' and repo not in REPOSITORIES:
+    enabled_repos = set(REPOSITORIES) | set(hub_config.get_all_repos())
+    if kind != 'routine' and repo not in enabled_repos:
         raise ValueError('Repository is not enabled for tasks')
     if kind == 'routine' and (not isinstance(repo, str) or not repo.strip()):
         raise ValueError('Routine task repo must be a nonempty string')
@@ -195,6 +196,8 @@ def add(db, value, source='Owner submitted task'):
     if not isinstance(dependencies, list) or any(not isinstance(x,str) or x==identity for x in dependencies):
         raise ValueError('Invalid dependencies')
     with db:
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
         if any(not db.execute('SELECT 1 FROM tasks WHERE id=?',(x,)).fetchone() for x in dependencies):
             raise ValueError('Dependencies must already exist')
         old = db.execute('SELECT * FROM tasks WHERE id=?',(identity,)).fetchone()
@@ -264,7 +267,7 @@ def claim(
                 continue
             if row['repo'] in blocked_repos:
                 continue
-            if slot_limit > 1 and row['repo'] in active_repos and not hub_config.allow_same_repo_parallel(row['repo']):
+            if kind != 'routine' and slot_limit > 1 and row['repo'] in active_repos and not hub_config.allow_same_repo_parallel(row['repo']):
                 continue
             deps = [db.execute('SELECT state FROM tasks WHERE id=?',(x,)).fetchone()[0] for x in json.loads(row['dependencies'])]
             if any(x!='done' for x in deps):
