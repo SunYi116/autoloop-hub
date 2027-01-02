@@ -21,11 +21,12 @@ description: >-
    - `post_merge_verify.py`：合入 `main` 后自动同步验证镜像并运行 `hub-config.json` 中的红线/测试检查，仅失败告警；
    - `cron_quota_resume.py`：限额恢复后自动续跑挂起任务；
    - `cron_neat_freak_check.py`：定期巡检规则、记忆与任务台账漂移；
+   - `cron_doctor.py` / `housekeeper.py` / `browser_session_watch.py`：每日全链路体检、6 小时跨机存储/日志/内存清理与只读持久 Chrome 会话巡检；
    - `cron_pr_batch_claude_digest.py`：每合入 N 个 PR 自动向当前开放的 `agent-handoff` Issue 发送脱敏英文批量审计摘要（运行时读取 `~/.agent-autoloop/pr_batch_digest.json`，模板见 `configs/pr-batch-digest.example.json`，可用 `AUTOLOOP_DIGEST_REPOS` / `AUTOLOOP_DIGEST_BATCH_SIZE` 覆盖）；
    - `cron_experiment_archive_guard.py`：定期扫描已完赛实验（`*DONE*`，支持 JSONL/JSON）并创建只读校验快照，超期未归档时发一次性提醒（可用 `AUTOLOOP_WORK_DIR` / `AUTOLOOP_ARCHIVE_GRACE_SECONDS` / `AUTOLOOP_BIN` 覆盖）。
 4. **多端规则同步**：编辑 `~/.agent-autoloop/shared-rules.md` 后运行 `python3 ~/.agent-autoloop/bin/sync_agent_rules.py`，自动同步到本机已安装的 Agent 配置文件。
 
 ## 常见排障
 - **排查调度/CLI 路径问题**：先运行 `python3 scripts/setup.py --check` 和 `collab-dispatch status`。
-- **排查锁占用**：跨平台文件锁（POSIX `fcntl` / Windows `msvcrt`）位于 `~/.agent-autoloop/tasks/worker.lock`，确认无活跃 worker 进程后再重试。
+- **排查锁占用**：跨平台文件锁（POSIX `fcntl` / Windows `msvcrt`）按车道分放：`tasks/worker.lock`（单槽）或 `tasks/locks/worker-slot-*.lock`（多槽）、`tasks/locks/plan.lock`、`tasks/locks/routine.lock` 及 `locks/gpu.lock`，确认无活跃对应进程后再重试。
 - **严禁提交敏感信息**：改动脚本或配置后务必运行 `python3 scripts/sanitize_check.py` 自检。
