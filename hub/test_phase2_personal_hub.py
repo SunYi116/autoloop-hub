@@ -1057,6 +1057,76 @@ class TestPhase2PersonalHub(unittest.TestCase):
                 self.assertIn(req_name, pub_cat)
                 self.assertTrue(pub_cat[req_name]["on_demand"])
 
+    def test_browser_session_watch_loopback_guard_login_expiry_change_and_downloads(self) -> None:
+        import browser_session_watch
+
+        # 1. Non-loopback CDP URL strictly rejected (SSRF guard)
+        with self.assertRaises(ValueError):
+            browser_session_watch.check_cdp_health("http://198.51.100.5:9223")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dl_dir = root / "downloads"
+            dl_dir.mkdir()
+            (dl_dir / "paper_2027.pdf").write_bytes(b"%PDF-1.4\n" + (b"x" * 2048))
+            (dl_dir / "partial.crdownload").write_bytes(b"tmp")
+
+            sites_p = root / "browser-sites.json"
+            sites_p.write_text(
+                json.dumps({
+                    "cdp_url": "http://127.0.0.1:9223",
+                    "downloads_dir": str(dl_dir),
+                    "sites": [
+                        {"id": "portal", "name": "教务平台", "url": "https://portal.example.edu/home", "mode": "login_check"},
+                        {"id": "ddl", "name": "作业板", "url": "https://course.example.edu/hw", "mode": "change_watch"},
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            class _FakeOpener:
+                def open(self, url, timeout=5.0):
+                    payload = {"Browser": "Chrome/158"} if url.endswith("/json/version") else [
+                        {"type": "page", "title": "请登录 - 统一认证", "url": "https://portal.example.edu/login"},
+                    ]
+                    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+                    class _R:
+                        def read(self, n=-1):
+                            return raw if n < 0 else raw[:n]
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *a):
+                            return False
+
+                    return _R()
+
+            hw_text = {"v": "作业1：1月10日截止"}
+
+            def fake_probe(url, cfg):
+                if "portal" in url:
+                    return {"final_url": "https://portal.example.edu/login", "title": "请登录", "text": "扫码登录"}
+                return {"final_url": url, "title": "作业板", "text": hw_text["v"]}
+
+            # Run 1: detects expired login on portal, records baseline on ddl, indexes paper_2027.pdf (ignores .crdownload)
+            r1 = browser_session_watch.run_browser_watch_cycle(
+                root, sites_path=sites_p, downloads_dir=dl_dir, probe_fn=fake_probe, cdp_opener=_FakeOpener()
+            )
+            self.assertTrue(r1["ok"])
+            self.assertEqual(len(r1["downloads_indexed"]), 1)
+            self.assertTrue(any("教务平台" in a and "续登" in a for a in r1["attention"]))
+            self.assertFalse(any("作业板" in a for a in r1["attention"]))
+
+            # Run 2: ddl changes -> emits change alert; same PDF NOT re-indexed
+            hw_text["v"] = "作业1：1月10日截止；新增作业2：1月15日截止"
+            r2 = browser_session_watch.run_browser_watch_cycle(
+                root, sites_path=sites_p, downloads_dir=dl_dir, probe_fn=fake_probe, cdp_opener=_FakeOpener()
+            )
+            self.assertEqual(r2["downloads_indexed"], [])
+            self.assertTrue(any("作业板" in a and "新变化" in a for a in r2["attention"]))
+
 
 if __name__ == "__main__":
     unittest.main()
