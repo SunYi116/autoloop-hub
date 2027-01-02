@@ -138,6 +138,12 @@ def incident_fingerprint(module: str, exc_type: str, message: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
+NON_BUG_WORKER_RUNTIME_RE = re.compile(
+    r"(?:No code changes produced|隔离 CPU 检查未返回结果|Task no longer running)",
+    re.I,
+)
+
+
 def extract_hub_tracebacks(text: str, source_name: str) -> list[dict]:
     """Extract hub Python tracebacks referencing bin/hub/scripts/*.py from a log tail."""
     incidents: list[dict] = []
@@ -161,6 +167,8 @@ def extract_hub_tracebacks(text: str, source_name: str) -> list[dict]:
         if not exc_line:
             continue
         exc_type = exc_line.split(":", 1)[0].strip()
+        if exc_type == "RuntimeError" and NON_BUG_WORKER_RUNTIME_RE.search(exc_line):
+            continue
         summary = sanitize_incident_text(exc_line)[:220]
         snippet = sanitize_incident_text("\n".join(lines[:14]))[:600]
         fp = incident_fingerprint(module, exc_type, exc_line)

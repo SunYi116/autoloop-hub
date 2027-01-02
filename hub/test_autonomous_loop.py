@@ -960,13 +960,16 @@ class TestAutonomousFactoryV2(unittest.TestCase):
                     self.assertIn("[红线]", r_all["reply"])
                     self.assertEqual(db.execute("SELECT state FROM tasks WHERE id='blk-fix-1'").fetchone()["state"], "blocked")
 
-                    # 2. Explicit owner reply `1A 2B 3C 4A` executes real verbs (and blocks experiment auto-requeue!)
+                    # 2. Compact reply without spaces (`1a2b3c4a`) matches strict batch parser & executes real verbs
+                    self.assertTrue(scheduler_worker.is_strict_batch_reply("1a2a3a"))
+                    self.assertTrue(scheduler_worker.is_strict_batch_reply("1a2b3c4a"))
+                    self.assertFalse(scheduler_worker.is_strict_batch_reply("帮我看下 1a2a3a 什么情况"))
                     r_exec = feishu_ops_chat.handle_inbound_event(
                         db,
                         root,
                         {
                             "sender": {"sender_id": {"open_id": "ou_owner_1"}},
-                            "message": {"message_id": "m_exec", "chat_id": "c1", "message_type": "text", "content": '{"text":"1A 2B 3C 4A"}'},
+                            "message": {"message_id": "m_exec", "chat_id": "c1", "message_type": "text", "content": '{"text":"1a2b3c4a"}'},
                         },
                         cfg=fcfg,
                     )

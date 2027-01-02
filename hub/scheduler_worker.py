@@ -74,7 +74,7 @@ CONCRETE_ANCHOR_RE = re.compile(
 BATCH_ALL_RE = re.compile(r"^\s*(?:全按推荐|全部推荐|全选推荐|all\s+recommended|ok\s+all)\s*$", re.I)
 BATCH_ITEM_RE = re.compile(r"(\d+)\s*[:：\-]?\s*([ABCabc]|跳过|skip)", re.I)
 BATCH_STRICT_ITEMS_RE = re.compile(
-    r"^\s*(?:\d+\s*[:：\-]?\s*(?:[ABCabc]|跳过|skip))(?:\s*[,，;；、\s]\s*\d+\s*[:：\-]?\s*(?:[ABCabc]|跳过|skip))*\s*$",
+    r"^\s*(?:\d+\s*[:：\-]?\s*(?:[ABCabc]|跳过|skip))(?:\s*[,，;；、]?\s*\d+\s*[:：\-]?\s*(?:[ABCabc]|跳过|skip))*\s*$",
     re.I,
 )
 

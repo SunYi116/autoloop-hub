@@ -107,6 +107,19 @@ class SelfHealTests(unittest.TestCase):
                         db, state, now=now + 600, log_dir=log_dir, hub_repo="org/autoloop-hub",
                     )
                     self.assertEqual(queued2, [])
+
+                    # Expected worker business-guard RuntimeErrors must NOT spawn false selfheal incidents
+                    non_bug_tb = (
+                        "Traceback (most recent call last):\n"
+                        '  File "/srv/autoloop/bin/worker.py", line 681, in execute\n'
+                        "    raise RuntimeError('No code changes produced. Inspect report before retrying.')\n"
+                        "RuntimeError: No code changes produced. Inspect report before retrying.\n"
+                        "Traceback (most recent call last):\n"
+                        '  File "/srv/autoloop/bin/worker.py", line 856, in _run_vm_once\n'
+                        "    raise RuntimeError('隔离 CPU 检查未返回结果，候选提交已保留。查看任务目录的 VM 日志。')\n"
+                        "RuntimeError: 隔离 CPU 检查未返回结果，候选提交已保留。查看任务目录的 VM 日志。\n"
+                    )
+                    self.assertEqual(cron_watchdog.extract_hub_tracebacks(non_bug_tb, "failure-1.log"), [])
                 finally:
                     db.close()
 
