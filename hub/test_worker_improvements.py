@@ -362,6 +362,7 @@ class TestWorkerImprovements(unittest.TestCase):
 
 from test_autonomous_loop import TestAutonomousFactoryV2  # noqa: E402, F401
 from test_cron_doctor import TestCronDoctorAndSecondOpinion  # noqa: E402, F401
+from test_experiment_dag import TestExperimentDag  # noqa: E402, F401
 from test_phase3_v3_personal_partner import TestPhase3PersonalPartnerV3  # noqa: E402, F401
 from test_repo_sync import TestRepoSync  # noqa: E402, F401
 
