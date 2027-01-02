@@ -920,6 +920,143 @@ class TestPhase2PersonalHub(unittest.TestCase):
                 tasks.ROOT = old_root
                 tasks.REPOSITORIES = old_repos
 
+    def test_skill_registry_on_demand_sync_and_living_evolution(self) -> None:
+        import skill_registry
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_dir = root / "public_skills"
+            priv_dir = root / "brain" / "skills"
+            target_client = root / "client_agy_skills"
+
+            # Seed public skills (one on-demand, one auto) + private override + third-party client skill
+            (pub_dir / "unslop").mkdir(parents=True)
+            (pub_dir / "unslop" / "SKILL.md").write_text(
+                "---\nname: unslop\ndescription: Strip AI tells\ndisable-model-invocation: true\n---\n\n# Unslop\n1. No fluff.\n",
+                encoding="utf-8",
+            )
+            (pub_dir / "reframe").mkdir(parents=True)
+            (pub_dir / "reframe" / "SKILL.md").write_text(
+                "---\nname: reframe\ndescription: Turn vague ideas into exact terms\ndisable-model-invocation: true\n---\n\n# Reframe\nGive 6-10 terms.\n",
+                encoding="utf-8",
+            )
+            (priv_dir / "academic-ppt").mkdir(parents=True)
+            (priv_dir / "academic-ppt" / "SKILL.md").write_text(
+                "---\nname: academic-ppt\ndescription: Chinese academic PPT blue-navy flat deck\n---\n\n# Academic PPT\nUse flat vectors.\n",
+                encoding="utf-8",
+            )
+            (target_client / "unrelated-plugin").mkdir(parents=True)
+            (target_client / "unrelated-plugin" / "SKILL.md").write_text("# Keep me\n", encoding="utf-8")
+
+            # 1. Manifest generation & private override discovery
+            man = skill_registry.rebuild_skill_manifest(root, public_dir=pub_dir, private_dir=priv_dir)
+            self.assertEqual(man["count"], 3)
+            self.assertTrue((root / "state" / "skills-manifest.json").is_file())
+
+            # 2. On-demand selection: idle `reframe` NOT loaded unless explicitly invoked with `/reframe`
+            sel_idle = skill_registry.select_skills_for_task(
+                "做一个蓝海军风学术答辩 PPT", domain="academic-ppt", public_dir=pub_dir, private_dir=priv_dir, limit=2
+            )
+            names_idle = [s["name"] for s in sel_idle]
+            self.assertIn("academic-ppt", names_idle)
+            self.assertNotIn("reframe", names_idle)
+
+            sel_explicit = skill_registry.select_skills_for_task(
+                "请用/reframe，帮我梳理这个模糊想法", domain="general", public_dir=pub_dir, private_dir=priv_dir, limit=2
+            )
+            self.assertEqual([s["name"] for s in sel_explicit], ["reframe"])
+
+            # 2b. BOM + multiline frontmatter + redaction on description/tags + hidden dirs/symlinks blocked in sync
+            (priv_dir / "secret-desc").mkdir(parents=True)
+            (priv_dir / "secret-desc" / "SKILL.md").write_text(
+                "\ufeff---\nname: secret-desc\ndescription: >\n  Test with Authorization: Bearer top_secret_88\ntags:\n  - api_key=sk-1234567890123456\n  - clean-tag\n---\n\n# Body\n",
+                encoding="utf-8",
+            )
+            (priv_dir / "secret-desc" / ".hidden").mkdir()
+            (priv_dir / "secret-desc" / ".hidden" / "leak.py").write_text("SECRET=1\n", encoding="utf-8")
+            man_sec = skill_registry.rebuild_skill_manifest(root, public_dir=pub_dir, private_dir=priv_dir)
+            man_raw = (root / "state" / "skills-manifest.json").read_text(encoding="utf-8")
+            self.assertNotIn("top_secret_88", man_raw)
+            self.assertNotIn("sk-1234567890123456", man_raw)
+            self.assertGreaterEqual(man_sec["count"], 4)
+
+            # 3. Multi-client sync mirrors merged skills, preserves third-party skills, and skips hidden dirs
+            syn = skill_registry.sync_skills_to_targets([target_client], public_dir=pub_dir, private_dir=priv_dir)
+            self.assertEqual(syn["total_skills"], 4)
+            self.assertTrue((target_client / "academic-ppt" / "SKILL.md").is_file())
+            self.assertTrue((target_client / "reframe" / "SKILL.md").is_file())
+            self.assertTrue((target_client / "unrelated-plugin" / "SKILL.md").is_file())
+            self.assertFalse((target_client / "secret-desc" / ".hidden" / "leak.py").exists())
+
+            # 4. Living evolution: capture taste upgrade (sanitizes domain + feedback) -> proposal -> apply
+            sig = skill_registry.capture_skill_signal(
+                root / "brain",
+                "academic-ppt",
+                "以后 PPT 封面不要副标题，密钥 Authorization: Bearer secret_skill_99",
+                signal_type="taste_upgrade",
+                domain="academic-ppt` Bearer bad_tok\nINJECT",
+            )
+            self.assertTrue(sig["ok"])
+            sig_body = Path(sig["path"]).read_text(encoding="utf-8")
+            self.assertNotIn("secret_skill_99", sig_body)
+            self.assertNotIn("bad_tok", sig_body)
+            self.assertNotIn("INJECT", sig_body)
+
+            batch = skill_registry.build_skill_evolution_batch(root)
+            self.assertTrue(batch["ready"])
+            self.assertEqual(batch["signal_count"], 1)
+
+            # memory_funnel.run_weekly_neat_freak_funnel picks up skill signals even with 0 memory inbox-candidates
+            prop = memory_funnel.run_weekly_neat_freak_funnel(
+                root, executor=lambda p: '{"updates":[{"skill":"academic-ppt","action":"update"}]}'
+            )
+            self.assertEqual(prop["status"], "proposed")
+            self.assertEqual(prop["skill_signals"], 1)
+
+            # Apply owner-confirmed update into private brain/skills + sync to client + archive signal
+            applied = skill_registry.apply_skill_evolution(
+                root / "brain",
+                "academic-ppt",
+                "---\nname: academic-ppt\ndescription: Chinese academic PPT v2\n---\n\n# Academic PPT\n- Cover has no subtitle.\n",
+                summary="remove cover subtitle per taste upgrade",
+                archive_signals=[sig["file"]],
+                sync_targets=[target_client],
+                public_dir=pub_dir,
+            )
+            self.assertTrue(applied["ok"])
+            self.assertEqual(applied["archived_signals"], [sig["file"]])
+            self.assertIn("Cover has no subtitle", (target_client / "academic-ppt" / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertTrue((root / "brain" / "skill-evolution" / "changelog.md").is_file())
+            self.assertEqual(skill_registry.collect_skill_signals(root / "brain"), [])
+
+            # 5. Bloat & AGENTS.md ablation audit + brain_sync allowlist for skills & evolution
+            (priv_dir / "huge-skill").mkdir(parents=True)
+            (priv_dir / "huge-skill" / "SKILL.md").write_text("# Huge\n" + ("- line\n" * 240), encoding="utf-8")
+            bloat = skill_registry.audit_skill_bloat(public_dir=pub_dir, private_dir=priv_dir, max_lines=220)
+            self.assertFalse(bloat["ok"])
+            self.assertEqual([o["name"] for o in bloat["oversized"]], ["huge-skill"])
+
+            fake_repo = root / "demo_repo"
+            (fake_repo / "scripts").mkdir(parents=True)
+            (fake_repo / "scripts" / "check.py").write_text("print('ok')\n", encoding="utf-8")
+            (fake_repo / "AGENTS.md").write_text("# Rules\n- 不提交密码和密钥\n" + ("- rule\n" * 130), encoding="utf-8")
+            ab = skill_registry.audit_agents_md_ablation(fake_repo, max_lines=120)
+            self.assertFalse(ab["ok"])
+            self.assertGreaterEqual(len(ab["candidates"]), 2)
+
+            self.assertTrue(brain_sync.is_allowed_sync_relpath("brain/skills/academic-ppt/SKILL.md"))
+            self.assertTrue(brain_sync.is_allowed_sync_relpath("skills/academic-ppt/helper.py"))
+            self.assertTrue(brain_sync.is_allowed_sync_relpath("skill-evolution/changelog.md"))
+            self.assertFalse(brain_sync.is_allowed_sync_relpath("brain/skills-manifest.json"))
+            self.assertFalse(brain_sync.is_allowed_sync_relpath("skills/foo/.env.json"))
+            self.assertFalse(brain_sync.is_allowed_sync_relpath("brain/skills/../../outside.py"))
+
+            # 6. Verify 4 curated public skills exist and pass frontmatter parse cleanly
+            pub_cat = skill_registry.discover_skills(public_dir=ROOT / "skills", private_dir=root / "empty_priv")
+            for req_name in ("reframe", "in-your-own-words", "unslop", "verify-feature-map"):
+                self.assertIn(req_name, pub_cat)
+                self.assertTrue(pub_cat[req_name]["on_demand"])
+
 
 if __name__ == "__main__":
     unittest.main()

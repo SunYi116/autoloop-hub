@@ -30,6 +30,7 @@ import brain_index  # noqa: E402
 import hub_config  # noqa: E402
 import memory_funnel  # noqa: E402
 import routine_verifier  # noqa: E402
+import skill_registry  # noqa: E402
 import step_graph  # noqa: E402
 import tasks  # noqa: E402
 
@@ -58,6 +59,8 @@ def _build_routine_prompt(task: dict, domain_ctx: dict) -> str:
     )
     if domain_ctx.get("preference_md"):
         prompt += f"\n【该场景个人偏好卡】\n{domain_ctx['preference_md']}\n"
+    if domain_ctx.get("skills_md"):
+        prompt += f"{domain_ctx['skills_md']}\n"
     if domain_ctx.get("portfolio"):
         prompt += "\n【近期同类成品索引（供衔接参考）】\n" + "\n".join(p["content"] for p in domain_ctx["portfolio"]) + "\n"
     if spec.get("attachments"):
@@ -206,6 +209,17 @@ def _execute_claimed_task(
     render_visual = bool(spec.get("render_visual", cfg.get("render_visual", True)))
 
     try:
+        mounted_skills = skill_registry.select_skills_for_task(
+            f"{task['title']}\n{task['goal']}",
+            domain=domain,
+            private_dir=root / "brain" / "skills",
+            limit=2,
+            max_total_chars=3200,
+        )
+        domain_ctx["skills"] = [s["name"] for s in mounted_skills]
+        domain_ctx["skills_md"] = skill_registry.format_skills_prompt_block(mounted_skills)
+
+        # Optional intra-task checkpointed Step-DAG mode (local step retry without re-running completed upstream steps)
         step_report = None
         if (spec.get("steps") or spec.get("pipeline")) and callable(step_runner):
             raw_steps = spec.get("steps") or spec.get("pipeline")
@@ -314,6 +328,7 @@ def _execute_claimed_task(
             "delivery_card": card,
             "deliverable": str(rel_ref),
             "domain": domain,
+            "skills_used": list(domain_ctx.get("skills") or []),
             "capability": capability,
             "verification": {
                 "verdict": verdict.get("verdict", "APPROVE"),
