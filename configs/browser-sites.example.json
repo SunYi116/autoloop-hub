@@ -1,0 +1,17 @@
+{
+  "cdp_url": "http://127.0.0.1:9223",
+  "downloads_dir": "~/SyncBox/inbox/browser-downloads",
+  "download_retention_days": 14,
+  "download_max_total_mb": 500,
+  "artifact_retention_days": 7,
+  "sites": [
+    {
+      "id": "example-portal",
+      "name": "示例门户（请复制到 ~/.agent-autoloop/browser-sites.json 后修改）",
+      "url": "https://example.com/dashboard",
+      "mode": "login_check",
+      "login_redirect_patterns": ["/login", "/signin", "sign in", "请登录", "扫码登录"],
+      "expected_text": ""
+    }
+  ]
+}

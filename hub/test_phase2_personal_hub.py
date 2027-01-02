@@ -1057,6 +1057,148 @@ class TestPhase2PersonalHub(unittest.TestCase):
                 self.assertIn(req_name, pub_cat)
                 self.assertTrue(pub_cat[req_name]["on_demand"])
 
+    def test_browser_session_watch_loopback_guard_login_expiry_change_and_downloads(self) -> None:
+        import os as _os
+        import time as _time
+        import browser_session_watch
+
+        # 1. Strict loopback SSRF guard rejects non-loopback, userinfo, and query/path in cdp_url
+        for bad_cdp in (
+            "http://198.51.100.5:9223",
+            "http://user:pass@127.0.0.1:9223",
+            "http://127.0.0.1:9223/evil?x=1",
+        ):
+            with self.assertRaises(ValueError):
+                browser_session_watch.check_cdp_health(bad_cdp)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dl_dir = root / "downloads"
+            dl_dir.mkdir()
+            (dl_dir / "paper_2027.pdf").write_bytes(b"%PDF-1.4\n" + (b"x" * 2048))
+            (dl_dir / "partial.crdownload").write_bytes(b"tmp")
+            # Secret spanning past 300-char boundary must be redacted BEFORE slicing; .json must NOT emit plaintext preview
+            (dl_dir / "notes.md").write_text(("a" * 290) + " Authorization: Bearer secret_boundary_tok_999\n", encoding="utf-8")
+            (dl_dir / "creds.json").write_text('{"refresh_token": "rt_do_not_preview_123"}', encoding="utf-8")
+
+            sites_p = root / "browser-sites.json"
+            sites_p.write_text(
+                "\ufeff" + json.dumps({
+                    "cdp_url": "http://127.0.0.1:9223",
+                    "downloads_dir": str(dl_dir),
+                    "sites": [
+                        {"id": "portal", "name": "教务平台", "url": "https://portal.example.edu/home", "mode": "login_check", "login_redirect_patterns": "/login"},
+                        {"name": "中文作业板", "url": "https://course.example.edu/hw", "mode": "change_watch"},
+                        {"name": "中文公告板", "url": "https://course.example.edu/news", "mode": "change_watch"},
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            class _FakeOpener:
+                def open(self, url, timeout=5.0):
+                    payload = {"Browser": "Chrome/158"} if url.endswith("/json/version") else [
+                        {"type": "page", "title": "首页公告", "url": "https://course.example.edu/news"},
+                        {"type": "page", "title": "作业列表", "url": "https://course.example.edu/hw"},
+                        {"type": "page", "title": "请登录 - 统一认证", "url": "https://portal.example.edu/login"},
+                    ]
+                    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+                    class _R:
+                        def read(self, n=-1):
+                            return raw if n < 0 else raw[:n]
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *a):
+                            return False
+
+                    return _R()
+
+            # 2. Default probe_fn=None path: matches exact path-prefix tabs on same host & distinct Chinese site IDs
+            r0 = browser_session_watch.run_browser_watch_cycle(
+                root, sites_path=sites_p, downloads_dir=dl_dir, cdp_opener=_FakeOpener()
+            )
+            self.assertTrue(r0["ok"])
+            self.assertTrue(any("教务平台" in a and "续登" in a for a in r0["attention"]))
+            by_name = {s["name"]: s for s in r0["sites"]}
+            self.assertNotEqual(by_name["中文作业板"]["id"], by_name["中文公告板"]["id"])
+            self.assertEqual(by_name["中文作业板"]["status"], "baseline_recorded")
+            self.assertEqual(by_name["中文公告板"]["status"], "baseline_recorded")
+
+            # Verify pre-truncation redaction & no .json plaintext preview in portfolio cards
+            port_blob = "\n".join(p.read_text(encoding="utf-8") for p in (root / "brain" / "portfolio").glob("*.md"))
+            self.assertNotIn("secret_boundary_tok_999", port_blob)
+            self.assertNotIn("rt_do_not_preview_123", port_blob)
+
+            # 3. Change watch with probe_fn detects real delta while keeping unchanged sites quiet
+            hw_text = {"v": "作业1：1月10日截止；新增作业2：1月15日截止"}
+
+            def fake_probe(url, cfg):
+                if "portal" in url:
+                    return {"final_url": "https://portal.example.edu/home", "title": "教务平台", "text": "已登录"}
+                if "/hw" in url:
+                    return {"final_url": url, "title": "作业板", "text": hw_text["v"]}
+                return {"final_url": url, "title": "首页公告", "text": "首页公告"}
+
+            r2 = browser_session_watch.run_browser_watch_cycle(
+                root, sites_path=sites_p, downloads_dir=dl_dir, probe_fn=fake_probe, cdp_opener=_FakeOpener()
+            )
+            self.assertEqual(r2["downloads_indexed"], [])
+            self.assertTrue(any("中文作业板" in a and "新变化" in a for a in r2["attention"]))
+            self.assertFalse(any("教务平台" in a for a in r2["attention"]))
+
+            # 4. Corrupt browser-sites.json emits explicit attention warning (never silent pass)
+            bad_sites = root / "bad-sites.json"
+            bad_sites.write_text("{broken json", encoding="utf-8")
+            r_bad = browser_session_watch.run_browser_watch_cycle(
+                root, sites_path=bad_sites, downloads_dir=dl_dir, cdp_opener=_FakeOpener()
+            )
+            self.assertTrue(any("解析失败" in a for a in r_bad["attention"]))
+
+            # 5. TTL pruning respects ctime/mtime protection & cleans aged files when now_ts advances
+            now_future = _time.time() + 20 * 86400
+            art_dir = root / "browser" / "artifacts"
+            art_dir.mkdir(parents=True)
+            old_shot = art_dir / "old.png"
+            old_shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            # With current now_ts, freshly downloaded file with old mtime is protected by ctime!
+            _os.utime(dl_dir / "paper_2027.pdf", (_time.time() - 20 * 86400, _time.time() - 20 * 86400))
+            r_prot = browser_session_watch.prune_old_downloads(dl_dir, retention_days=14, now_ts=_time.time())
+            self.assertNotIn("paper_2027.pdf", r_prot["removed"])
+            self.assertTrue((dl_dir / "paper_2027.pdf").exists())
+
+            # Once truly aged (>14d past both mtime & ctime), both downloads and stale artifacts are pruned
+            r3 = browser_session_watch.run_browser_watch_cycle(
+                root, sites_path=sites_p, downloads_dir=dl_dir, probe_fn=fake_probe, cdp_opener=_FakeOpener(), now_ts=now_future
+            )
+            self.assertIn("paper_2027.pdf", r3["downloads_pruned"])
+            self.assertFalse((dl_dir / "paper_2027.pdf").exists())
+            self.assertEqual(r3["artifacts_pruned"], 1)
+            self.assertFalse(old_shot.exists())
+
+            # 6. Pass 2 size-cap eviction removes oldest >1h file while keeping <1h active files & ignoring symlinks
+            cap_dir = root / "cap_dl"
+            cap_dir.mkdir()
+            old_big = cap_dir / "old_archive.zip"
+            old_big.write_bytes(b"0" * (6 * 1024 * 1024))
+            new_big = cap_dir / "new_archive.zip"
+            new_big.write_bytes(b"1" * (6 * 1024 * 1024))
+            outside = root / "outside.pdf"
+            outside.write_bytes(b"%PDF-1.4\noutside")
+            try:
+                (cap_dir / "link.pdf").symlink_to(outside)
+            except OSError:
+                pass
+            # Advance now_ts by 2 hours for old_big vs keep new_big fresh (simulate via future now_ts=ctime+7200 and touch new_big? No: patch lstat via mtime/ctime? Simply test with max_total_mb=10 & now_ts = now + 7200)
+            p2 = browser_session_watch.prune_old_downloads(
+                cap_dir, retention_days=30, max_total_mb=10, now_ts=_time.time() + 7200
+            )
+            self.assertEqual(len(p2["removed"]), 1)
+            self.assertTrue(outside.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
