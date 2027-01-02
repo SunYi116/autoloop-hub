@@ -362,6 +362,7 @@ class TestWorkerImprovements(unittest.TestCase):
 
 from test_audit_batch1 import TestAuditBatch1SecurityAndRedlines  # noqa: E402, F401
 from test_audit_batch2 import TestAuditBatch2DeadlocksAndRecovery  # noqa: E402, F401
+from test_audit_batch3 import TestAuditBatch3SchedulerFeishuAndRoutine  # noqa: E402, F401
 from test_autonomous_loop import TestAutonomousFactoryV2  # noqa: E402, F401
 from test_channel_failover import TestChannelFailoverAndAutomationRadar  # noqa: E402, F401
 from test_cron_doctor import TestCronDoctorAndSecondOpinion  # noqa: E402, F401

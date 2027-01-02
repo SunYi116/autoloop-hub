@@ -80,12 +80,13 @@ def append_todo(
 
     todo_path = Path(backlog_file) if backlog_file is not None else (root / "todos.md")
     todo_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = todo_path.read_text(encoding="utf-8") if todo_path.is_file() else "# Autoloop Inbox TODOs\n\n"
-    if existing and not existing.endswith("\n"):
-        existing += "\n"
-    tmp = todo_path.with_suffix(".md.tmp")
-    tmp.write_text(existing + line + "\n", encoding="utf-8")
-    tmp.replace(todo_path)
+    with hub_config.file_lock(todo_path.with_suffix(".lock"), blocking=True):
+        existing = todo_path.read_text(encoding="utf-8") if todo_path.is_file() else "# Autoloop Inbox TODOs\n\n"
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        tmp = todo_path.with_name(f"{todo_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        tmp.write_text(existing + line + "\n", encoding="utf-8")
+        tmp.replace(todo_path)
 
     intake_dir = root / "inbox"
     intake_dir.mkdir(parents=True, exist_ok=True)
@@ -127,7 +128,16 @@ def enqueue_routine_task(
         raise ValueError("routine task requires non-empty title and goal")
     eff_domain = domain or infer_routine_domain(f"{clean_title}\n{clean_goal}")
     eff_cap = capability or infer_routine_capability(f"{clean_title}\n{clean_goal}", attachments)
-    h = hashlib.sha256(f"{eff_domain}|{clean_title}|{clean_goal[:120]}|{time.strftime('%Y%m%d')}".encode("utf-8")).hexdigest()[:8]
+    att_sig = "|".join(
+        f"{a.get('name', '')}:{a.get('rel_path', '')}"
+        for a in (attachments or [])[:6]
+        if isinstance(a, dict)
+    )
+    eff_prio = int(priority) if int(priority) in range(4) else 2
+    eff_target = str(delivery_target or "feishu")
+    h = hashlib.sha256(
+        f"{eff_domain}|{eff_cap}|{eff_target}|{eff_prio}|{clean_title}|{clean_goal}|{att_sig}|{time.strftime('%Y%m%d')}".encode("utf-8")
+    ).hexdigest()[:8]
     slug = re.sub(r"[^a-z0-9]+", "-", clean_title.lower()).strip("-")[:28] or eff_domain
     tid = f"routine-{slug}-{h}"
     spec = {

@@ -30,7 +30,7 @@ ROOT = hub_config.ROOT
 SLUG_RE = re.compile(r"[^a-z0-9]+")
 UNCHECKED_LINT_RE = re.compile(r"^\s*-\s*\[\s\]\s+(.+?)\s*$")
 PROMOTED_MARK_RE = re.compile(r"<!--\s*promoted:([A-Za-z0-9_-]+)\s*-->")
-BACKLOG_REPO_RE = re.compile(r"\(([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@[0-9a-fA-F]{6,40}\)")
+BACKLOG_REPO_RE = re.compile(r"\(([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@[A-Za-z0-9_-]{4,80}\)")
 WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
 
@@ -79,7 +79,8 @@ def reflect_merged_commit(
     root = Path(root)
     state_path = root / "state" / "reflect_state.json"
     state = _load_state(state_path)
-    key = f"{repo}@{sha[:12]}"
+    ref_token = sha[:12] if re.fullmatch(r"[0-9a-fA-F]{12,40}", str(sha or "")) else str(sha or "")[:48]
+    key = f"{repo}@{ref_token}"
     clean_findings = [" ".join(brain_index.sanitize_brain_text(f).split()) for f in (findings or []) if str(f).strip()]
     clean_files = []
     for f in (changed_files or []):
@@ -187,7 +188,7 @@ def reflect_recent_tasks(root: Path, *, limit: int = 20) -> list[dict]:
     try:
         rows = conn.execute(
             "SELECT id, repo, title, attempts, result, updated FROM tasks "
-            "WHERE state IN ('done', 'review') ORDER BY updated DESC LIMIT ?",
+            "WHERE state IN ('done', 'review') AND kind != 'routine' ORDER BY updated DESC LIMIT ?",
             (int(limit),),
         ).fetchall()
         for row in rows:

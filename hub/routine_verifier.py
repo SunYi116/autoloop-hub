@@ -273,10 +273,12 @@ def render_visual_snapshots(artifact_path: Path, out_dir: Path, *, max_pages: in
         soffice = shutil.which("soffice") or shutil.which("libreoffice")
         if not soffice:
             return {"status": "skipped_unavailable", "reason": "soffice_missing", "images": []}
+        lo_profile = (out_dir / "lo_profile").resolve().as_uri()
         try:
             r = subprocess.run(
-                [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(out_dir), str(p)],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+                [soffice, f"-env:UserInstallation={lo_profile}", "--headless", "--convert-to", "pdf", "--outdir", str(out_dir), str(p)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                **hub_config.subprocess_kwargs(),
             )
             if r.returncode != 0:
                 return {"status": "skipped_unavailable", "reason": f"soffice_rc_{r.returncode}", "images": []}
@@ -290,7 +292,8 @@ def render_visual_snapshots(artifact_path: Path, out_dir: Path, *, max_pages: in
     try:
         r2 = subprocess.run(
             [pdftoppm, "-png", "-r", "130", "-f", "1", "-l", str(max(1, int(max_pages))), str(pdf_path), str(prefix)],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            **hub_config.subprocess_kwargs(),
         )
         if r2.returncode != 0:
             return {"status": "skipped_unavailable", "reason": f"pdftoppm_rc_{r2.returncode}", "images": []}
@@ -475,10 +478,14 @@ def _deepseek_independent_reviewer(task: dict, artifact_excerpt: str, mech: dict
         msg = first.get("message") if isinstance(first, dict) else None
         parsed = _extract_json_obj(str(msg.get("content") or "")) if isinstance(msg, dict) else None
         if parsed and str(parsed.get("verdict") or "").upper() in ("APPROVE", "REJECT"):
+            raw_blocking = parsed.get("blocking_issues")
+            raw_sugg = parsed.get("suggestions")
+            b_list = [raw_blocking] if isinstance(raw_blocking, str) else (raw_blocking if isinstance(raw_blocking, list) else [])
+            s_list = [raw_sugg] if isinstance(raw_sugg, str) else (raw_sugg if isinstance(raw_sugg, list) else [])
             return {
                 "verdict": str(parsed["verdict"]).upper(),
-                "blocking_issues": [harvest_collector.sanitize_private_text(str(x)).strip()[:220] for x in (parsed.get("blocking_issues") or []) if str(x).strip()],
-                "suggestions": [harvest_collector.sanitize_private_text(str(x)).strip()[:220] for x in (parsed.get("suggestions") or []) if str(x).strip()],
+                "blocking_issues": [harvest_collector.sanitize_private_text(str(x)).strip()[:220] for x in b_list if str(x).strip()],
+                "suggestions": [harvest_collector.sanitize_private_text(str(x)).strip()[:220] for x in s_list if str(x).strip()],
                 "engine": model,
             }
     except (urllib.error.URLError, http.client.HTTPException, OSError, json.JSONDecodeError, ValueError):

@@ -137,16 +137,17 @@ def mark_todo_scheduled(path: Path, line_no: int, task_id: str) -> bool:
     """Append `<!-- scheduled:<task-id> -->` to the exact TODO line idempotently."""
     if not path.is_file():
         return False
-    lines = path.read_text(encoding="utf-8").splitlines()
-    idx = line_no - 1
-    if idx < 0 or idx >= len(lines):
-        return False
-    if SCHEDULED_MARK_RE.search(lines[idx]):
-        return False
-    lines[idx] = f"{lines[idx].rstrip()} <!-- scheduled:{task_id} -->"
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with hub_config.file_lock(path.with_suffix(".lock"), blocking=True):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        idx = line_no - 1
+        if idx < 0 or idx >= len(lines):
+            return False
+        if SCHEDULED_MARK_RE.search(lines[idx]):
+            return False
+        lines[idx] = f"{lines[idx].rstrip()} <!-- scheduled:{task_id} -->"
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(path)
     return True
 
 
@@ -557,9 +558,17 @@ def promote_recurring_lint_tasks(
         if not eff_kind:
             continue
         tid = f"auto-guard-{cand['fingerprint']}"
-        if guard_note:
-            downgraded.append({"title": title, "repo": repo, "kind": eff_kind, "reason": guard_note})
+        if not dry_run:
+            existing_row = db.execute("SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()
+            if existing_row and existing_row["state"] in ("done", "cancelled"):
+                for rev in range(2, 20):
+                    cand_tid = f"{tid}-r{rev}"
+                    if not db.execute("SELECT 1 FROM tasks WHERE id=?", (cand_tid,)).fetchone():
+                        tid = cand_tid
+                        break
         if dry_run:
+            if guard_note:
+                downgraded.append({"title": title, "repo": repo, "kind": eff_kind, "reason": guard_note, "task_id": tid})
             promoted_ids.append(tid)
             continue
         spec_obj = {
@@ -575,8 +584,11 @@ def promote_recurring_lint_tasks(
         try:
             created = tasks.add(db, spec_obj, source="lint-backlog-auto-promote")
         except ValueError:
-            reflect_worker.mark_lint_promoted(backlog_path, cand.get("lines") or [], tid)
+            if db.execute("SELECT 1 FROM tasks WHERE id=?", (tid,)).fetchone():
+                reflect_worker.mark_lint_promoted(backlog_path, cand.get("lines") or [], tid)
             continue
+        if guard_note:
+            downgraded.append({"title": title, "repo": repo, "kind": eff_kind, "reason": guard_note, "task_id": created})
         reflect_worker.mark_lint_promoted(backlog_path, cand.get("lines") or [], created)
         promoted_ids.append(created)
     return promoted_ids, downgraded
@@ -619,7 +631,21 @@ def push_digest_to_feishu(
         return {"sent": False, "reason": "feishu_chat_disabled_or_no_owner"}
     if not owners:
         return {"sent": False, "reason": "no_owner_open_id"}
-    clean_md = brain_index.sanitize_brain_text(str(summary_md or "")).strip()[:3800]
+    raw_clean_md = brain_index.sanitize_brain_text(str(summary_md or "")).strip()
+    if len(raw_clean_md) > 3800:
+        approval_marker = "#### 待你一次批复"
+        if approval_marker in raw_clean_md:
+            head_part, tail_part = raw_clean_md.split(approval_marker, 1)
+            approval_block = approval_marker + tail_part
+            budget = max(0, 3800 - len(approval_block) - 24)
+            if budget > 80:
+                clean_md = head_part[:budget].rstrip() + "\n…（摘要已精简）\n\n" + approval_block
+            else:
+                clean_md = approval_block[:3800]
+        else:
+            clean_md = raw_clean_md[:3800]
+    else:
+        clean_md = raw_clean_md
     if not clean_md:
         return {"sent": False, "reason": "empty_summary"}
 
@@ -1020,7 +1046,10 @@ def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | N
             lines.append("   " + " | ".join(it["options"]))
         lines.append("")
         lines.append("回复「全按推荐」或「1A 2B 3跳过」即可一次批复（红线项须显式指定序号确认）。")
-    return {"summary_md": "\n".join(lines), "items": items}
+    card_id = hashlib.sha256(
+        "|".join(f"{it['item_id']}:{it['state_digest']}" for it in items).encode("utf-8")
+    ).hexdigest()[:10] if items else ""
+    return {"card_id": card_id, "summary_md": "\n".join(lines), "items": items}
 
 
 def parse_batch_owner_reply(
@@ -1089,12 +1118,39 @@ def apply_batch_owner_reply(
     except (OSError, json.JSONDecodeError):
         return {"status": "invalid_batch_card", "decisions": [], "enqueued": [], "cancelled": []}
     items = card.get("items") if isinstance(card.get("items"), list) else []
-    decisions = parse_batch_owner_reply(reply_text, items, current_digests=current_digests)
+    applied_items = dict(card.get("applied_items") or {}) if isinstance(card.get("applied_items"), dict) else {}
+    # Recompute live state_digests automatically when caller did not supply them, so stale/drifted
+    # redline escalations and vanished proposals are never executed against an outdated card.
+    # Already-applied items keep their expected digest so replays cleanly report `skipped_applied`.
+    eff_digests = current_digests
+    if eff_digests is None:
+        live_digests: dict[str, str] = {}
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            iid = str(it.get("item_id") or "")
+            exp_d = str(it.get("state_digest") or "")
+            if not iid or not exp_d:
+                continue
+            ikey_check = str(it.get("item_id") or it.get("num") or "")
+            if ikey_check in applied_items:
+                live_digests[iid] = exp_d
+                continue
+            meta_i = it.get("meta") if isinstance(it.get("meta"), dict) else {}
+            if it.get("kind") == "escalation" and meta_i.get("task_id"):
+                row_i = db.execute("SELECT state FROM tasks WHERE id=?", (str(meta_i["task_id"]),)).fetchone()
+                live_digests[iid] = exp_d if (row_i and row_i["state"] == "blocked") else "drifted_task_state"
+            elif it.get("kind") == "memory_funnel":
+                f_md = _load_fresh_state_md(root, "latest_memory_funnel_proposal.md", max_age_hours=168.0)
+                live_digests[iid] = exp_d if f_md else "drifted_missing_proposal"
+            else:
+                live_digests[iid] = exp_d
+        eff_digests = live_digests
+    decisions = parse_batch_owner_reply(reply_text, items, current_digests=eff_digests)
     if not decisions:
         return {"status": "no_matching_decisions", "decisions": [], "enqueued": [], "cancelled": []}
 
     item_by_num = {int(it["num"]): it for it in items if isinstance(it, dict) and "num" in it}
-    applied_items = dict(card.get("applied_items") or {}) if isinstance(card.get("applied_items"), dict) else {}
     cfg = hub_config.scheduler_config()
     enabled_repos = set(hub_config.get_all_repos())
     enqueued: list[str] = []
@@ -1166,8 +1222,12 @@ def apply_batch_owner_reply(
                     tline = meta.get("todo_line")
                     if tfile and isinstance(tline, int):
                         mark_todo_scheduled(Path(tfile), tline, created)
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    if db.execute("SELECT 1 FROM tasks WHERE id=?", (tid,)).fetchone():
+                        action_summaries.append(f"#{num} 任务 `{tid}` 已存在，自动跳过")
+                        item_executed = True
+                    else:
+                        action_summaries.append(f"#{num} 入队失败（{str(exc)[:80]}）")
             else:
                 enqueued.append(tid)
                 item_executed = True
@@ -1269,9 +1329,12 @@ def apply_batch_owner_reply(
                         enqueued.append(created)
                         action_summaries.append(f"#{num} 已新建复审 plan `{created}`")
                         item_executed = True
-                    except ValueError:
-                        action_summaries.append(f"#{num} 复审 plan `{pid}` 已存在")
-                        item_executed = True
+                    except ValueError as exc:
+                        if db.execute("SELECT 1 FROM tasks WHERE id=?", (pid,)).fetchone():
+                            action_summaries.append(f"#{num} 复审 plan `{pid}` 已存在")
+                            item_executed = True
+                        else:
+                            action_summaries.append(f"#{num} 新建复审 plan 失败（{str(exc)[:80]}）")
                 else:
                     enqueued.append(pid)
                     action_summaries.append(f"#{num} 预览新建 plan `{pid}`")
@@ -1312,6 +1375,26 @@ def apply_batch_owner_reply(
                             )
                 held_manual.append(tag)
                 action_summaries.append(f"#{num} 已保留现场待手动处理（`{tag}`）")
+                item_executed = True
+        elif it.get("kind") == "memory_funnel":
+            prop_path = root / "state" / "latest_memory_funnel_proposal.md"
+            if choice == "A":
+                if not dry_run and prop_path.is_file():
+                    applied_dir = root / "state" / "applied_proposals"
+                    applied_dir.mkdir(parents=True, exist_ok=True)
+                    dest = applied_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-memory-funnel.md"
+                    dest.write_text(prop_path.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                    prop_path.unlink(missing_ok=True)
+                action_summaries.append(f"#{num} 已确认采纳记忆精编提案并归档（请按需执行三机同步）")
+                item_executed = True
+            elif choice == "B":
+                held_manual.append(str(it.get("item_id") or num))
+                action_summaries.append(f"#{num} 保留记忆精编提案待手动编辑")
+                item_executed = True
+            elif choice == "C":
+                if not dry_run:
+                    prop_path.unlink(missing_ok=True)
+                action_summaries.append(f"#{num} 已跳过并清除本批记忆精编提案")
                 item_executed = True
         else:
             item_executed = True
@@ -1411,7 +1494,12 @@ def run_scheduler_cycle(
         (root / "state" / "mise.json").write_text(encoded, encoding="utf-8")
 
     queued = mise["queue_counts"]["ready"] + mise["queue_counts"]["running"]
-    has_recurring_lint = bool(mise.get("recurring_lint_candidates"))
+    _enabled_repos_check = set(hub_config.get_all_repos())
+    _default_repo_check = hub_config.get_default_repo()
+    has_recurring_lint = any(
+        str(c.get("repo") or _default_repo_check) in _enabled_repos_check
+        for c in (mise.get("recurring_lint_candidates") or [])
+    )
     has_routine_todos = bool(mise.get("_routine_todo_refs"))
     if not force and not digest_mode:
         if queued >= target_depth and not mise["recent_blocked"] and not has_routine_todos:
@@ -1545,8 +1633,6 @@ def run_scheduler_cycle(
             raw_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(act.get("id") or "")).strip("-")[:72]
             if not raw_id:
                 raw_id = "auto-" + hashlib.sha256(f"{repo}:{title}".encode("utf-8")).hexdigest()[:10]
-            if guard_note:
-                downgraded.append({"title": title, "repo": repo, "kind": eff_kind, "reason": guard_note, "task_id": raw_id})
             prio = int(act.get("priority", 2)) if str(act.get("priority", 2)).isdigit() and int(act.get("priority", 2)) in range(4) else 2
             spec_obj = {
                 "id": raw_id,
@@ -1559,6 +1645,8 @@ def run_scheduler_cycle(
                 "dependencies": [],
             }
             if dry_run:
+                if guard_note:
+                    downgraded.append({"title": title, "repo": repo, "kind": eff_kind, "reason": guard_note, "task_id": raw_id})
                 enqueued.append(raw_id)
                 continue
             try:
@@ -1566,6 +1654,8 @@ def run_scheduler_cycle(
             except ValueError as exc:
                 skipped.append({"title": title, "reason": str(exc)})
                 continue
+            if guard_note:
+                downgraded.append({"title": title, "repo": repo, "kind": eff_kind, "reason": guard_note, "task_id": tid})
             enqueued.append(tid)
             if t_idx_resolved is not None and 0 <= t_idx_resolved < len(todo_refs):
                 ref = todo_refs[t_idx_resolved]
@@ -1672,7 +1762,20 @@ def run_scheduler_cycle(
     if not dry_run and (digest_mode or batch_card["items"]):
         card_path = root / "state" / "latest_batch_card.json"
         card_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_c = card_path.with_suffix(".json.tmp")
+        # Preserve applied_items for any item_id still present with unchanged state_digest so re-sending
+        # a digest never wipes idempotency and causes duplicate execution.
+        if card_path.is_file():
+            try:
+                prev_card = json.loads(card_path.read_text(encoding="utf-8"))
+                prev_applied = prev_card.get("applied_items") if isinstance(prev_card, dict) else None
+                if isinstance(prev_applied, dict) and prev_applied:
+                    new_keys = {str(it.get("item_id") or "") for it in batch_card.get("items") or []}
+                    carried = {k: v for k, v in prev_applied.items() if k in new_keys}
+                    if carried:
+                        batch_card["applied_items"] = carried
+            except (OSError, json.JSONDecodeError):
+                pass
+        tmp_c = card_path.with_name(f"{card_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
         tmp_c.write_text(json.dumps(batch_card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp_c.replace(card_path)
     if not dry_run and digest_mode:

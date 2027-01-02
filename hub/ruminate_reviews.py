@@ -49,6 +49,7 @@ def extract_history_signal(detail: str) -> str:
                 return summary
             if kind:
                 return f"[{kind}]"
+            return ""
     return raw
 
 
@@ -139,7 +140,8 @@ def collect_db_failures(root: Path, *, cutoff_ts: float) -> tuple[int, list[dict
         rows = conn.execute(
             f"SELECT h.task, h.at, h.state, h.detail, {repo_expr} AS repo "
             "FROM history h LEFT JOIN tasks t ON t.id = h.task "
-            "WHERE h.state IN ('blocked', 'failed') OR h.detail LIKE '%审查%' OR h.detail LIKE '%失败%'"
+            "WHERE h.state IN ('blocked', 'failed') "
+            "OR (h.state NOT IN ('done', 'review') AND (h.detail LIKE '%审查%' OR h.detail LIKE '%失败%'))"
         ).fetchall()
         for row in rows:
             ts = _parse_iso_ts(str(row["at"] or ""))
@@ -253,7 +255,11 @@ def main(argv: list[str] | None = None) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(rendered, encoding="utf-8")
     else:
-        sys.stdout.write(rendered)
+        try:
+            sys.stdout.write(rendered)
+        except UnicodeEncodeError:
+            enc = getattr(sys.stdout, "encoding", None) or "ascii"
+            sys.stdout.write(rendered.encode(enc, errors="replace").decode(enc, errors="replace"))
     return 0
 
 
