@@ -172,6 +172,9 @@ def routine_config() -> dict:
     cfg.setdefault("node_capabilities", ["linux-text"])
     cfg.setdefault("max_concurrent", 2)
     cfg.setdefault("deliverables_dir", "deliverables/routine")
+    cfg.setdefault("verify_enabled", True)
+    cfg.setdefault("max_verify_rounds", 2)
+    cfg.setdefault("render_visual", True)
     return cfg
 
 

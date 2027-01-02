@@ -134,7 +134,13 @@ class TestPhase2PersonalHub(unittest.TestCase):
                         "caveats": "待补充周五最新消融表",
                     }
 
-                res = routine_worker.run_routine_once(db, root, node_capabilities=["linux-text"], executor=fake_exec)
+                res = routine_worker.run_routine_once(
+                    db, root, node_capabilities=["linux-text"], executor=fake_exec,
+                    verifier=lambda t, p, md, sp: {
+                        "verdict": "APPROVE", "approved": True, "blocking_issues": [], "suggestions": [],
+                        "evidence_summary": "离线单测桩校验通过",
+                    },
+                )
                 self.assertEqual(res["status"], "done")
                 self.assertEqual(res["task_id"], t_rep)
                 self.assertIn("Plain Chinese", seen_ctx.get("preference_md", ""))
@@ -474,6 +480,327 @@ class TestPhase2PersonalHub(unittest.TestCase):
             with patch.object(hub_config, "brain_sync_config", return_value={"enabled": False, "repo_dir": str(vdir)}):
                 rc = brain_sync.main(["--json"])
             self.assertEqual(rc, 0)
+
+    def test_routine_independent_verification_formats_and_auto_repair_loop(self) -> None:
+        import zipfile
+        import routine_verifier
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Mechanical PPTX check catches blank slide & text overflow; clean PPTX passes
+            bad_pptx = root / "bad.pptx"
+            with zipfile.ZipFile(bad_pptx, "w") as zf:
+                zf.writestr("ppt/slides/slide1.xml", "<p:sld xmlns:p='p' xmlns:a='a'><a:p><a:t>" + ("字" * 800) + "</a:t></a:p></p:sld>")
+                zf.writestr("ppt/slides/slide2.xml", "<p:sld xmlns:p='p' xmlns:a='a'></p:sld>")
+            m_pptx = routine_verifier.run_mechanical_checks(bad_pptx)
+            self.assertFalse(m_pptx["ok"])
+            self.assertTrue(any("溢出" in x for x in m_pptx["blocking_issues"]))
+            self.assertTrue(any("空白页" in x for x in m_pptx["blocking_issues"]))
+
+            # 2. Mechanical DOCX check catches raw markdown tokens (`**bold**`, `###`)
+            bad_docx = root / "bad.docx"
+            with zipfile.ZipFile(bad_docx, "w") as zf:
+                zf.writestr("word/document.xml", "<w:document xmlns:w='w'><w:body><w:p><w:t>### 未渲染标题 **加粗**</w:t></w:p></w:body></w:document>")
+            m_docx = routine_verifier.run_mechanical_checks(bad_docx)
+            self.assertFalse(m_docx["ok"])
+            self.assertTrue(any("Markdown" in x for x in m_docx["blocking_issues"]))
+
+            # 3. Mechanical HTML check catches missing local asset, path traversal, and unclosed script tag
+            bad_html = root / "page.html"
+            bad_html.write_text("<html><body><img src='missing.png'><img src='../../etc/hosts'><script>console.log(1)</body></html>", encoding="utf-8")
+            m_html = routine_verifier.run_mechanical_checks(bad_html)
+            self.assertFalse(m_html["ok"])
+            self.assertTrue(any("missing.png" in x for x in m_html["blocking_issues"]))
+            self.assertTrue(any("越出交付目录" in x for x in m_html["blocking_issues"]))
+            self.assertTrue(any("<script>" in x for x in m_html["blocking_issues"]))
+
+            # 4. Visual VLM check rejects layout overflow, string issues, empty-issue REJECT, and non-JSON fail-safe
+            img_p = root / "slide1.png"
+            img_p.write_bytes(b"\x89PNG\r\n\x1a\n" + (b"\x00" * 100))
+            v_rej = routine_verifier.run_visual_vlm_check(
+                [img_p],
+                vlm_fn=lambda b64, mime: (json.dumps({"verdict": "REJECT", "issues": ["右下角表格文字溢出边框"]}), "vlm-audit"),
+            )
+            self.assertEqual(v_rej["status"], "issues")
+            self.assertTrue(any("溢出边框" in x for x in v_rej["issues"]))
+
+            v_empty_rej = routine_verifier.run_visual_vlm_check(
+                [img_p],
+                vlm_fn=lambda b64, mime: (json.dumps({"verdict": "REJECT", "issues": []}), "vlm-audit"),
+            )
+            self.assertEqual(v_empty_rej["status"], "issues")
+            self.assertEqual(len(v_empty_rej["issues"]), 1)
+
+            v_str_rej = routine_verifier.run_visual_vlm_check(
+                [img_p],
+                vlm_fn=lambda b64, mime: (json.dumps({"verdict": "REJECT", "issues": "右下角溢出"}), "vlm-audit"),
+            )
+            self.assertEqual(v_str_rej["issues"], ["视觉第1页：右下角溢出"])
+
+            v_plain = routine_verifier.run_visual_vlm_check(
+                [img_p],
+                vlm_fn=lambda b64, mime: ("第1页文字重叠", "vlm-audit"),
+            )
+            self.assertEqual(v_plain["status"], "skipped_unavailable")
+
+            # 5. End-to-end routine_worker auto-repair loop: round 1 has TODO placeholder -> REJECT -> round 2 fixes -> APPROVE
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                tasks.ROOT = root / "tasks"
+                tasks.REPOSITORIES = ("org/code-repo",)
+                db = tasks.connect()
+                tid = ops_inbox.enqueue_routine_task(
+                    db,
+                    "撰写实验阶段汇报稿",
+                    "包含关键指标与结论，不可留占位符",
+                    delivery_target="local",
+                )
+                seen_feedback: list[list[str]] = []
+
+                def two_round_exec(task, domain_ctx):
+                    fb = list(domain_ctx.get("repair_feedback") or [])
+                    seen_feedback.append(fb)
+                    if not fb:
+                        return {"content_md": "# 汇报草稿\n\n这里还有 TODO 待补充。", "summary": "初稿"}
+                    return {"content_md": "# 汇报定稿\n\n已完成全部实测数据核对与结论整理，可直接提交。", "summary": "已修复占位符并定稿"}
+
+                res = routine_worker.run_routine_once(
+                    db,
+                    root,
+                    node_capabilities=["linux-text"],
+                    executor=two_round_exec,
+                    verifier=lambda t, p, md, sp: routine_verifier.verify_deliverable(
+                        t, p, content_md=md, spec=sp, render_visual=False,
+                        reviewer=lambda *a: {"verdict": "APPROVE", "blocking_issues": [], "suggestions": [], "engine": "test-critic"},
+                    ),
+                )
+                self.assertEqual(res["status"], "done")
+                self.assertEqual(res["task_id"], tid)
+                self.assertEqual(len(seen_feedback), 2)
+                self.assertTrue(any("TODO" in x for x in seen_feedback[1]))
+                self.assertIn("独立验收通过（第 2 轮）", res["delivery_card"])
+                self.assertEqual(res["result"]["verification"]["rounds"], 2)
+
+                # 6. Exhausted repair rounds stays fail-closed `blocked` (never silently delivers broken work)
+                tid2 = ops_inbox.enqueue_routine_task(db, "坏稿拦截测试", "禁止占位符", delivery_target="local")
+                res_bad = routine_worker.run_routine_once(
+                    db,
+                    root,
+                    node_capabilities=["linux-text"],
+                    executor=lambda t, ctx: {"content_md": "# 永远未完成\n\nTBD", "summary": "草稿"},
+                    verifier=lambda t, p, md, sp: routine_verifier.verify_deliverable(
+                        t, p, content_md=md, spec=sp, render_visual=False,
+                        reviewer=lambda *a: {"verdict": "APPROVE", "blocking_issues": [], "suggestions": [], "engine": "test-critic"},
+                    ),
+                )
+                self.assertEqual(res_bad["status"], "blocked")
+                self.assertEqual(res_bad["task_id"], tid2)
+                self.assertIn("TBD", res_bad["error"])
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
+
+    def test_codex_failover_process_group_timeout_preflight_and_breaker(self) -> None:
+        import os
+        import codex_failover
+        sys.path.insert(0, str(ROOT / "collab"))
+        import remote_ask
+
+        # 1. Error classification accurately tags credits, auth, network, and timeout
+        c_cred = codex_failover.classify_codex_failure("ERROR: Your workspace is out of credits. Add credits to continue.", returncode=1)
+        self.assertEqual(c_cred["category"], "quota_or_credits")
+        self.assertTrue(c_cred["is_quota"])
+
+        c_auth = codex_failover.classify_codex_failure("Failed to refresh token: Please log out and sign in again.", returncode=1)
+        self.assertEqual(c_auth["category"], "auth")
+        self.assertFalse(c_auth["is_quota"])
+
+        c_to = codex_failover.classify_codex_failure("", timed_out=True)
+        self.assertEqual(c_to["category"], "timeout")
+
+        # 2. Fast-fail provider env_key preflight catches missing key before spawning CLI
+        with patch.object(hub_config, "get_codex_provider", return_value={"name": "sublane", "env_key": "SUBLANE_API_KEY"}):
+            ok_miss, msg_miss = codex_failover.check_codex_provider_env({})
+            self.assertFalse(ok_miss)
+            self.assertIn("SUBLANE_API_KEY", msg_miss)
+            ok_has, _ = codex_failover.check_codex_provider_env({"SUBLANE_API_KEY": "k_val"})
+            self.assertTrue(ok_has)
+
+        # 3. Process-group safe runner kills sleeping command cleanly on timeout without hanging
+        r_to = codex_failover.run_subprocess_safe([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.4)
+        self.assertTrue(r_to["timed_out"])
+        self.assertLess(r_to["elapsed"], 5.0)
+
+        # 4. Circuit-breaker records failure on primary slot and fails over cleanly to backup reviewer
+        recorded: list[tuple[str, bool, bool]] = []
+
+        def fake_record(slot_id, ok, *, reason="", is_quota=False):
+            recorded.append((slot_id, ok, is_quota))
+            return True
+
+        fo = codex_failover.review_with_failover(
+            lambda: (None, c_cred),
+            primary_slot="linux:codex",
+            fallback_reviewers=[("linux:dsh", lambda: {"findings": [], "suggestions": ["clean via fallback"]})],
+            record_fn=fake_record,
+        )
+        self.assertTrue(fo["ok"])
+        self.assertTrue(fo["failover"])
+        self.assertEqual(fo["slot"], "linux:dsh")
+        self.assertEqual(recorded, [("linux:codex", False, True), ("linux:dsh", True, False)])
+
+        # 4b. Primary raising OSError (e.g. missing codex binary) still trips breaker and fails over cleanly
+        recorded.clear()
+
+        def boom_primary():
+            raise FileNotFoundError("codex not found")
+
+        fo_exc = codex_failover.review_with_failover(
+            boom_primary,
+            primary_slot="linux:codex",
+            fallback_reviewers=[("linux:dsh", lambda: {"findings": [], "suggestions": []})],
+            record_fn=fake_record,
+        )
+        self.assertTrue(fo_exc["ok"])
+        self.assertEqual(fo_exc["slot"], "linux:dsh")
+        self.assertEqual(recorded, [("linux:codex", False, False), ("linux:dsh", True, False)])
+
+        # 5. remote_ask build_codex_cmd includes --ephemeral and fast-fails missing custom env_key
+        with tempfile.TemporaryDirectory() as td:
+            cmd = remote_ask.build_codex_cmd({"mode": "review", "model": "gpt-6.3-astra", "effort": "low"}, "/bin/codex", Path(td) / "o.md")
+            self.assertIn("--ephemeral", cmd)
+            with patch.object(remote_ask, "resolve_cli", return_value="/bin/codex"), \
+                 patch.object(remote_ask, "_codex_provider_env_key", return_value=("sublane", "MISSING_TEST_KEY_XYZ")):
+                env_backup = os.environ.pop("MISSING_TEST_KEY_XYZ", None)
+                try:
+                    out = remote_ask.run_codex({"mode": "review", "cwd": td, "prompt": "hi"})
+                finally:
+                    if env_backup is not None:
+                        os.environ["MISSING_TEST_KEY_XYZ"] = env_backup
+            self.assertFalse(out["ok"])
+            self.assertEqual(out.get("error_category"), "auth")
+            self.assertIn("MISSING_TEST_KEY_XYZ", out["error"])
+
+    def test_step_graph_checkpoint_localized_retry_and_invalidation(self) -> None:
+        import routine_verifier
+        import step_graph
+
+        # 1. Cycle detection rejects invalid DAG fast
+        with self.assertRaises(ValueError):
+            step_graph.validate_graph([
+                {"id": "a", "depends_on": ["b"]},
+                {"id": "b", "depends_on": ["a"]},
+            ])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt_dir = root / "checkpoints"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            steps = [
+                {"id": "collect", "name": "采集", "depends_on": [], "outputs": ["data.txt"]},
+                {"id": "train", "name": "训练", "depends_on": ["collect"], "outputs": ["ckpt.bin"]},
+                {"id": "side_doc", "name": "并行文档", "depends_on": ["collect"], "outputs": ["doc.md"]},
+                {"id": "eval", "name": "评测", "depends_on": ["train"], "outputs": ["eval.json"]},
+            ]
+
+            executed: list[str] = []
+            fail_train_once = {"flag": True}
+
+            def runner(step, upstream):
+                sid = step["id"]
+                executed.append(sid)
+                if sid == "train" and fail_train_once["flag"]:
+                    fail_train_once["flag"] = False
+                    raise RuntimeError("cuda oom transient")
+                for rel in step.get("outputs") or []:
+                    (work_dir / rel).write_text(f"{sid}-ok", encoding="utf-8")
+                return {"summary": f"{sid} done", "data": {"from": sid, "up": sorted(upstream.keys())}}
+
+            # Run 1: collect + side_doc succeed; train fails; eval blocked_upstream
+            r1 = step_graph.run_step_graph("exp-42", steps, runner, checkpoint_dir=ckpt_dir, work_dir=work_dir, max_parallel=2)
+            self.assertFalse(r1["ok"])
+            self.assertIn("collect", r1["completed"])
+            self.assertIn("side_doc", r1["completed"])
+            self.assertIn("train", r1["failed"])
+            self.assertEqual(r1["blocked_upstream"], ["eval"])
+
+            # Run 2 (localized retry): collect & side_doc MUST be skipped from checkpoint; ONLY train + eval run!
+            executed.clear()
+            r2 = step_graph.run_step_graph("exp-42", steps, runner, checkpoint_dir=ckpt_dir, work_dir=work_dir, max_parallel=2)
+            self.assertTrue(r2["ok"])
+            self.assertEqual(sorted(r2["skipped_cached"]), ["collect", "side_doc"])
+            self.assertEqual(executed, ["train", "eval"])
+
+            # Run 3 (invalidate_from="train" as str + Path object in data): cascades ONLY to train + eval
+            executed.clear()
+            r3 = step_graph.run_step_graph(
+                "exp-42", steps,
+                lambda st, up: {**runner(st, up), "data": {"artifact": work_dir / "ckpt.bin"}},
+                checkpoint_dir=ckpt_dir, work_dir=work_dir,
+                invalidate_from="train", max_parallel=2,
+            )
+            self.assertTrue(r3["ok"])
+            self.assertEqual(sorted(r3["skipped_cached"]), ["collect", "side_doc"])
+            self.assertEqual(executed, ["train", "eval"])
+
+            # Tampering with cached output file invalidates only that step on next run
+            (work_dir / "doc.md").write_text("tampered-content", encoding="utf-8")
+            executed.clear()
+            r4 = step_graph.run_step_graph("exp-42", steps, runner, checkpoint_dir=ckpt_dir, work_dir=work_dir, max_parallel=2)
+            self.assertTrue(r4["ok"])
+            self.assertEqual(executed, ["side_doc"])
+
+            # 4. Integrated with routine_worker: first attempt fails at step `render`, retry skips `research` & `draft`
+            old_root = tasks.ROOT
+            old_repos = tasks.REPOSITORIES
+            try:
+                tasks.ROOT = root / "tasks"
+                tasks.REPOSITORIES = ("org/code-repo",)
+                db = tasks.connect()
+                tid = ops_inbox.enqueue_routine_task(db, "分步制作课程报告", "按四步流水线产出", delivery_target="local")
+                db.execute(
+                    "UPDATE tasks SET spec=? WHERE id=?",
+                    (json.dumps({"domain": "course", "capability": "linux-text", "pipeline": "routine_deliverable"}), tid),
+                )
+                db.commit()
+
+                step_calls: list[str] = []
+                render_fail = {"once": True}
+
+                def pipe_runner(step, up):
+                    step_calls.append(step["id"])
+                    if step["id"] == "render" and render_fail["once"]:
+                        render_fail["once"] = False
+                        raise RuntimeError("soffice glitch")
+                    return {"summary": f"{step['id']} ok", "data": step["id"]}
+
+                out_a = routine_worker.run_routine_once(db, root, node_capabilities=["linux-text"], step_runner=pipe_runner)
+                self.assertEqual(out_a["status"], "blocked")
+                self.assertEqual(step_calls, ["research", "draft", "render"])
+
+                # Re-open task and retry -> skips research & draft automatically!
+                db.execute("UPDATE tasks SET state='ready' WHERE id=?", (tid,))
+                db.commit()
+                step_calls.clear()
+                out_b = routine_worker.run_routine_once(
+                    db, root, node_capabilities=["linux-text"],
+                    step_runner=pipe_runner,
+                    executor=lambda t, ctx: {"content_md": "# 课程报告定稿\n\n所有步骤已核验通过。", "summary": "四步流水线完成"},
+                    verifier=lambda t, p, md, sp: routine_verifier.verify_deliverable(
+                        t, p, content_md=md, spec=sp, render_visual=False,
+                        reviewer=lambda *a: {"verdict": "APPROVE", "blocking_issues": [], "suggestions": [], "engine": "critic"},
+                    ),
+                )
+                self.assertEqual(out_b["status"], "done")
+                self.assertEqual(step_calls, ["render", "verify"])
+                self.assertEqual(sorted(out_b["result"]["step_graph"]["skipped_cached"]), ["draft", "research"])
+                db.close()
+            finally:
+                tasks.ROOT = old_root
+                tasks.REPOSITORIES = old_repos
 
 
 if __name__ == "__main__":
