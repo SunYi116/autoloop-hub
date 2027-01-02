@@ -314,6 +314,11 @@ def run_task(db, task: dict) -> None:
         if should_auto_accept(task, spec, receipt):
             tasks.accept(db, identity)
             log(f'{identity} finished; auto-accepted -> done')
+            try:
+                import experiment_dag
+                experiment_dag.on_experiment_accepted(db, task, spec, receipt)
+            except Exception as exc:
+                log(f'{identity} post-accept DAG hook warning: {exc}')
         else:
             log(f'{identity} finished; awaiting review')
 
