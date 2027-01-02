@@ -967,17 +967,19 @@ class TestPhase2PersonalHub(unittest.TestCase):
             self.assertEqual([s["name"] for s in sel_explicit], ["reframe"])
 
             # 2b. BOM + multiline frontmatter + redaction on description/tags + hidden dirs/symlinks blocked in sync
+            fake_skill_bearer = "top_secret_" + "88"
+            fake_skill_sk = "sk-" + "1234567890123456"
             (priv_dir / "secret-desc").mkdir(parents=True)
             (priv_dir / "secret-desc" / "SKILL.md").write_text(
-                "\ufeff---\nname: secret-desc\ndescription: >\n  Test with Authorization: Bearer top_secret_88\ntags:\n  - api_key=sk-1234567890123456\n  - clean-tag\n---\n\n# Body\n",
+                f"\ufeff---\nname: secret-desc\ndescription: >\n  Test with Authorization: Bearer {fake_skill_bearer}\ntags:\n  - api_key={fake_skill_sk}\n  - clean-tag\n---\n\n# Body\n",
                 encoding="utf-8",
             )
             (priv_dir / "secret-desc" / ".hidden").mkdir()
             (priv_dir / "secret-desc" / ".hidden" / "leak.py").write_text("SECRET=1\n", encoding="utf-8")
             man_sec = skill_registry.rebuild_skill_manifest(root, public_dir=pub_dir, private_dir=priv_dir)
             man_raw = (root / "state" / "skills-manifest.json").read_text(encoding="utf-8")
-            self.assertNotIn("top_secret_88", man_raw)
-            self.assertNotIn("sk-1234567890123456", man_raw)
+            self.assertNotIn(fake_skill_bearer, man_raw)
+            self.assertNotIn(fake_skill_sk, man_raw)
             self.assertGreaterEqual(man_sec["count"], 4)
 
             # 3. Multi-client sync mirrors merged skills, preserves third-party skills, and skips hidden dirs
@@ -989,16 +991,17 @@ class TestPhase2PersonalHub(unittest.TestCase):
             self.assertFalse((target_client / "secret-desc" / ".hidden" / "leak.py").exists())
 
             # 4. Living evolution: capture taste upgrade (sanitizes domain + feedback) -> proposal -> apply
+            fake_sig_tok = "secret_skill_" + "99"
             sig = skill_registry.capture_skill_signal(
                 root / "brain",
                 "academic-ppt",
-                "以后 PPT 封面不要副标题，密钥 Authorization: Bearer secret_skill_99",
+                f"以后 PPT 封面不要副标题，密钥 Authorization: Bearer {fake_sig_tok}",
                 signal_type="taste_upgrade",
                 domain="academic-ppt` Bearer bad_tok\nINJECT",
             )
             self.assertTrue(sig["ok"])
             sig_body = Path(sig["path"]).read_text(encoding="utf-8")
-            self.assertNotIn("secret_skill_99", sig_body)
+            self.assertNotIn(fake_sig_tok, sig_body)
             self.assertNotIn("bad_tok", sig_body)
             self.assertNotIn("INJECT", sig_body)
 
@@ -1078,7 +1081,8 @@ class TestPhase2PersonalHub(unittest.TestCase):
             (dl_dir / "paper_2027.pdf").write_bytes(b"%PDF-1.4\n" + (b"x" * 2048))
             (dl_dir / "partial.crdownload").write_bytes(b"tmp")
             # Secret spanning past 300-char boundary must be redacted BEFORE slicing; .json must NOT emit plaintext preview
-            (dl_dir / "notes.md").write_text(("a" * 290) + " Authorization: Bearer secret_boundary_tok_999\n", encoding="utf-8")
+            fake_dl_tok = "secret_boundary_tok_" + "999"
+            (dl_dir / "notes.md").write_text(("a" * 290) + f" Authorization: Bearer {fake_dl_tok}\n", encoding="utf-8")
             (dl_dir / "creds.json").write_text('{"refresh_token": "rt_do_not_preview_123"}', encoding="utf-8")
 
             sites_p = root / "browser-sites.json"

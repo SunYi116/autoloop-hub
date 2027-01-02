@@ -26,7 +26,7 @@ import tasks  # noqa: E402
 
 ROOT = hub_config.ROOT
 REDLINE_EXP_RE = re.compile(
-    r"(?:\bheld[-_ ]?out\b|\bfinal\b|\bblind\b|\bfrozen\b|\btest[-_ ]?split\b|scale_up_v[12]|test\s*初态|封存|终测|盲测|改主对照|非劣界)",
+    r"(?:(?<![A-Za-z0-9])(?:held[-_ ]?out|final|blind|frozen|test[-_ ]?split)(?![A-Za-z0-9])|scale_up_v[12]|test\s*初态|封存|终测|盲测|改主对照|非劣界)",
     re.I,
 )
 HOLD_NOT_BEFORE = "2099-01-01T00:00:00+00:00"
@@ -46,7 +46,7 @@ def is_redline_experiment_stage(stage: dict) -> bool:
     if not isinstance(stage, dict):
         return False
     spec = stage.get("spec") if isinstance(stage.get("spec"), dict) else {}
-    split = str(spec.get("split") or stage.get("split") or "").strip().lower()
+    split = str(spec.get("split") or spec.get("eval_split") or stage.get("split") or "").strip().lower()
     if split in ("test", "heldout", "held-out", "final", "blind"):
         return True
     blob = "\n".join(
@@ -55,9 +55,8 @@ def is_redline_experiment_stage(stage: dict) -> bool:
             stage.get("id"),
             stage.get("title"),
             stage.get("goal"),
-            spec.get("mode"),
-            spec.get("split"),
-            json.dumps(spec.get("extra_flags") or [], ensure_ascii=False),
+            stage.get("acceptance"),
+            json.dumps(spec, ensure_ascii=False, sort_keys=True),
         )
     )
     return bool(REDLINE_EXP_RE.search(blob))
@@ -167,6 +166,9 @@ def enqueue_experiment_pipeline(
         aid = str(arch_def.get("id") or f"{pid}-archive-results").strip()
         upstream = [eval_id] if eval_id else list(train_ids)
         deps = list(dict.fromkeys(list(arch_def.get("dependencies") or []) + upstream))
+        arch_redline = is_redline_experiment_stage({**arch_def, "id": aid})
+        if arch_redline and not gate_redline:
+            raise ValueError(f"Refusing to auto-enqueue redline archive stage: {aid}")
         staged_payloads.append((
             "archive",
             {
@@ -184,6 +186,7 @@ def enqueue_experiment_pipeline(
                 ),
                 "priority": int(arch_def.get("priority", 2)),
                 "dependencies": deps,
+                "not_before": HOLD_NOT_BEFORE if arch_redline else arch_def.get("not_before"),
             },
         ))
         archive_id = aid

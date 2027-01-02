@@ -318,10 +318,11 @@ class TestAutonomousFactoryV2(unittest.TestCase):
         self.assertEqual(env["GW_CUSTOM_KEY"], "keep-this-provider-key")
 
         # Without a custom codex_provider, standard OPENAI_API_KEY must be preserved
-        base_openai = {**base, "OPENAI_API_KEY": "sk-standard-codex-key"}
+        fake_openai_key = "sk-" + "standard-codex-key"
+        base_openai = {**base, "OPENAI_API_KEY": fake_openai_key}
         with patch.object(hub_config, "load_hub_config", return_value={}):
             env2 = hub_config.sandbox_subprocess_env(base_openai)
-        self.assertEqual(env2["OPENAI_API_KEY"], "sk-standard-codex-key")
+        self.assertEqual(env2["OPENAI_API_KEY"], fake_openai_key)
         self.assertNotIn("GH_TOKEN", env2)
         self.assertEqual(env2["CUDA_VISIBLE_DEVICES"], "")
 

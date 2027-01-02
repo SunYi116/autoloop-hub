@@ -2,25 +2,53 @@
 """跨平台本机直连 Gemini 仲裁器（支持 Windows / macOS / Linux，自动解析 agy 路径）。"""
 from __future__ import annotations
 import json
-import os
+import re
 import subprocess
 import sys
+import tempfile
 
 import hub_config
 
 AGY = hub_config.resolve_cmd("agy", env_var="AUTOLOOP_AGY_BIN", fallback="~/.local/bin/agy")
+DENY = [
+    "read_file(*)",
+    "write_file(*)",
+    "command(*)",
+    "mcp(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "download_url(*)",
+]
 
 
 def arbitrate(prompt: str, timeout: int = 75) -> dict:
-    env = os.environ.copy()
+    env = hub_config.sandbox_subprocess_env()
+    settings = json.dumps({"useG1Credits": False, "permissions": {"deny": DENY}})
     try:
-        r = subprocess.run(
-            [AGY, "--disable-slash-commands", "--output-format", "text", "--print-timeout", f"{timeout}s", "-p", prompt],
-            text=True,
-            capture_output=True,
-            timeout=timeout + 15,
-            env=env,
-        )
+        with tempfile.TemporaryDirectory(prefix="autoloop-arbiter-") as workdir:
+            r = subprocess.run(
+                [
+                    AGY,
+                    "--settings",
+                    settings,
+                    "--sandbox",
+                    "--disable-slash-commands",
+                    "--output-format",
+                    "text",
+                    "--print-timeout",
+                    f"{timeout}s",
+                    "-p",
+                    prompt,
+                ],
+                cwd=workdir,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=timeout + 15,
+                env=env,
+                **hub_config.subprocess_kwargs(),
+            )
     except Exception as exc:
         return {"verdict": "UNAVAILABLE", "reason": str(exc)[:140]}
 
@@ -32,7 +60,6 @@ def arbitrate(prompt: str, timeout: int = 75) -> dict:
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     first = lines[0] if lines else ""
     reason = " ".join(lines[1:])[:140] if len(lines) > 1 else ""
-    import re
     m = re.fullmatch(r"(?:VERDICT:\s*)?(OVERRIDE_OK|MUST_FIX)", first, flags=re.I)
     if m:
         verdict = m.group(1).upper()

@@ -182,11 +182,18 @@ def should_auto_accept(task: dict, spec: dict, receipt: dict) -> bool:
         for arm in arms.values():
             if isinstance(arm, dict) and int(arm.get('disconnected') or 0) > 0:
                 return False
-    if spec.get('auto_accept') is True:
-        return True
+    # Redline & protected review tokens ALWAYS require owner review, even if spec.auto_accept=True.
     tid = str(task.get('id') or '').lower()
     if any(tok in tid for tok in PROTECTED_REVIEW_TOKENS):
         return False
+    try:
+        import experiment_dag  # noqa: E402
+        if experiment_dag.is_redline_experiment_stage({**task, 'spec': spec}):
+            return False
+    except Exception:
+        pass
+    if spec.get('auto_accept') is True:
+        return True
     mode = str(spec.get('mode') or '').lower()
     return mode in ('extract_prefixes', 'smoke') or 'smoke' in tid
 

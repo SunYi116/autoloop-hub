@@ -34,11 +34,11 @@ FRICTION_RE = re.compile(
 )
 SLUG_RE = re.compile(r"[^a-z0-9]+")
 _PRIVATE_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)\S+"), r"\1<redacted>"),
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer <redacted>"),
+    (re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)(?!<redacted>)\S+"), r"\1<redacted>"),
+    (re.compile(r"(?i)\bBearer\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{8,}"), "Bearer <redacted>"),
     (
         re.compile(
-            r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|webhook[_-]?secret)(\s*[:=]\s*[\"']?)[^\s\"',;]+"
+            r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|webhook[_-]?secret)([\"']?\s*[:=]\s*[\"']?)(?!<redacted>)[^\s\"',;{}]+"
         ),
         r"\1\2<redacted>",
     ),

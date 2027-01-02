@@ -20,13 +20,27 @@ MAX_NOTE_LINES = 50
 SECRET_PATTERNS = (
     re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
     re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"),
-    re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)"),
-    re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant|proj)?-?[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9_-]+|cli_[a-f0-9]{16})"),
+    re.compile(r"(?:/Users/[A-Za-z0-9._-]+(?:/|\b)|/home/[A-Za-z0-9._-]+(?:/|\b)|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?:\\|\b))"),
+    re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:(?:ant|proj)-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9_-]+|cli_[a-f0-9]{16})"),
+    re.compile(r"(?i)Authorization\s*:\s*Bearer\s+(?!<redacted>)\S+"),
+    re.compile(r"(?i)\bBearer\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(
+        r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|webhook[_-]?secret)[\"']?\s*[:=]\s*[\"']?(?!<redacted>)[^\s\"',;{}]+"
+    ),
+    re.compile(
+        r"https?://[^\s\"']*(?:hooks\.slack\.com|discord(?:app)?\.com/api/webhooks|webhook[^\s\"']*(?:token|key|secret)=)[^\s\"']*",
+        re.I,
+    ),
+)
+
+_KV_SECRET_SUB_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|webhook[_-]?secret)([\"']?\s*[:=]\s*[\"']?)(?!<redacted>)[^\s\"',;{}]+"
 )
 
 
 def sanitize_brain_text(text: str) -> str:
     out = str(text or "")
+    out = _KV_SECRET_SUB_RE.sub(r"\1\2<redacted>", out)
     for rx in SECRET_PATTERNS:
         out = rx.sub("<redacted>", out)
     return out

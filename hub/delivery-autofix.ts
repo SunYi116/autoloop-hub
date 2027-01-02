@@ -11,6 +11,7 @@ export const KEPT_OVERRIDE_PREFIX = "不改，原因：";
 const UNHANDLED_PREFIXES = ["审查清单第", "审查清单已出", "连续两轮审查"] as const;
 
 const DEFAULT_FAST_LANE_PATHS = ["docs/**", "*.md", "tests/**", "hub/test_*.py", "configs/*.example.*", "skills/**"];
+const DEFAULT_BLOCKED_PATHS = [".env", ".env.*", "**/.env", "**/.env.*", "*.pem", "*.key", "*.pt", "*.ckpt", "*.safetensors"];
 
 function globMatches(filePath: string, pattern: string): boolean {
   const norm = filePath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
@@ -51,6 +52,7 @@ export function isFastLaneFilesSafe(changedFiles: string[], policy: any): boolea
   const maxFiles = typeof fastCfg.max_files === "number" ? fastCfg.max_files : 6;
   if (maxFiles <= 0 || changedFiles.length > maxFiles) return false;
   const strictPatterns: string[] = [
+    ...DEFAULT_BLOCKED_PATHS,
     ...(Array.isArray(policy?.high_risk_paths) ? policy.high_risk_paths : []),
     ...(Array.isArray(policy?.blocked_paths) ? policy.blocked_paths : []),
     ...(Array.isArray(policy?.forbidden_files) ? policy.forbidden_files : []),
@@ -247,10 +249,16 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
         throw new Error("等待隔离 VM 检查时交付标记已变化");
       if (isFastLanePr(current) && Boolean(repoPolicy.fast_lane?.enabled) && Boolean(repoPolicy.fast_lane?.skip_vm_gate)) {
         const prFiles = await rawApi(`pulls/${current.number}/files?per_page=100`);
-        const fileList = Array.isArray(prFiles)
-          ? prFiles.map((f: any) => String(f?.filename ?? "")).filter(Boolean)
-          : [];
-        if (fileList.length > 0 && fileList.length < 100 && isFastLaneFilesSafe(fileList, repoPolicy)) {
+        const fileList: string[] = [];
+        if (Array.isArray(prFiles)) {
+          for (const f of prFiles) {
+            const name = String(f?.filename ?? "").trim();
+            if (name) fileList.push(name);
+            const prev = String(f?.previous_filename ?? "").trim();
+            if (prev && prev !== name) fileList.push(prev);
+          }
+        }
+        if (Array.isArray(prFiles) && prFiles.length > 0 && prFiles.length < 100 && isFastLaneFilesSafe(fileList, repoPolicy)) {
           return merge(current, config);
         }
       }

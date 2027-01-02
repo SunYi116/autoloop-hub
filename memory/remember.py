@@ -56,6 +56,8 @@ DEFAULT_DOCS = {
 SECRET_PATTERNS = [
     ("GitHub Token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b")),
     ("API Key / Secret", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})\b")),
+    ("Private Key Header", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("Shared Memory Marker", re.compile(r"<!--\s*autoloop-shared-memory:(?:start|end)\s*-->", re.I)),
     ("Bearer Token", re.compile(r"Bearer\s+[A-Za-z0-9._-]{16,}", re.I)),
     ("Feishu/Lark Webhook", re.compile(r"open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9_-]+", re.I)),
     ("Private/Tailscale IP", re.compile(
@@ -122,13 +124,24 @@ def resolve_doc(name: str, *, allow_create: bool = False) -> Path:
     return path
 
 
+def _safe_print(*args, file=None) -> None:
+    stream = sys.stdout if file is None else file
+    msg = " ".join(str(a) for a in args)
+    try:
+        print(msg, file=stream)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "ascii"
+        safe = msg.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=stream)
+
+
 def run_publish(sync_rules: bool = False) -> int:
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     r = subprocess.run([sys.executable, str(PUBLISH)], text=True, encoding="utf-8", errors="replace", capture_output=True, env=env)
     if r.returncode != 0:
-        print("PUBLISH_FAILED:", r.stdout, r.stderr, file=sys.stderr)
+        _safe_print("PUBLISH_FAILED:", r.stdout, r.stderr, file=sys.stderr)
         return r.returncode
-    print("PUBLISHED_SHARED_MEMORY:", (r.stdout or "OK").strip())
+    _safe_print("PUBLISHED_SHARED_MEMORY:", (r.stdout or "OK").strip())
     if sync_rules and SYNC_RULES.exists():
         subprocess.run([sys.executable, str(SYNC_RULES)], check=False)
     return 0
@@ -137,8 +150,30 @@ def run_publish(sync_rules: bool = False) -> int:
 def cmd_list(doc_name: str) -> int:
     path = resolve_doc(doc_name)
     for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        print(f"{idx:2d}: {line}")
+        _safe_print(f"{idx:2d}: {line}")
     return 0
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _publish_or_rollback(path: Path, prev_text: str | None, sync_rules: bool) -> int:
+    rc = run_publish(sync_rules=sync_rules)
+    if rc != 0:
+        try:
+            if prev_text is None:
+                if path.exists():
+                    path.unlink()
+            else:
+                _atomic_write_text(path, prev_text)
+            _safe_print(f"ROLLED_BACK {path.name} after publish failure (rc={rc})", file=sys.stderr)
+        except OSError as exc:
+            _safe_print(f"ROLLBACK_FAILED {path.name}: {exc}", file=sys.stderr)
+    return rc
 
 
 def append_dedup(path: Path, entry: str, max_lines: int | None = None) -> bool:
@@ -148,7 +183,7 @@ def append_dedup(path: Path, entry: str, max_lines: int | None = None) -> bool:
     check_no_secrets(entry)
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     if entry in text:
-        print(f"ALREADY_EXISTS in {path.name}: {entry}")
+        _safe_print(f"ALREADY_EXISTS in {path.name}: {entry}")
         return False
     date_tag = dt.datetime.now(TZ).strftime("%Y-%m-%d")
     bullet = f"- [{date_tag}] {entry}"
@@ -158,11 +193,11 @@ def append_dedup(path: Path, entry: str, max_lines: int | None = None) -> bool:
         new_text = pre.rstrip() + "\n" + bullet + "\n\n" + marker + post
     else:
         new_text = text.rstrip() + "\n" + bullet + "\n"
-    path.write_text(new_text, encoding="utf-8")
+    _atomic_write_text(path, new_text)
     lines = [ln for ln in new_text.splitlines() if ln.strip()]
     if max_lines and len(lines) > max_lines:
-        print(f"WARNING: {path.name} 当前共 {len(lines)} 行（建议 ≤{max_lines} 行，可用 update/delete 精简）")
-    print(f"ADDED to {path.name}: {bullet}")
+        _safe_print(f"WARNING: {path.name} 当前共 {len(lines)} 行（建议 ≤{max_lines} 行，可用 update/delete 精简）")
+    _safe_print(f"ADDED to {path.name}: {bullet}")
     return True
 
 
@@ -183,7 +218,8 @@ def find_target_index(lines: list[str], selector: str) -> int:
 def cmd_update(doc_name: str, selector: str, new_text: str, sync_rules: bool) -> int:
     with memory_lock():
         path = resolve_doc(doc_name)
-        lines = path.read_text(encoding="utf-8").splitlines()
+        prev_text = path.read_text(encoding="utf-8")
+        lines = prev_text.splitlines()
         idx = find_target_index(lines, selector)
         old_line = lines[idx]
         cleaned = " ".join(new_text.strip().split())
@@ -192,20 +228,21 @@ def cmd_update(doc_name: str, selector: str, new_text: str, sync_rules: bool) ->
         check_no_secrets(cleaned)
         date_tag = dt.datetime.now(TZ).strftime("%Y-%m-%d")
         lines[idx] = cleaned if cleaned.startswith(("-", "#")) else f"- [{date_tag}] {cleaned}"
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"UPDATED {path.name} L{idx + 1}:\n  OLD: {old_line}\n  NEW: {lines[idx]}")
-        return run_publish(sync_rules=sync_rules)
+        _atomic_write_text(path, "\n".join(lines) + "\n")
+        _safe_print(f"UPDATED {path.name} L{idx + 1}:\n  OLD: {old_line}\n  NEW: {lines[idx]}")
+        return _publish_or_rollback(path, prev_text, sync_rules=sync_rules)
 
 
 def cmd_delete(doc_name: str, selector: str, sync_rules: bool) -> int:
     with memory_lock():
         path = resolve_doc(doc_name)
-        lines = path.read_text(encoding="utf-8").splitlines()
+        prev_text = path.read_text(encoding="utf-8")
+        lines = prev_text.splitlines()
         idx = find_target_index(lines, selector)
         removed = lines.pop(idx)
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"DELETED {path.name} L{idx + 1}: {removed}")
-        return run_publish(sync_rules=sync_rules)
+        _atomic_write_text(path, ("\n".join(lines) + "\n") if lines else "")
+        _safe_print(f"DELETED {path.name} L{idx + 1}: {removed}")
+        return _publish_or_rollback(path, prev_text, sync_rules=sync_rules)
 
 
 def maybe_forward_remote(argv: list[str]) -> int | None:
@@ -258,12 +295,18 @@ def main() -> int:
         return cmd_list(args.doc)
     if args.cmd == "profile":
         with memory_lock():
-            append_dedup(resolve_doc("profile", allow_create=True), args.text, max_lines=40)
-            return run_publish(sync_rules=args.sync_rules)
+            path = resolve_doc("profile", allow_create=True)
+            prev_text = path.read_text(encoding="utf-8") if path.exists() else None
+            if not append_dedup(path, args.text, max_lines=40):
+                return 0
+            return _publish_or_rollback(path, prev_text, sync_rules=args.sync_rules)
     if args.cmd == "project":
         with memory_lock():
-            append_dedup(resolve_doc(args.doc, allow_create=True), args.text, max_lines=60)
-            return run_publish(sync_rules=args.sync_rules)
+            path = resolve_doc(args.doc, allow_create=True)
+            prev_text = path.read_text(encoding="utf-8") if path.exists() else None
+            if not append_dedup(path, args.text, max_lines=60):
+                return 0
+            return _publish_or_rollback(path, prev_text, sync_rules=args.sync_rules)
     if args.cmd == "update":
         return cmd_update(args.doc, args.selector, args.text, sync_rules=args.sync_rules)
     if args.cmd == "delete":

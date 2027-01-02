@@ -18,14 +18,11 @@ import sys
 import time
 import urllib.parse
 
+import brain_index  # noqa: E402
+
 ROOT = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (Path.home() / ".agent-autoloop"))
 
-REDACT_PATTERNS = (
-    re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
-    re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"),
-    re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)"),
-    re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant|proj)?-?[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9_-]+|cli_[a-f0-9]{16})"),
-)
+REDACT_PATTERNS = brain_index.SECRET_PATTERNS
 LEADING_INDEX_RE = re.compile(r"^\s*(?:\d+[\.\)]\s*|[-*]\s*)+")
 HASH_OR_NUM_RE = re.compile(r"(?:\b[0-9a-f]{7,40}\b|#\d+|:\d+\b|\b\d{4}-\d{2}-\d{2}(?:T[\d:+Z-]+)?\b)", re.I)
 NOISE_DETAIL_RE = re.compile(r"^(?:Codex|Opus)\s+正在修复提交\s+[0-9a-f]{7,40}\s+的独立审查意见", re.I)
@@ -57,9 +54,7 @@ def extract_history_signal(detail: str) -> str:
 
 def sanitize_text(text: str) -> str:
     cleaned = " ".join(str(text or "").split())
-    for rx in REDACT_PATTERNS:
-        cleaned = rx.sub("<redacted>", cleaned)
-    return cleaned.strip()
+    return brain_index.sanitize_brain_text(cleaned).strip()
 
 
 def normalize_finding_key(text: str) -> str:
