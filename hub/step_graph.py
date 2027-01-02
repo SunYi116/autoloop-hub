@@ -165,9 +165,9 @@ def compute_inputs_sha(step: dict, upstream_records: dict[str, dict]) -> str:
 
 def _resolve_output_path(rel: str, *, work_dir: Path | None = None) -> Path:
     p = Path(rel)
-    if work_dir is not None and not p.is_absolute():
+    if work_dir is not None:
         base = Path(work_dir).resolve()
-        resolved = (base / p).resolve()
+        resolved = p.resolve() if p.is_absolute() else (base / p).resolve()
         if not resolved.is_relative_to(base):
             raise ValueError(f"step output path escapes work_dir: {rel}")
         return resolved

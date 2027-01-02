@@ -334,9 +334,12 @@ class MockHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?", 1)[0]
         if path == "/api/topology":
+            import urllib.parse
             origin = (self.headers.get("Origin") or "").strip()
-            if origin and not (origin.startswith("http://127.0.0.1:") or origin.startswith("http://localhost:")):
-                return self._send_json(403, {"error": "invalid origin"})
+            if origin:
+                parsed_orig = urllib.parse.urlparse(origin)
+                if parsed_orig.scheme != "http" or parsed_orig.hostname not in ("127.0.0.1", "localhost"):
+                    return self._send_json(403, {"error": "invalid origin"})
             if self.headers.get("X-CSRF-Token") != CSRF_TOKEN:
                 return self._send_json(403, {"error": "invalid csrf"})
             try:
@@ -348,7 +351,9 @@ class MockHandler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 body = json.loads(raw.decode("utf-8"))
-            except json.JSONDecodeError:
+                if not isinstance(body, dict):
+                    raise ValueError("body must be a JSON object")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 return self._send_json(400, {"error": "bad json"})
             with LOCK:
                 return self._send_json(200, apply_mutation(body))

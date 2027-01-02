@@ -8,11 +8,12 @@
 """
 from __future__ import annotations
 import argparse
+import os
 from pathlib import Path
 
 START_MARKER = "<!-- autoloop-synced-rules:start -->"
 END_MARKER = "<!-- autoloop-synced-rules:end -->"
-DEFAULT_SOURCE = Path.home() / ".agent-autoloop" / "shared-rules.md"
+DEFAULT_SOURCE = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (Path.home() / ".agent-autoloop")).expanduser() / "shared-rules.md"
 
 FALLBACK_SHARED_RULES = """# 多端共有规则（自动同步源，勿单端手改）
 

@@ -65,8 +65,8 @@ def request(model, facts, task_id):
                 '-m', model, '-c', 'model_reasoning_effort="low"',
                 '-c', 'approval_policy="never"', '--output-schema', str(schema_path),
                 '-o', str(output), '-',
-            ], input=prompt, text=True, cwd=folder, env=hub_config.codex_provider_env(), capture_output=True,
-                check=True, timeout=45)
+            ], input=prompt, text=True, encoding='utf-8', errors='replace', cwd=folder, env=hub_config.sandbox_subprocess_env(), capture_output=True,
+                check=True, timeout=45, **hub_config.subprocess_kwargs())
             answer = output.read_text(encoding='utf-8')
             status = 200
             return answer

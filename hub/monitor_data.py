@@ -16,11 +16,12 @@ try:
 except Exception:
     SHANGHAI = timezone(timedelta(hours=8))
 
+import hub_config
 import quotas
 import tasks
 import telemetry
 
-HOME = Path.home()/'.agent-autoloop'
+HOME = hub_config.ROOT
 
 
 def hub_usage(now, today):
@@ -63,7 +64,7 @@ def logged_models(task_id):
     names = set()
     for log in logs:
         try:
-            with log.open() as file:
+            with log.open(encoding='utf-8', errors='replace') as file:
                 header = file.read(4096)
             if not header.startswith('OpenAI Codex '):
                 continue

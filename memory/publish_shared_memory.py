@@ -189,12 +189,17 @@ def _publish_inner(check_only: bool) -> None:
             raise RuntimeError("Waiting for the hub to reload the new memory revision")
         time.sleep(1)
 
+    node_failures: list[str] = []
     for node_name, cfg in nodes.items():
         label = cfg.get("label") or f"同步共享记忆 · {node_name}"
-        subprocess.run(
+        res = subprocess.run(
             [str(HUB), "run", label, "--subject", f"memory-{bundle['revision']}", "--reason", f"同步共享记忆 {bundle['revision']}"],
-            check=True,
+            check=False,
         )
+        if res.returncode != 0:
+            node_failures.append(f"{node_name}(rc={res.returncode})")
+    if node_failures:
+        raise RuntimeError(f"Shared memory broadcast failed on node(s): {', '.join(node_failures)}")
 
 
 def publish(check_only: bool) -> None:

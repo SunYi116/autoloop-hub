@@ -286,7 +286,7 @@ def ingest_mobile_payload(
             health_md_path = h_self_dir / f"{h_date}.md"
             harvest_collector.write_private_text(
                 health_md_path,
-                f"# Apple Health Full ({h_date})\n" + "\n".join(lines[1:]).rstrip() + "\n",
+                f"# Apple Health Full ({h_date})\n<!-- kind: health_full -->\n\n" + "\n".join(lines[1:]).rstrip() + "\n",
             )
             health_archive_rel = f"self/health/{h_date}.md"
             one_liner = _build_health_now_summary(raw_metrics)
@@ -382,6 +382,15 @@ def make_handler(
     )
 
     class MobileIntakeHandler(BaseHTTPRequestHandler):
+        timeout = 15
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.request.settimeout(self.timeout)
+            except OSError:
+                pass
+
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return
 

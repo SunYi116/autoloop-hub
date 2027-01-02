@@ -262,20 +262,61 @@ def _flatten_toml_overrides(prefix: list[str], mapping: dict, out: list[str]) ->
                 out.extend(["-c", f"{'.'.join(path)}={rendered}"])
 
 
+def _load_hub_codex_provider() -> tuple[str | None, dict | None]:
+    root = Path(os.environ.get("AUTOLOOP_HUB_HOME") or (Path.home() / ".agent-autoloop")).expanduser()
+    cfg_p = root / "hub-config.json"
+    if not cfg_p.is_file():
+        return None, None
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None, None
+    cp = cfg.get("codex_provider") if isinstance(cfg, dict) else None
+    if not isinstance(cp, dict) or not cp.get("name"):
+        return None, None
+    name = str(cp["name"]).strip()
+    pcfg = {k: v for k, v in cp.items() if k != "name" and v is not None}
+    return (name or None), (pcfg if pcfg else None)
+
+
+def _lookup_env_value(key: str) -> str:
+    val = (os.environ.get(key) or "").strip()
+    if val:
+        return val
+    env_dir = Path.home() / ".config" / "environment.d"
+    if env_dir.is_dir():
+        for conf in sorted(env_dir.glob("*.conf")):
+            try:
+                for raw in conf.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = raw.strip()
+                    if not ln or ln.startswith("#") or "=" not in ln:
+                        continue
+                    k, v = ln.split("=", 1)
+                    if k.strip() == key:
+                        return v.strip().strip('"').strip("'")
+            except OSError:
+                continue
+    return ""
+
+
 def codex_provider_overrides() -> list[str]:
-    """Forward custom model_provider settings from $CODEX_HOME/config.toml when using --ignore-user-config."""
+    """Forward custom model_provider settings from $CODEX_HOME/config.toml (or hub-config.json fallback)."""
     codex_home = Path(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"))
     cfg_path = codex_home / "config.toml"
-    if not cfg_path.is_file():
-        return []
-    try:
-        text = cfg_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    provider, providers = _parse_codex_provider_config(text)
+    provider = None
+    provider_cfg = None
+    if cfg_path.is_file():
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+            provider, providers = _parse_codex_provider_config(text)
+            if provider:
+                provider_cfg = providers.get(provider)
+        except OSError:
+            pass
+    if not provider:
+        provider, provider_cfg = _load_hub_codex_provider()
     if not provider:
         return []
-    provider_cfg = providers.get(provider)
     if provider == "openai" and not isinstance(provider_cfg, dict):
         return []
     flags = ["-c", f"model_provider={json.dumps(provider, ensure_ascii=False)}"]
@@ -285,19 +326,23 @@ def codex_provider_overrides() -> list[str]:
 
 
 def _codex_provider_env_key() -> tuple[str | None, str | None]:
-    """Return (provider_name, env_key) from $CODEX_HOME/config.toml if a custom provider declares env_key."""
+    """Return (provider_name, env_key) from $CODEX_HOME/config.toml or hub-config.json if declared."""
     codex_home = Path(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"))
     cfg_path = codex_home / "config.toml"
-    if not cfg_path.is_file():
-        return None, None
-    try:
-        text = cfg_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None, None
-    provider, providers = _parse_codex_provider_config(text)
+    provider = None
+    pcfg = None
+    if cfg_path.is_file():
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+            provider, providers = _parse_codex_provider_config(text)
+            if provider:
+                pcfg = providers.get(provider)
+        except OSError:
+            pass
+    if not provider:
+        provider, pcfg = _load_hub_codex_provider()
     if not provider or provider == "openai":
         return provider, None
-    pcfg = providers.get(provider)
     if isinstance(pcfg, dict) and isinstance(pcfg.get("env_key"), str) and pcfg["env_key"].strip():
         return provider, pcfg["env_key"].strip()
     return provider, None
@@ -459,14 +504,18 @@ def run_codex(req: dict) -> dict:
         cmd = build_codex_cmd(req, codex_bin, out_path)
         if req.get("dry_run"):
             return {"ok": True, "dry_run": True, "cwd": cwd, "cmd": cmd}
-        # Fast-fail preflight if custom codex_provider requires an env_key that is missing from env
+        # Fast-fail preflight if custom codex_provider requires an env_key (checking environment.d fallback too)
         prov_name, env_key = _codex_provider_env_key()
-        if env_key and not (os.environ.get(env_key) or "").strip():
-            return {
-                "ok": False,
-                "error": f"Missing environment variable `{env_key}` for Codex provider `{prov_name}` (load shell env or switch reviewer slot)",
-                "error_category": "auth",
-            }
+        if env_key:
+            resolved_key = _lookup_env_value(env_key)
+            if not resolved_key:
+                return {
+                    "ok": False,
+                    "error": f"Missing environment variable `{env_key}` for Codex provider `{prov_name}` (load shell env or switch reviewer slot)",
+                    "error_category": "auth",
+                }
+            if not (os.environ.get(env_key) or "").strip():
+                os.environ[env_key] = resolved_key
         rc, out_s, err_s, timed_out = _run_popen_with_group(
             cmd,
             input_text=req["prompt"],
@@ -521,46 +570,36 @@ def dispatch(req: dict, ssh_host: str | None = None, remote_runner: str = "~/.ag
             "remote_cmd": f"python3 {remote_runner}",
             "request": req,
         }
-    import base64, uuid
+    import base64
     timeout = max(30, min(900, int(req.get("timeout", 600))))
-    raw_json = json.dumps(req, ensure_ascii=False).encode("utf-8")
-    b64 = base64.b64encode(raw_json).decode("ascii")
-    tmp_local = None
-    remote_tmp = None
+    raw_json_str = json.dumps(req, ensure_ascii=False)
+    b64 = base64.b64encode(raw_json_str.encode("utf-8")).decode("ascii")
     try:
         if len(b64) <= 5000:
             remote_cmd = f"python3 {remote_runner} --b64 {b64}"
-        else:
-            remote_tmp = f"/tmp/autoloop-req-{uuid.uuid4().hex}.json"
-            with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as tf:
-                tmp_local = Path(tf.name)
-                tf.write(raw_json)
-            scp_res = subprocess.run(
-                [resolve_ssh_bin("scp"), "-O", "-q", "-o", "BatchMode=yes", str(tmp_local), f"{ssh_host}:{remote_tmp}"],
+            res = subprocess.run(
+                [resolve_ssh_bin("ssh"), "-n", "-o", "BatchMode=yes", ssh_host, remote_cmd],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=30,
+                timeout=timeout + 30,
             )
-            if scp_res.returncode != 0:
-                return {"ok": False, "error": f"scp upload failed: {(scp_res.stderr or scp_res.stdout).strip()}"}
-            remote_cmd = f"python3 {remote_runner} --file {remote_tmp}"
-        res = subprocess.run(
-            [resolve_ssh_bin("ssh"), "-n", "-o", "BatchMode=yes", ssh_host, remote_cmd],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout + 30,
-        )
+        else:
+            # Pipe large requests directly over SSH stdin (no scp -O, no /tmp plaintext remnants).
+            remote_cmd = f"python3 {remote_runner}"
+            res = subprocess.run(
+                [resolve_ssh_bin("ssh"), "-o", "BatchMode=yes", ssh_host, remote_cmd],
+                input=raw_json_str,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout + 30,
+            )
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"ssh transport timeout after {timeout + 30}s"}
-    finally:
-        if tmp_local is not None:
-            tmp_local.unlink(missing_ok=True)
     raw_out = res.stdout.strip()
     if raw_out:
         try:
