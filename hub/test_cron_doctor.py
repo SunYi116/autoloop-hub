@@ -30,8 +30,8 @@ class TestCronDoctorAndSecondOpinion(unittest.TestCase):
             vmci = root / "vm-ci.py"
             vmci.write_text(
                 "CHECKS = {\n"
-                "    'vla-adapter': 'python3 scripts/check.py',\n"
-                "    'fleet-vla': 'python3 scripts/check.py',\n"
+                "    'demo-research': 'python3 scripts/check.py',\n"
+                "    'demo-router': 'python3 scripts/check.py',\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -41,7 +41,7 @@ class TestCronDoctorAndSecondOpinion(unittest.TestCase):
             # 1. Missing `autoloop-hub` profile detected
             with patch.object(hub_config, "scheduler_config", return_value={"auto_enqueue_repos": ["org/autoloop-hub"], "deepseek": {"base_url": "https://api.example.invalid/v1", "env_key": "TEST_DS_KEY", "model": "deepseek-flash-2"}}), \
                  patch.object(hub_config, "load_hub_config", return_value={"selfheal_repo": "org/autoloop-hub"}), \
-                 patch.object(hub_config, "get_default_repo", return_value="org/vla-adapter"):
+                 patch.object(hub_config, "get_default_repo", return_value="org/demo-research"):
                 vm_res = cron_doctor.check_vm_ci_profiles(vmci)
             self.assertFalse(vm_res["ok"])
             self.assertEqual(vm_res["missing"], [{"repo": "org/autoloop-hub", "profile": "autoloop-hub"}])
@@ -70,7 +70,7 @@ class TestCronDoctorAndSecondOpinion(unittest.TestCase):
             with patch.dict(os.environ, {"TEST_DS_KEY": "dummy-key"}, clear=False), \
                  patch.object(hub_config, "scheduler_config", return_value={"auto_enqueue_repos": ["org/autoloop-hub"], "deepseek": {"base_url": "https://api.example.invalid/v1", "env_key": "TEST_DS_KEY", "model": "deepseek-flash-2"}}), \
                  patch.object(hub_config, "load_hub_config", return_value={"selfheal_repo": "org/autoloop-hub"}), \
-                 patch.object(hub_config, "get_default_repo", return_value="org/vla-adapter"), \
+                 patch.object(hub_config, "get_default_repo", return_value="org/demo-research"), \
                  patch.object(hub_config, "feishu_chat_config", return_value={"enabled": True, "owner_open_ids": ["ou_1"], "lark_bin": "lark-cli"}), \
                  patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"):
                 rep1 = cron_doctor.run_doctor(
