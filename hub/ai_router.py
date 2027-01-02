@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -12,17 +12,29 @@ import sqlite3
 import sys
 import threading
 import time
-from zoneinfo import ZoneInfo
 
-HOME = Path(os.environ.get("AUTOLOOP_HOME") or (Path.home() / ".agent-autoloop"))
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        SHANGHAI = ZoneInfo("Asia/Shanghai")
+    except ZoneInfoNotFoundError:
+        SHANGHAI = timezone(timedelta(hours=8))
+except Exception:
+    SHANGHAI = timezone(timedelta(hours=8))
+
+HOME = Path(os.environ.get("AUTOLOOP_HUB_HOME") or os.environ.get("AUTOLOOP_HOME") or (Path.home() / ".agent-autoloop"))
 POLICY_PATH = HOME / "routing_policy.json"
 STATE_PATH = HOME / "router_state.json"
-SHANGHAI = ZoneInfo("Asia/Shanghai")
+STATE_LOCK = HOME / "router_state.lock"
 _LOCK = threading.Lock()
 
-sys.path.insert(0, str(HOME / "bin"))
-import monitor_data
-import quotas
+_SELF_DIR = Path(__file__).resolve().parent
+for _cand in (_SELF_DIR, HOME / "bin"):
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+import hub_config  # noqa: E402
+import monitor_data  # noqa: E402
+import quotas  # noqa: E402
 
 
 
@@ -43,6 +55,32 @@ def _classify_task_block(task: dict) -> str:
     return "ai_blocked"
 
 
+def _local_hub_machine_ids(policy: dict | None = None) -> set[str]:
+    """Identify local hub machine ID(s) dynamically from routing policy or env (no hardcoded private names)."""
+    explicit = (os.environ.get("AUTOLOOP_MACHINE_ID") or "").strip()
+    if explicit:
+        return {explicit}
+    pol = policy or {}
+    machines = pol.get("machines") if isinstance(pol.get("machines"), list) else []
+    hub_ids = {str(m.get("id")) for m in machines if isinstance(m, dict) and (m.get("is_hub") or m.get("local"))}
+    if hub_ids:
+        return hub_ids
+    for m in machines:
+        if isinstance(m, dict) and str(m.get("id") or "").startswith("linux"):
+            return {str(m["id"])}
+    return {str(machines[0]["id"])} if machines and isinstance(machines[0], dict) and machines[0].get("id") else set()
+
+
+def _local_hub_worker_names(policy: dict | None = None) -> set[str]:
+    pol = policy or {}
+    hub_ids = _local_hub_machine_ids(pol)
+    names: set[str] = set()
+    for m in pol.get("machines") or []:
+        if isinstance(m, dict) and str(m.get("id") or "") in hub_ids and m.get("worker"):
+            names.add(str(m["worker"]))
+    return names
+
+
 def _sync_codex_model_effort(model: str, effort: str) -> None:
     """Sync live Linux Codex config.toml and rules.json when develop model/effort is updated from dashboard."""
     codex_cfg = Path.home() / ".codex" / "config.toml"
@@ -52,20 +90,28 @@ def _sync_codex_model_effort(model: str, effort: str) -> None:
             import re as _re
             txt = _re.sub(r'^model\s*=\s*"[^"]+"', f'model = "{model}"', txt, count=1, flags=_re.MULTILINE)
             txt = _re.sub(r'^model_reasoning_effort\s*=\s*"[^"]+"', f'model_reasoning_effort = "{effort}"', txt, count=1, flags=_re.MULTILINE)
-            codex_cfg.write_text(txt, encoding="utf-8")
+            tmp_cfg = codex_cfg.with_name(f"{codex_cfg.name}.{os.getpid()}.{time.time_ns()}.tmp")
+            tmp_cfg.write_text(txt, encoding="utf-8")
+            os.replace(tmp_cfg, codex_cfg)
         except OSError:
             pass
     rules_path = HOME / "rules.json"
     if rules_path.exists() and model.startswith("gpt-"):
         try:
-            rules = json.loads(rules_path.read_text(encoding="utf-8"))
-            for ag in rules.get("agents", {}).values():
-                if ag.get("use") == "codex" and ag.get("worker") == "sy-system-product-name":
-                    ag["model"] = model
-                    ag["effort"] = effort
-            tmp = rules_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(rules, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, rules_path)
+            try:
+                pol = _load_policy()
+            except (OSError, ValueError):
+                pol = {}
+            hub_workers = _local_hub_worker_names(pol)
+            with hub_config.file_lock(HOME / "rules.lock", blocking=True):
+                rules = json.loads(rules_path.read_text(encoding="utf-8"))
+                for ag in rules.get("agents", {}).values():
+                    if ag.get("use") == "codex" and (not hub_workers or ag.get("worker") in hub_workers):
+                        ag["model"] = model
+                        ag["effort"] = effort
+                tmp = rules_path.with_name(f"{rules_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+                tmp.write_text(json.dumps(rules, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, rules_path)
         except (OSError, ValueError):
             pass
 
@@ -92,7 +138,8 @@ def _load_state() -> dict:
 
 def _save_state(state: dict) -> None:
     state["updated_at"] = time.time()
-    tmp = STATE_PATH.with_suffix(".tmp")
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_name(f"{STATE_PATH.name}.{os.getpid()}.{time.time_ns()}.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, STATE_PATH)
 
@@ -179,7 +226,7 @@ def _compute_slot_status(slot: dict, policy: dict, state: dict, worker_info: dic
         quota_detail.append({"name": "60s 速率", "used": quota_pct, "requests": req, "limit": lim})
 
     machine_id = slot["machine"]
-    if machine_id == "linux-5060":
+    if machine_id in _local_hub_machine_ids(policy):
         online = True
     else:
         w = worker_info.get(slot.get("worker", ""), {})
@@ -238,6 +285,11 @@ def select_slot(
     state = _load_state()
     worker_info = _worker_online_map()
     codex_q = quotas.codex()
+    school_q = None
+    try:
+        school_q = monitor_data.snapshot().get("school")
+    except Exception:
+        school_q = None
     machines = {m["id"]: m for m in policy.get("machines", [])}
     slots = {s["id"]: {**s, "worker": machines[s["machine"]]["worker"]} for s in policy.get("slots", [])}
     chain = list(policy.get("routes", {}).get(role, []))
@@ -261,7 +313,7 @@ def select_slot(
         if role == "review" and author_provider and slot["provider"] == author_provider:
             skipped.append({"slot": sid, "reason": f"异构互斥（作者={author_provider}）"})
             continue
-        st = _compute_slot_status(slot, policy, state, worker_info, codex_q, None, now)
+        st = _compute_slot_status(slot, policy, state, worker_info, codex_q, school_q, now)
         if st["status"] == "healthy":
             is_failover = bool(primary and sid != primary and not forced)
             return {
@@ -312,7 +364,7 @@ def select_slot(
 
 
 def record_outcome(slot_id: str, ok: bool, *, reason: str = "", resets_at: float | None = None, is_quota: bool = False) -> dict:
-    with _LOCK:
+    with _LOCK, hub_config.file_lock(STATE_LOCK, blocking=True):
         policy = _load_policy()
         state = _load_state()
         slots = {s["id"]: s for s in policy.get("slots", [])}
@@ -346,7 +398,7 @@ def record_outcome(slot_id: str, ok: bool, *, reason: str = "", resets_at: float
 
 def mutate_topology(body: dict) -> dict:
     action = body.get("action")
-    with _LOCK:
+    with _LOCK, hub_config.file_lock(STATE_LOCK, blocking=True):
         policy = _load_policy()
         state = _load_state()
         slot_ids = {s["id"] for s in policy.get("slots", [])}
@@ -445,7 +497,8 @@ def topology_snapshot() -> dict:
     codex_q = obs.get("codex")
     school_q = obs.get("school")
 
-    machines_map = {m["id"]: dict(m, slots=[], online=(m["id"] == "linux-5060")) for m in policy.get("machines", [])}
+    hub_ids = _local_hub_machine_ids(policy)
+    machines_map = {m["id"]: dict(m, slots=[], online=(m["id"] in hub_ids)) for m in policy.get("machines", [])}
     active_agents = {r.get("agent") for r in live_runs}
     tel_today = obs.get("models", {}).get("today", [])
     tel_week = obs.get("models", {}).get("week", [])

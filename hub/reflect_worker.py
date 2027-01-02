@@ -81,7 +81,15 @@ def reflect_merged_commit(
     state = _load_state(state_path)
     key = f"{repo}@{sha[:12]}"
     clean_findings = [" ".join(brain_index.sanitize_brain_text(f).split()) for f in (findings or []) if str(f).strip()]
-    clean_files = [str(f).replace("\\", "/").lstrip("./") for f in (changed_files or []) if str(f).strip()]
+    clean_files = []
+    for f in (changed_files or []):
+        raw_f = str(f).strip()
+        if not raw_f:
+            continue
+        san_f = brain_index.sanitize_brain_text(raw_f).replace("\\", "/")
+        while san_f.startswith("./"):
+            san_f = san_f[2:]
+        clean_files.append(san_f)
     clean_subject = " ".join(brain_index.sanitize_brain_text(commit_subject or f"merge {sha[:12]}").split())
 
     prev = state.get("reflected", {}).get(key)
@@ -130,7 +138,14 @@ def reflect_merged_commit(
     else:
         lines.append("- Verify whether this recurs across >= 2 tasks before promoting into a lint rule or skill update.")
 
-    note_path.write_text("\n".join(lines[:48]) + "\n", encoding="utf-8")
+    tmp_note = note_path.with_name(f".{note_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    tmp_note.write_text("\n".join(lines[:48]) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(tmp_note, 0o600)
+        except OSError:
+            pass
+    tmp_note.replace(note_path)
 
     backlog_updated = False
     if structural and clean_findings:

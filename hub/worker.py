@@ -206,7 +206,7 @@ def receipt(title, text, identity, options=None, *, keep_paused=False, attempt=N
         block={'ask':[card]}
     else:
         block={'notice':[{**card,'fyi':True}]}
-    payload=json.dumps(block,ensure_ascii=False).replace('`','\u0060')
+    payload=json.dumps(block,ensure_ascii=False).replace('`','\\u0060')
     print(card['title']+'\n```agent-autoloop\n'+payload+'\n```')
 
 
@@ -909,7 +909,7 @@ def execute(db, task):
         if isinstance(pol.get('fast_lane'), dict) and pol['fast_lane'].get('enabled'):
             try:
                 base_ref = command(GIT+['merge-base','origin/main',target_sha],folder)
-                changed = [p for p in command(GIT+['diff','--name-only',base_ref,target_sha,'--'],folder).splitlines() if p.strip()]
+                changed = [p for p in command(GIT+['diff','--name-only','--no-renames',base_ref,target_sha,'--'],folder).splitlines() if p.strip()]
             except Exception:
                 changed = []
         info = lane_policy.classify_lane(repo, changed, pol)

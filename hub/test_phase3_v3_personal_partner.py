@@ -793,6 +793,7 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
             hdir = Path(td) / "harvest"
 
             # 1. VLM OCR succeeds, redacts secrets, drops raw base64 (never written to disk)
+            fake_vlm_tok = "secret_vlm_" + "777"
             res_ok = mobile_intake.ingest_mobile_payload(
                 hdir,
                 {
@@ -802,7 +803,7 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
                     "image_base64": f"data:image/png;base64,{tiny_png_b64}",
                     "fallback_text": "rough ios ocr",
                 },
-                ocr_fn=lambda b64, mime: (f"精准正文：今天气温 -1°C，Authorization: Bearer secret_vlm_777\n摘要：降温注意保暖", "vlm-test"),
+                ocr_fn=lambda b64, mime: (f"精准正文：今天气温 -1°C，Authorization: Bearer {fake_vlm_tok}\n摘要：降温注意保暖", "vlm-test"),
             )
             self.assertTrue(res_ok["ok"])
             self.assertEqual(res_ok["kind"], "image_ocr")

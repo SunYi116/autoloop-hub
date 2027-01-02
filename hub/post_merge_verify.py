@@ -39,15 +39,31 @@ def file_sha256(path: Path) -> str:
 def redline_failures(mirror: Path, policy: dict) -> list[str]:
     """Redline guards for a checked-out main.
 
-    forbidden_files: must never exist on main.
+    forbidden_files: must never exist on main (supports both literal paths and globs).
     pinned_files: {path: sha256} of owner-approved files. Presence alone is fine; only a content change
     away from the approved hash (or the approved file disappearing) is a redline breach. Without the pin an
     approved file alerts on every later main commit, which hides real post-merge failures.
     """
     failures = []
-    for forbidden in policy.get("forbidden_files", []):
-        if (mirror / forbidden).exists():
-            failures.append(f"红线违例：main 中出现禁止提交文件 {forbidden}")
+    forbidden_rules = [str(x).strip() for x in (policy.get("forbidden_files") or []) if str(x).strip()]
+    if forbidden_rules:
+        tracked: list[str] = []
+        if (mirror / ".git").exists():
+            r_ls = run([GIT, "ls-files"], cwd=mirror, timeout=30)
+            if r_ls.returncode == 0:
+                tracked = [ln.strip() for ln in r_ls.stdout.splitlines() if ln.strip()]
+        if not tracked and mirror.is_dir():
+            tracked = [
+                p.relative_to(mirror).as_posix()
+                for p in mirror.rglob("*")
+                if p.is_file() and ".git" not in p.relative_to(mirror).parts
+            ]
+        for forbidden in forbidden_rules:
+            matched = [rel for rel in tracked if hub_config.path_matches(rel, forbidden)]
+            if matched:
+                failures.append(f"红线违例：main 中出现禁止提交文件 {matched[0]}（命中规则 {forbidden}）")
+            elif (mirror / forbidden).exists():
+                failures.append(f"红线违例：main 中出现禁止提交文件 {forbidden}")
     for pinned, approved in (policy.get("pinned_files") or {}).items():
         target = mirror / pinned
         if not target.is_file():
@@ -119,6 +135,7 @@ def main():
     if f1.returncode != 0:
         f1 = run([GIT, "fetch", "origin", "main"], cwd=MIRROR, timeout=60)
     f2 = run([GIT, "reset", "--hard", head_sha], cwd=MIRROR, timeout=30)
+    run([GIT, "clean", "-fdx"], cwd=MIRROR, timeout=30)
     checked = run([GIT, "rev-parse", "HEAD"], cwd=MIRROR, timeout=15).stdout.strip()
     if f1.returncode != 0 or f2.returncode != 0 or checked != head_sha:
         notify_failure(head_sha, f"git pin failed (expected={head_sha[:12]} actual={checked[:12]}): {(f1.stderr + f2.stderr).strip()[:200]}")

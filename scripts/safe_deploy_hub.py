@@ -168,14 +168,15 @@ def run_canary_checks(repo_dir: Path, bin_dir: Path, *, skip_tasks_list: bool = 
         return False, f"core import check failed: {(r_imp.stderr or r_imp.stdout).strip()[:240]}"
 
     # 3. Smoke read tasks.py list
+    canary_env = dict(os.environ, AUTOLOOP_HUB_HOME=str(bin_dir.parent))
     if not skip_tasks_list and (bin_dir / "tasks.py").exists():
-        r_tasks = subprocess.run([sys.executable, str(bin_dir / "tasks.py"), "list"], capture_output=True, text=True, timeout=30)
+        r_tasks = subprocess.run([sys.executable, str(bin_dir / "tasks.py"), "list"], env=canary_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         if r_tasks.returncode != 0:
             return False, f"tasks.py list failed: {(r_tasks.stderr or r_tasks.stdout).strip()[:240]}"
 
     # 4. Watchdog dry-run check
     if not skip_tasks_list and (bin_dir / "cron_watchdog.py").exists():
-        r_wd = subprocess.run([sys.executable, str(bin_dir / "cron_watchdog.py"), "--dry-run"], capture_output=True, text=True, timeout=45)
+        r_wd = subprocess.run([sys.executable, str(bin_dir / "cron_watchdog.py"), "--dry-run"], env=canary_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45)
         if r_wd.returncode != 0:
             return False, f"cron_watchdog --dry-run failed: {(r_wd.stderr or r_wd.stdout).strip()[:240]}"
 
@@ -229,20 +230,26 @@ def safe_deploy(
         if prev_sha:
             r_diff = subprocess.run(
                 ["git", "-C", str(repo_dir), "diff", "--name-only", f"{prev_sha}..{target_sha}"],
-                capture_output=True, text=True,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
-            if r_diff.returncode == 0:
-                changed = [ln.strip() for ln in r_diff.stdout.splitlines() if ln.strip()]
-                hub_files, ignored_non_hub, bad = split_deploy_diff(changed)
-                if bad:
-                    return {"status": "rejected_unsafe_paths", "sha": target_sha, "disallowed": bad}
-                if not hub_files and ignored_non_hub:
-                    return {
-                        "status": "skipped_non_hub_only",
-                        "sha": target_sha,
-                        "ignored_non_hub": ignored_non_hub,
-                        "hint": "Only non-hub files changed; run scripts/setup.py to sync collab/ or skills/.",
-                    }
+            if r_diff.returncode != 0:
+                return {
+                    "status": "rejected_diff_failed",
+                    "prev_sha": prev_sha,
+                    "sha": target_sha,
+                    "detail": (r_diff.stderr or r_diff.stdout or f"git diff rc={r_diff.returncode}").strip()[:240],
+                }
+            changed = [ln.strip() for ln in r_diff.stdout.splitlines() if ln.strip()]
+            hub_files, ignored_non_hub, bad = split_deploy_diff(changed)
+            if bad:
+                return {"status": "rejected_unsafe_paths", "sha": target_sha, "disallowed": bad}
+            if not hub_files and ignored_non_hub:
+                return {
+                    "status": "skipped_non_hub_only",
+                    "sha": target_sha,
+                    "ignored_non_hub": ignored_non_hub,
+                    "hint": "Only non-hub files changed; run scripts/setup.py to sync collab/ or skills/.",
+                }
         if not dry_run:
             subprocess.run(["git", "-C", str(repo_dir), "checkout", "main", "--quiet"], check=True)
             subprocess.run(["git", "-C", str(repo_dir), "merge", "--ff-only", "origin/main", "--quiet"], check=True)
@@ -253,7 +260,7 @@ def safe_deploy(
 
     san = repo_dir / "scripts" / "sanitize_check.py"
     if san.exists():
-        r_san = subprocess.run([sys.executable, str(san)], cwd=str(repo_dir), capture_output=True, text=True, timeout=30)
+        r_san = subprocess.run([sys.executable, str(san)], cwd=str(repo_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         if r_san.returncode != 0:
             return {"status": "rejected_sanitize", "sha": target_sha, "detail": (r_san.stderr or r_san.stdout).strip()[:240]}
 
@@ -261,13 +268,14 @@ def safe_deploy(
         return {"status": "dry_run_ok", "prev_sha": prev_sha, "target_sha": target_sha}
 
     snap = snapshot_bin(bin_dir, backups_dir, prev_sha or "initial")
-    deployed = deploy_files_from_repo(repo_dir, bin_dir)
+    deployed: list[str] = []
     try:
+        deployed = deploy_files_from_repo(repo_dir, bin_dir)
         ok, detail = canary_fn(repo_dir, bin_dir, skip_tasks_list=skip_tasks_list)
     except Exception as exc:
-        ok, detail = False, f"canary exception ({type(exc).__name__}): {exc}"
+        ok, detail = False, f"deploy/canary exception ({type(exc).__name__}): {exc}"
     if not ok:
-        restored = restore_snapshot(snap, bin_dir, deployed_files=deployed)
+        restored = restore_snapshot(snap, bin_dir, deployed_files=deployed or None)
         log_rollback(alert_log, detail, snap)
         return {
             "status": "rolled_back",
@@ -278,14 +286,37 @@ def safe_deploy(
         }
 
     # Keep delivery dynamic model patch synced if delivery plugin exists on this host
+    patcher_warning = ""
     delivery_dir = hub_root / "app" / "plugins" / "delivery"
     patcher = bin_dir / "patch_delivery_dynamic_model.py"
     if delivery_dir.is_dir() and patcher.exists():
-        subprocess.run([sys.executable, str(patcher), "--delivery-dir", str(delivery_dir)], capture_output=True, text=True, timeout=30)
+        r_patch = subprocess.run(
+            [sys.executable, str(patcher), "--delivery-dir", str(delivery_dir)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        if r_patch.returncode != 0:
+            patcher_warning = (r_patch.stderr or r_patch.stdout or f"rc={r_patch.returncode}").strip()[:200]
+
+    # Record current log byte offsets so Tier-3 post-deploy rollback only inspects NEW post-deploy tracebacks.
+    state_dir = hub_root / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    log_offsets: dict[str, int] = {}
+    ldir = hub_root / "logs"
+    for fname in ("watchdog-cron.log", "gpu-lane.log"):
+        fp = ldir / fname
+        if fp.is_file():
+            try:
+                log_offsets[fname] = fp.stat().st_size
+            except OSError:
+                pass
+    (state_dir / "deployed_log_offsets.json").write_text(
+        json.dumps({"sha": target_sha, "ts": time.time(), "offsets": log_offsets}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     sha_file.write_text(target_sha + "\n", encoding="utf-8")
     (bin_dir / "deployed_files.json").write_text(json.dumps(deployed, indent=2) + "\n", encoding="utf-8")
-    return {
+    out = {
         "status": "deployed",
         "prev_sha": prev_sha,
         "sha": target_sha,
@@ -293,6 +324,9 @@ def safe_deploy(
         "ignored_non_hub": ignored_non_hub,
         "snapshot": str(snap),
     }
+    if patcher_warning:
+        out["patcher_warning"] = patcher_warning
+    return out
 
 
 def main(argv: list[str]) -> int:

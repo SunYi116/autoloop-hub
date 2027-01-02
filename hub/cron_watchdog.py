@@ -788,14 +788,49 @@ def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, ale
     try:
         task_retried = auto_retry_transient_tasks(db, state, now=ts, dry_run=dry_run)
         selfheal_queued = queue_selfheal_incidents(db, state, now=ts, dry_run=dry_run)
-        # Collect recent hub tracebacks for Tier-3 post-deploy runtime rollback check
+        # Collect ONLY post-deploy hub tracebacks for Tier-3 runtime rollback check
         recent_incidents: list[dict] = []
         ldir = ROOT / "logs"
-        for fname in ("watchdog-cron.log", "gpu-lane.log"):
-            fpath = ldir / fname
-            if fpath.exists():
+        sha_file = ROOT / "bin" / "deployed_sha.txt"
+        deploy_mtime = 0.0
+        deployed_sha = ""
+        if sha_file.is_file():
+            try:
+                deploy_mtime = sha_file.stat().st_mtime
+                deployed_sha = sha_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+        deploy_offsets: dict[str, int] = {}
+        offsets_file = ROOT / "state" / "deployed_log_offsets.json"
+        if offsets_file.is_file() and deployed_sha:
+            try:
+                odata = json.loads(offsets_file.read_text(encoding="utf-8"))
+                if isinstance(odata, dict) and str(odata.get("sha") or "") == deployed_sha:
+                    raw_off = odata.get("offsets") or {}
+                    if isinstance(raw_off, dict):
+                        deploy_offsets = {str(k): max(0, int(v)) for k, v in raw_off.items()}
+            except (OSError, ValueError, TypeError):
+                pass
+        if deployed_sha and (ts - deploy_mtime) <= POST_DEPLOY_ROLLBACK_WINDOW_S:
+            for fname in ("watchdog-cron.log", "gpu-lane.log"):
+                fpath = ldir / fname
+                if not fpath.is_file():
+                    continue
                 try:
-                    recent_incidents.extend(extract_hub_tracebacks(fpath.read_text(encoding="utf-8", errors="ignore")[-16_000:], fname))
+                    st = fpath.stat()
+                    if st.st_mtime <= deploy_mtime:
+                        continue
+                    start_off = deploy_offsets.get(fname, 0)
+                    if start_off > st.st_size:
+                        start_off = 0  # log rotated after deploy
+                    if fname in deploy_offsets and st.st_size <= start_off:
+                        continue
+                    with fpath.open("rb") as fh:
+                        if start_off > 0:
+                            fh.seek(start_off)
+                        chunk = fh.read()[-16_000:].decode("utf-8", errors="replace")
+                    if chunk.strip():
+                        recent_incidents.extend(extract_hub_tracebacks(chunk, fname))
                 except OSError:
                     pass
         rolled_back = maybe_rollback_recent_deploy(recent_incidents, state, now=ts, dry_run=dry_run, alert_log=alert_log)

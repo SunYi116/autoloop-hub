@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -330,22 +331,56 @@ def auto_deliver_labels(repo: str) -> list[str]:
     return ["deliver", "autofix"] if repo == get_default_repo() else []
 
 
+def _strip_dot_slash(path: str) -> str:
+    norm = str(path or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    out = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*" and i + 1 < n and pattern[i + 1] == "*":
+            if i + 2 < n and pattern[i + 2] == "/":
+                out.append("(?:.*/)?")
+                i += 3
+            else:
+                out.append(".*")
+                i += 2
+        elif ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
 def path_matches(path: str, pattern: str) -> bool:
-    norm = path.replace("\\", "/").lstrip("./")
-    pat = pattern.replace("\\", "/").lstrip("./")
-    if fnmatch.fnmatch(norm, pat):
+    norm = _strip_dot_slash(path)
+    pat = _strip_dot_slash(pattern)
+    if not pat:
+        return False
+    rx = _glob_to_regex(pat)
+    if rx.match(norm):
         return True
     # Also match basename for bare patterns like ".env", ".env.*", "*.pt"
-    if "/" not in pat and fnmatch.fnmatch(Path(norm).name, pat):
-        return True
-    if pat.startswith("**/") and fnmatch.fnmatch(norm, pat[3:]):
+    if "/" not in pat and rx.match(Path(norm).name):
         return True
     return False
 
 
 def path_allowed(repo: str, path: str) -> bool:
     policy = get_repo_policy(repo)
-    norm = path.replace("\\", "/").lstrip("./")
+    norm = _strip_dot_slash(path)
     if not any(path_matches(norm, rule) for rule in policy["allowed_paths"]):
         return False
     if any(path_matches(norm, rule) for rule in policy["blocked_paths"]):
