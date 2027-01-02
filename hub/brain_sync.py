@@ -82,6 +82,9 @@ def is_allowed_sync_relpath(rel_path: str) -> bool:
         return False
     if norm == ".gitignore":
         return True
+    parts = [p for p in norm.split("/") if p]
+    if ".." in parts or any(p.startswith(".") for p in parts):
+        return False
     if not any(norm.startswith(pref) for pref in ALLOWED_SYNC_DIRS):
         return False
     ext = Path(norm).suffix.lower()

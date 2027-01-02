@@ -35,7 +35,7 @@ import harvest_collector  # noqa: E402
 import hub_config  # noqa: E402
 
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-EXPLICIT_SKILL_RE = re.compile(r"(?:^|[\s(（【])\/([a-z0-9][a-z0-9_-]{1,48})(?=$|[\s.,!?;:）)】])", re.I)
+EXPLICIT_SKILL_RE = re.compile(r"(?:^|[\s(（【，。！？；：、]|[^\x00-\x7f])\/([a-z0-9][a-z0-9_-]{1,48})(?=$|[\s.,!?;:）)】，。！？；：、]|[^\x00-\x7f])", re.I)
 TOKEN_RE = re.compile(r"[a-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", re.I)
 SAFE_SKILL_EXTS = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".py", ".sh"})
 BLOAT_LINE_THRESHOLD = 220
@@ -44,7 +44,7 @@ DOMAIN_SKILL_HINTS: dict[str, tuple[str, ...]] = {
     "academic-ppt": ("academic-ppt", "unslop"),
     "group-meeting": ("group-meeting-report", "unslop"),
     "coursework-doc": ("chinese-academic-doc", "unslop"),
-    "exam-study": ("exam-review-materials", "one-page-exam-sheet", "ustc-course-exam-prep"),
+    "exam-study": ("exam-review-materials", "one-page-exam-sheet"),
     "frontend": ("frontend-craft", "verify-feature-map"),
     "paper": ("systems-paper-writing", "unslop"),
 }
@@ -61,8 +61,8 @@ def _extract_tokens(text: str) -> set[str]:
 
 
 def parse_skill_frontmatter(raw: str, fallback_name: str = "") -> dict:
-    """Parse YAML-like frontmatter from SKILL.md using stdlib only (fail-safe)."""
-    text = str(raw or "")
+    """Parse YAML-like frontmatter from SKILL.md using stdlib only (handles BOM & multiline blocks)."""
+    text = str(raw or "").lstrip("\ufeff")
     meta: dict = {
         "name": fallback_name,
         "description": "",
@@ -70,11 +70,11 @@ def parse_skill_frontmatter(raw: str, fallback_name: str = "") -> dict:
         "tags": [],
         "body": text,
     }
-    if not text.startswith("---"):
-        return meta
     lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return meta
     end_idx = None
-    for idx in range(1, min(len(lines), 40)):
+    for idx in range(1, min(len(lines), 60)):
         if lines[idx].strip() == "---":
             end_idx = idx
             break
@@ -84,21 +84,40 @@ def parse_skill_frontmatter(raw: str, fallback_name: str = "") -> dict:
     fm_lines = lines[1:end_idx]
     body = "\n".join(lines[end_idx + 1 :]).lstrip("\n")
     meta["body"] = body
-    for ln in fm_lines:
-        if ":" not in ln:
+    i = 0
+    while i < len(fm_lines):
+        ln = fm_lines[i]
+        i += 1
+        if ":" not in ln or ln.startswith((" ", "\t")):
             continue
         k, v = ln.split(":", 1)
         key = k.strip().lower().replace("-", "_")
-        val = v.strip().strip('"').strip("'")
+        raw_val = v.strip()
+        val = raw_val.strip('"').strip("'")
         if key == "name" and val:
             meta["name"] = val
-        elif key == "description" and val:
-            meta["description"] = val
+        elif key == "description":
+            if raw_val in (">", "|", ">-", "|-"):
+                block: list[str] = []
+                while i < len(fm_lines) and (fm_lines[i].startswith((" ", "\t")) or not fm_lines[i].strip()):
+                    if fm_lines[i].strip():
+                        block.append(fm_lines[i].strip())
+                    i += 1
+                meta["description"] = " ".join(block)
+            elif val:
+                meta["description"] = val
         elif key == "disable_model_invocation":
             meta["disable_model_invocation"] = val.lower() in ("true", "1", "yes")
         elif key == "tags":
-            raw_t = val.strip("[]")
-            meta["tags"] = [t.strip().strip('"').strip("'") for t in raw_t.split(",") if t.strip()]
+            if raw_val:
+                raw_t = val.strip("[]")
+                meta["tags"] = [t.strip().strip('"').strip("'") for t in raw_t.split(",") if t.strip()]
+            else:
+                items: list[str] = []
+                while i < len(fm_lines) and fm_lines[i].lstrip().startswith("- "):
+                    items.append(fm_lines[i].lstrip()[2:].strip().strip('"').strip("'"))
+                    i += 1
+                meta["tags"] = [t for t in items if t]
     return meta
 
 
@@ -145,9 +164,13 @@ def discover_skills(
                 "name": name,
                 "dir_name": entry.name,
                 "scope": scope,
-                "description": brain_index.sanitize_brain_text(str(meta.get("description") or ""))[:240],
+                "description": harvest_collector.sanitize_private_text(str(meta.get("description") or ""))[:240],
                 "on_demand": bool(meta.get("disable_model_invocation", False)),
-                "tags": list(meta.get("tags") or []),
+                "tags": [
+                    harvest_collector.sanitize_private_text(str(t)).strip()[:48]
+                    for t in (meta.get("tags") or [])
+                    if str(t).strip()
+                ][:12],
                 "line_count": line_count,
                 "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12],
                 "skill_dir": str(entry),
@@ -245,7 +268,7 @@ def select_skills_for_task(
         score = 0
         if name in domain_hints:
             score += 6
-        if name in str(query_text or "").lower():
+        if re.search(rf"(?<![a-z0-9_-]){re.escape(name)}(?![a-z0-9_-])", str(query_text or "").lower()):
             score += 8
         skill_tokens = _extract_tokens(f"{name} {item['description']} {' '.join(item['tags'])}")
         overlap = len(q_tokens & skill_tokens)
@@ -314,7 +337,11 @@ def sync_skills_to_targets(
             tdir.mkdir(parents=True, exist_ok=True)
         for name, item in sorted(catalog.items()):
             src_dir = Path(item["skill_dir"]).resolve()
-            dst_dir = (tdir / name).resolve()
+            raw_dst_dir = tdir / name
+            if raw_dst_dir.is_symlink():
+                skipped.append(name)
+                continue
+            dst_dir = raw_dst_dir.resolve()
             if not dst_dir.is_relative_to(tdir):
                 skipped.append(name)
                 continue
@@ -326,10 +353,19 @@ def sync_skills_to_targets(
                 for src_file in sorted(src_dir.rglob("*")):
                     if src_file.is_symlink() or not src_file.is_file():
                         continue
-                    if src_file.name.startswith(".") or src_file.suffix.lower() not in SAFE_SKILL_EXTS:
-                        continue
                     rel = src_file.relative_to(src_dir)
-                    dst_file = (dst_dir / rel).resolve()
+                    if any(part.startswith(".") for part in rel.parts):
+                        continue
+                    if src_file.suffix.lower() not in SAFE_SKILL_EXTS:
+                        continue
+                    if not src_file.resolve().is_relative_to(src_dir):
+                        continue
+                    raw_dst_file = dst_dir / rel
+                    if raw_dst_file.is_symlink() or any(
+                        (dst_dir / Path(*rel.parts[: i + 1])).is_symlink() for i in range(len(rel.parts) - 1)
+                    ):
+                        continue
+                    dst_file = raw_dst_file.resolve()
                     if not dst_file.is_relative_to(dst_dir):
                         continue
                     dst_file.parent.mkdir(parents=True, exist_ok=True)
@@ -364,6 +400,9 @@ def capture_skill_signal(
     clean_type = str(signal_type or "taste_upgrade").strip().lower()
     if clean_type not in ("taste_upgrade", "requirement_change", "correction", "deprecation"):
         clean_type = "taste_upgrade"
+    raw_dom = harvest_collector.sanitize_private_text(str(domain or "general")).strip()
+    first_dom = re.split(r"[\s`]+", raw_dom, maxsplit=1)[0] if raw_dom else "general"
+    clean_domain = re.sub(r"[^a-z0-9_-]+", "-", first_dom.lower()).strip("-")[:48] or "general"
     clean_fb = harvest_collector.sanitize_private_text(str(feedback or "")).strip()[:800]
     if not clean_fb:
         raise ValueError("feedback must be non-empty")
@@ -374,7 +413,7 @@ def capture_skill_signal(
     fp = inbox / fname
     lines = [
         f"# Skill Evolution Signal (`{clean_skill}`)",
-        f"- Skill: `{clean_skill}` | Type: `{clean_type}` | Domain: `{domain}` | Date: `{date_str}`",
+        f"- Skill: `{clean_skill}` | Type: `{clean_type}` | Domain: `{clean_domain}` | Date: `{date_str}`",
         f"- Context: {clean_ctx or 'conversation'}",
         "",
         "## Owner Feedback / Taste Shift",
@@ -634,7 +673,10 @@ def main(argv: list[str] | None = None) -> int:
             ],
             "pending_signals": len(collect_skill_signals(root / "brain")),
         }
-    print(json.dumps(res, ensure_ascii=False, indent=2))
+    try:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    except UnicodeEncodeError:
+        print(json.dumps(res, ensure_ascii=True, indent=2))
     return 0
 
 

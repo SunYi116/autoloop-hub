@@ -272,6 +272,8 @@ def _deepseek_chat_turn(
     session: dict,
     ops_state: dict,
     batch_card: dict | None,
+    *,
+    private_skills_dir: Path | None = None,
 ) -> dict:
     """Conversational DeepSeek turn returning natural Chinese reply + optional guarded actions."""
     cfg = hub_config.scheduler_config()
@@ -301,7 +303,12 @@ def _deepseek_chat_turn(
         f"近期上传附件：{json.dumps(session.get('attachments') or [], ensure_ascii=False)[:1500]}\n"
         f"当前待批复聚合卡：{json.dumps(batch_card or {}, ensure_ascii=False)[:1500]}"
     )
-    matched_skills = skill_registry.select_skills_for_task(user_text, limit=2, max_total_chars=2400)
+    matched_skills = skill_registry.select_skills_for_task(
+        user_text,
+        private_dir=private_skills_dir,
+        limit=2,
+        max_total_chars=2400,
+    )
     if matched_skills:
         sys_prompt += skill_registry.format_skills_prompt_block(matched_skills)
     messages = [{"role": "system", "content": sys_prompt}]
@@ -434,8 +441,16 @@ def handle_inbound_event(
         except (OSError, json.JSONDecodeError):
             ops_state = {}
 
-    turn_fn = llm_fn or _deepseek_chat_turn
-    out = turn_fn(user_text, session, ops_state, batch_card)
+    if llm_fn is not None:
+        out = llm_fn(user_text, session, ops_state, batch_card)
+    else:
+        out = _deepseek_chat_turn(
+            user_text,
+            session,
+            ops_state,
+            batch_card,
+            private_skills_dir=root / "brain" / "skills",
+        )
     reply_text = brain_index.sanitize_brain_text(str(out.get("reply") or "收到。")).strip()[:3000]
     raw_actions = out.get("actions") if isinstance(out.get("actions"), list) else []
 

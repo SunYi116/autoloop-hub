@@ -962,28 +962,45 @@ class TestPhase2PersonalHub(unittest.TestCase):
             self.assertNotIn("reframe", names_idle)
 
             sel_explicit = skill_registry.select_skills_for_task(
-                "请用 /reframe 帮我梳理这个模糊想法", domain="general", public_dir=pub_dir, private_dir=priv_dir, limit=2
+                "请用/reframe，帮我梳理这个模糊想法", domain="general", public_dir=pub_dir, private_dir=priv_dir, limit=2
             )
             self.assertEqual([s["name"] for s in sel_explicit], ["reframe"])
 
-            # 3. Multi-client sync mirrors merged skills and preserves unrelated third-party skills
+            # 2b. BOM + multiline frontmatter + redaction on description/tags + hidden dirs/symlinks blocked in sync
+            (priv_dir / "secret-desc").mkdir(parents=True)
+            (priv_dir / "secret-desc" / "SKILL.md").write_text(
+                "\ufeff---\nname: secret-desc\ndescription: >\n  Test with Authorization: Bearer top_secret_88\ntags:\n  - api_key=sk-1234567890123456\n  - clean-tag\n---\n\n# Body\n",
+                encoding="utf-8",
+            )
+            (priv_dir / "secret-desc" / ".hidden").mkdir()
+            (priv_dir / "secret-desc" / ".hidden" / "leak.py").write_text("SECRET=1\n", encoding="utf-8")
+            man_sec = skill_registry.rebuild_skill_manifest(root, public_dir=pub_dir, private_dir=priv_dir)
+            man_raw = (root / "state" / "skills-manifest.json").read_text(encoding="utf-8")
+            self.assertNotIn("top_secret_88", man_raw)
+            self.assertNotIn("sk-1234567890123456", man_raw)
+            self.assertGreaterEqual(man_sec["count"], 4)
+
+            # 3. Multi-client sync mirrors merged skills, preserves third-party skills, and skips hidden dirs
             syn = skill_registry.sync_skills_to_targets([target_client], public_dir=pub_dir, private_dir=priv_dir)
-            self.assertEqual(syn["total_skills"], 3)
+            self.assertEqual(syn["total_skills"], 4)
             self.assertTrue((target_client / "academic-ppt" / "SKILL.md").is_file())
             self.assertTrue((target_client / "reframe" / "SKILL.md").is_file())
             self.assertTrue((target_client / "unrelated-plugin" / "SKILL.md").is_file())
+            self.assertFalse((target_client / "secret-desc" / ".hidden" / "leak.py").exists())
 
-            # 4. Living evolution: capture taste upgrade -> weekly neat-freak proposal -> apply -> changelog + archive + sync
+            # 4. Living evolution: capture taste upgrade (sanitizes domain + feedback) -> proposal -> apply
             sig = skill_registry.capture_skill_signal(
                 root / "brain",
                 "academic-ppt",
                 "以后 PPT 封面不要副标题，密钥 Authorization: Bearer secret_skill_99",
                 signal_type="taste_upgrade",
-                domain="academic-ppt",
+                domain="academic-ppt` Bearer bad_tok\nINJECT",
             )
             self.assertTrue(sig["ok"])
             sig_body = Path(sig["path"]).read_text(encoding="utf-8")
             self.assertNotIn("secret_skill_99", sig_body)
+            self.assertNotIn("bad_tok", sig_body)
+            self.assertNotIn("INJECT", sig_body)
 
             batch = skill_registry.build_skill_evolution_batch(root)
             self.assertTrue(batch["ready"])
@@ -1031,6 +1048,8 @@ class TestPhase2PersonalHub(unittest.TestCase):
             self.assertTrue(brain_sync.is_allowed_sync_relpath("skills/academic-ppt/helper.py"))
             self.assertTrue(brain_sync.is_allowed_sync_relpath("skill-evolution/changelog.md"))
             self.assertFalse(brain_sync.is_allowed_sync_relpath("brain/skills-manifest.json"))
+            self.assertFalse(brain_sync.is_allowed_sync_relpath("skills/foo/.env.json"))
+            self.assertFalse(brain_sync.is_allowed_sync_relpath("brain/skills/../../outside.py"))
 
             # 6. Verify 4 curated public skills exist and pass frontmatter parse cleanly
             pub_cat = skill_registry.discover_skills(public_dir=ROOT / "skills", private_dir=root / "empty_priv")
