@@ -163,13 +163,28 @@ def compute_inputs_sha(step: dict, upstream_records: dict[str, dict]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def _outputs_present(output_files: list[str], *, work_dir: Path | None = None) -> bool:
+def _resolve_output_path(rel: str, *, work_dir: Path | None = None) -> Path:
+    p = Path(rel)
+    if work_dir is not None and not p.is_absolute():
+        base = Path(work_dir).resolve()
+        resolved = (base / p).resolve()
+        if not resolved.is_relative_to(base):
+            raise ValueError(f"step output path escapes work_dir: {rel}")
+        return resolved
+    return p
+
+
+def _outputs_present(output_files: list[str], *, work_dir: Path | None = None, expected_sigs: dict[str, str] | None = None) -> bool:
     for rel in output_files:
-        p = Path(rel)
-        if not p.is_absolute() and work_dir is not None:
-            p = work_dir / p
+        try:
+            p = _resolve_output_path(rel, work_dir=work_dir)
+        except ValueError:
+            return False
         if not p.exists():
             return False
+        if expected_sigs and rel in expected_sigs:
+            if _file_fingerprint(p) != expected_sigs[rel]:
+                return False
     return True
 
 
@@ -192,7 +207,7 @@ def load_checkpoint(path: Path) -> dict:
 
 def save_checkpoint(path: Path, state: dict) -> None:
     state["updated_at"] = round(time.time(), 3)
-    harvest_collector.write_private_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    harvest_collector.write_private_text(path, json.dumps(state, ensure_ascii=False, indent=2, default=str) + "\n")
 
 
 def run_step_graph(
@@ -223,7 +238,8 @@ def run_step_graph(
 
     dirty_ids: set[str] = set(by_id.keys()) if force_all else set()
     if invalidate_from:
-        dirty_ids |= invalidate_downstream(steps, list(invalidate_from))
+        inv_list = [invalidate_from] if isinstance(invalidate_from, str) else list(invalidate_from)
+        dirty_ids |= invalidate_downstream(steps, [str(x).strip() for x in inv_list if str(x).strip()])
     for did in dirty_ids:
         if did in records:
             records[did]["status"] = "invalidated"
@@ -258,13 +274,14 @@ def run_step_graph(
                 out = {"data": out}
             out_files = [str(x) for x in (out.get("output_files") or st.get("outputs") or []) if str(x).strip()]
             if out_files and not _outputs_present(out_files, work_dir=work_dir):
-                raise FileNotFoundError(f"step `{sid}` declared missing output files: {out_files}")
+                raise FileNotFoundError(f"step `{sid}` declared missing or invalid output files: {out_files}")
             file_sigs = {
-                f: _file_fingerprint((work_dir / f) if (work_dir and not Path(f).is_absolute()) else Path(f))
+                f: _file_fingerprint(_resolve_output_path(f, work_dir=work_dir))
                 for f in out_files
             }
+            safe_data = json.loads(json.dumps(out.get("data"), ensure_ascii=False, default=str))
             res_hash = hashlib.sha256(
-                json.dumps({"data": out.get("data"), "files": file_sigs}, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+                json.dumps({"data": safe_data, "files": file_sigs}, sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:16]
             finished = round(time.time(), 3)
             rec = {
@@ -272,8 +289,9 @@ def run_step_graph(
                 "inputs_sha": in_sha,
                 "result_hash": res_hash,
                 "output_files": out_files,
+                "output_sigs": file_sigs,
                 "summary": harvest_collector.sanitize_private_text(str(out.get("summary") or st["name"]))[:240],
-                "data": out.get("data"),
+                "data": safe_data,
                 "attempts": attempts,
                 "started_at": started,
                 "finished_at": finished,
@@ -287,13 +305,14 @@ def run_step_graph(
             err = harvest_collector.sanitize_private_text(f"{type(exc).__name__}: {exc}")[:260]
             finished = round(time.time(), 3)
             with lock:
+                prev_safe = dict(records.get(sid) or {})
                 records[sid] = {
-                    **dict(records.get(sid) or {}),
                     "status": "failed",
                     "inputs_sha": in_sha,
                     "attempts": attempts,
                     "started_at": started,
                     "finished_at": finished,
+                    "output_files": prev_safe.get("output_files") or [],
                     "error": err,
                 }
                 save_checkpoint(ckpt_path, state)
@@ -327,11 +346,12 @@ def run_step_graph(
             in_sha = compute_inputs_sha(st, upstream_map)
             prev = records.get(sid) or {}
             prev_files = list(prev.get("output_files") or st.get("outputs") or [])
+            prev_sigs = prev.get("output_sigs") if isinstance(prev.get("output_sigs"), dict) else None
             if (
                 sid not in dirty_ids
                 and prev.get("status") == "done"
                 and prev.get("inputs_sha") == in_sha
-                and _outputs_present(prev_files, work_dir=work_dir)
+                and _outputs_present(prev_files, work_dir=work_dir, expected_sigs=prev_sigs)
             ):
                 skipped_cached.append(sid)
                 remaining.remove(sid)

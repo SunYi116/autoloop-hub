@@ -142,17 +142,19 @@ def run_routine_once(
     if not task:
         return {"status": "idle", "task_id": None}
 
-    spec = json.loads(task.get("spec") or "{}")
-    domain = str(spec.get("domain") or "general")
-    domain_ctx = memory_funnel.load_domain_context(root / "brain", domain, f"{task['title']}\n{task['goal']}", limit=3)
-    exec_fn = executor or _deepseek_routine_executor
-    deliv_dir = root / str(cfg.get("deliverables_dir") or "deliverables/routine")
-    deliv_dir.mkdir(parents=True, exist_ok=True)
-    verify_enabled = bool(spec.get("verify_enabled", cfg.get("verify_enabled", True)))
-    max_rounds = max(1, min(4, int(spec.get("max_verify_rounds") or cfg.get("max_verify_rounds") or 2)))
-    render_visual = bool(spec.get("render_visual", cfg.get("render_visual", True)))
-
     try:
+        spec = json.loads(task.get("spec") or "{}")
+        if not isinstance(spec, dict):
+            spec = {}
+        domain = str(spec.get("domain") or "general")
+        domain_ctx = memory_funnel.load_domain_context(root / "brain", domain, f"{task['title']}\n{task['goal']}", limit=3)
+        exec_fn = executor or _deepseek_routine_executor
+        deliv_dir = root / str(cfg.get("deliverables_dir") or "deliverables/routine")
+        deliv_dir.mkdir(parents=True, exist_ok=True)
+        verify_enabled = bool(spec.get("verify_enabled", cfg.get("verify_enabled", True)))
+        max_rounds = max(1, min(4, int(spec.get("max_verify_rounds") or cfg.get("max_verify_rounds") or 2)))
+        render_visual = bool(spec.get("render_visual", cfg.get("render_visual", True)))
+
         # Optional intra-task checkpointed Step-DAG mode (local step retry without re-running completed upstream steps)
         step_report = None
         if (spec.get("steps") or spec.get("pipeline")) and callable(step_runner):
@@ -239,7 +241,15 @@ def run_routine_once(
             )
             return {"status": "blocked", "task_id": task["id"], "error": err_msg, "verification": verdict}
 
-        rel_ref = outcome.get("deliverable_ref") or f"{cfg.get('deliverables_dir', 'deliverables/routine')}/{task['id']}.md"
+        if outcome.get("deliverable_ref"):
+            rel_ref = str(outcome["deliverable_ref"])
+        elif outcome.get("artifact_path"):
+            try:
+                rel_ref = artifact_path.resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                rel_ref = artifact_path.name
+        else:
+            rel_ref = f"{cfg.get('deliverables_dir', 'deliverables/routine')}/{task['id']}.md"
         ver_evidence = (
             f"独立验收通过（第 {rounds_run} 轮）：{verdict.get('evidence_summary', '机械与复审通过')}"
             if verify_enabled

@@ -569,12 +569,27 @@ def review_candidate(task, root, folder, sha):
                     return None, {'category': 'runtime', 'is_quota': False, 'summary': 'Invalid review payload'}
                 return parsed_local, {'category': 'ok', 'is_quota': False, 'summary': 'ok'}
 
-            fallbacks = [('linux:dsh', lambda: codex_failover.run_deepseek_review_fallback(prompt))]
-            fo = codex_failover.review_with_failover(
-                _primary_codex_review,
-                primary_slot='linux:codex',
-                fallback_reviewers=fallbacks,
-            )
+            # Respect ai_router circuit-breaker order across locally executable review slots
+            chain = codex_failover.select_review_chain(default_chain=['linux:codex', 'linux:dsh'])
+            local_slots = [s for s in chain if s in ('linux:codex', 'linux:dsh')] or ['linux:codex', 'linux:dsh']
+            if local_slots[0] == 'linux:dsh':
+                def _primary_dsh():
+                    res_dsh = codex_failover.run_deepseek_review_fallback(prompt)
+                    if res_dsh is not None:
+                        return res_dsh, {'category': 'ok', 'is_quota': False, 'summary': 'ok'}
+                    return None, {'category': 'runtime', 'is_quota': False, 'summary': 'deepseek_review_unavailable'}
+                fo = codex_failover.review_with_failover(
+                    _primary_dsh,
+                    primary_slot='linux:dsh',
+                    fallback_reviewers=[('linux:codex', lambda: _primary_codex_review()[0])],
+                )
+            else:
+                fallbacks = [('linux:dsh', lambda: codex_failover.run_deepseek_review_fallback(prompt))]
+                fo = codex_failover.review_with_failover(
+                    _primary_codex_review,
+                    primary_slot='linux:codex',
+                    fallback_reviewers=fallbacks,
+                )
             if not fo['ok']:
                 pfail = fo.get('primary_failure') or {}
                 if pfail.get('is_quota'):
@@ -603,7 +618,8 @@ def review_candidate(task, root, folder, sha):
         finally:
             telemetry.finish(call,codex_usage(stdout) if stdout.is_file() else None,status)
     if verdict['findings']:
-        raise claude_bridge.BridgeFailure('review_failed','Codex 审查提出问题：'+verdict['findings'][0][:300])
+        slot_label = verdict.get('reviewer_slot') or 'Codex'
+        raise claude_bridge.BridgeFailure('review_failed', f'{slot_label} 审查提出问题：' + verdict['findings'][0][:300])
     telemetry.step(task,'failover_review_passed' if verdict.get('failover') else 'codex_review_passed', verdict.get('reviewer_slot') or TASK_MODEL)
 
 def split_proposal(report):

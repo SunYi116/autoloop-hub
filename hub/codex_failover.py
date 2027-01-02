@@ -110,31 +110,55 @@ def check_codex_provider_env(env: dict[str, str] | None = None) -> tuple[bool, s
 
 
 def kill_process_group(proc: subprocess.Popen, *, grace_seconds: float = 2.0) -> None:
-    """Terminate a process and all its children cleanly (POSIX killpg, Windows kill fallback)."""
-    if proc.poll() is not None:
-        return
-    try:
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    deadline = time.time() + max(0.2, grace_seconds)
-    while time.time() < deadline:
-        if proc.poll() is not None:
+    """Terminate a process AND all descendants in its process group (even if group leader exited early)."""
+    pgid = proc.pid
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            try:
+                proc.wait(timeout=3)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
             return
-        time.sleep(0.1)
-    try:
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGKILL)
+        except (PermissionError, OSError):
+            pass
+
+        deadline = time.time() + max(0.2, grace_seconds)
+        while time.time() < deadline:
+            proc.poll()
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            except (PermissionError, OSError):
+                break
+            time.sleep(0.1)
         else:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.wait(timeout=3)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return
+
+    # Windows fallback: kill entire process tree via taskkill, then reap
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pgid)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        try:
             proc.kill()
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+        except OSError:
+            pass
     try:
         proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         pass
 
 
@@ -148,7 +172,7 @@ def run_subprocess_safe(
     stderr_path: Path | None = None,
     timeout: float = 180,
 ) -> dict:
-    """Run a command inside its own process group with guaranteed teardown on timeout."""
+    """Run a command inside its own process group with guaranteed teardown and leak-free FD cleanup."""
     popen_kw: dict = {
         "cwd": str(cwd) if cwd is not None else None,
         "env": env,
@@ -160,14 +184,19 @@ def run_subprocess_safe(
     if os.name != "nt":
         popen_kw["start_new_session"] = True
 
-    out_fh = Path(stdout_path).open("w", encoding="utf-8") if stdout_path is not None else None
-    err_fh = Path(stderr_path).open("w", encoding="utf-8") if stderr_path is not None else None
-    popen_kw["stdout"] = out_fh if out_fh is not None else subprocess.PIPE
-    popen_kw["stderr"] = err_fh if err_fh is not None else subprocess.PIPE
-
+    out_fh = None
+    err_fh = None
+    proc: subprocess.Popen | None = None
     t0 = time.time()
-    proc = subprocess.Popen([str(x) for x in cmd], **popen_kw)
     try:
+        if stdout_path is not None:
+            out_fh = Path(stdout_path).open("w", encoding="utf-8")
+        if stderr_path is not None:
+            err_fh = Path(stderr_path).open("w", encoding="utf-8")
+        popen_kw["stdout"] = out_fh if out_fh is not None else subprocess.PIPE
+        popen_kw["stderr"] = err_fh if err_fh is not None else subprocess.PIPE
+
+        proc = subprocess.Popen([str(x) for x in cmd], **popen_kw)
         stdout_s, stderr_s = proc.communicate(input=input_text, timeout=timeout)
         elapsed = round(time.time() - t0, 3)
         return {
@@ -178,13 +207,14 @@ def run_subprocess_safe(
             "stderr": stderr_s or "",
         }
     except subprocess.TimeoutExpired:
-        kill_process_group(proc)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        if proc is not None:
+            kill_process_group(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         elapsed = round(time.time() - t0, 3)
         return {
             "returncode": -1,
@@ -334,7 +364,11 @@ def review_with_failover(
     Each item in `fallback_reviewers` is `(slot_id, callable_returning_parsed_verdict_or_None)`.
     """
     recorder = record_fn if callable(record_fn) else record_router_outcome
-    parsed, meta = primary_fn()
+    try:
+        parsed, meta = primary_fn()
+    except Exception as exc:
+        parsed = None
+        meta = classify_codex_failure(f"{type(exc).__name__}: {exc}", returncode=1)
     if parsed is not None:
         recorder(primary_slot, True, reason="review_ok", is_quota=False)
         return {"ok": True, "slot": primary_slot, "failover": False, "verdict": parsed, "primary_failure": None}

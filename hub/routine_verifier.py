@@ -25,6 +25,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 _SELF_DIR = Path(__file__).resolve().parent
 for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
@@ -34,6 +35,10 @@ for _cand in (_SELF_DIR, _SELF_DIR.parent / "memory"):
 import harvest_collector  # noqa: E402
 import hub_config  # noqa: E402
 import mobile_intake  # noqa: E402
+
+MAX_ZIP_SLIDES = 200
+MAX_ZIP_ENTRY_BYTES = 2_000_000
+MAX_ZIP_TOTAL_BYTES = 20_000_000
 
 PLACEHOLDER_RE = re.compile(
     r"(?:\b(?:TODO|TBD|FIXME|XXX)\b|Lorem\s+ipsum|\{\{[^{}\n]{1,60}\}\}|\[待补充\]|【待填】|\[INSERT\b)",
@@ -51,15 +56,29 @@ VISUAL_AUDIT_PROMPT = (
 )
 
 
+def _read_zip_bounded(zf: zipfile.ZipFile, name: str, remaining_budget: int) -> bytes:
+    limit = min(MAX_ZIP_ENTRY_BYTES, max(0, remaining_budget))
+    with zf.open(name, "r") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"archive entry exceeds safe size limit: {name}")
+    return data
+
+
 def _extract_pptx_slides(path: Path) -> list[dict]:
     slides: list[dict] = []
+    remaining = MAX_ZIP_TOTAL_BYTES
     with zipfile.ZipFile(path, "r") as zf:
         slide_names = sorted(
             (n for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
             key=lambda n: int(re.search(r"(\d+)\.xml$", n).group(1)),  # type: ignore[union-attr]
         )
+        if len(slide_names) > MAX_ZIP_SLIDES:
+            raise ValueError(f"pptx slide count exceeds safe limit ({len(slide_names)} > {MAX_ZIP_SLIDES})")
         for idx, name in enumerate(slide_names, 1):
-            root = ET.fromstring(zf.read(name))
+            raw_xml = _read_zip_bounded(zf, name, remaining)
+            remaining -= len(raw_xml)
+            root = ET.fromstring(raw_xml)
             paragraphs: list[str] = []
             for p_el in root.iter():
                 if p_el.tag.endswith("}p") or p_el.tag == "p":
@@ -87,7 +106,8 @@ def _extract_docx_text(path: Path) -> str:
     with zipfile.ZipFile(path, "r") as zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("missing word/document.xml")
-        root = ET.fromstring(zf.read("word/document.xml"))
+        raw_xml = _read_zip_bounded(zf, "word/document.xml", MAX_ZIP_TOTAL_BYTES)
+        root = ET.fromstring(raw_xml)
     paras: list[str] = []
     for p_el in root.iter():
         if p_el.tag.endswith("}p") or p_el.tag == "p":
@@ -139,8 +159,8 @@ def run_mechanical_checks(
         elif ext == ".pptx":
             try:
                 slides = _extract_pptx_slides(p)
-            except (zipfile.BadZipFile, ET.ParseError, ValueError, OSError) as exc:
-                blocking.append(f"PPTX 结构损坏无法解析：{type(exc).__name__}")
+            except (zipfile.BadZipFile, ET.ParseError, ValueError, OSError, zlib.error, RuntimeError) as exc:
+                blocking.append(f"PPTX 结构损坏或超限无法解析：{type(exc).__name__}")
                 slides = []
             meta["slide_count"] = len(slides)
             if not slides:
@@ -160,8 +180,8 @@ def run_mechanical_checks(
         elif ext == ".docx":
             try:
                 extracted_text = _extract_docx_text(p)
-            except (zipfile.BadZipFile, ET.ParseError, ValueError, OSError) as exc:
-                blocking.append(f"DOCX 结构损坏无法解析：{type(exc).__name__}")
+            except (zipfile.BadZipFile, ET.ParseError, ValueError, OSError, zlib.error, RuntimeError) as exc:
+                blocking.append(f"DOCX 结构损坏或超限无法解析：{type(exc).__name__}")
                 extracted_text = ""
             if extracted_text and RAW_MD_IN_DOCX_RE.search(extracted_text):
                 blocking.append("DOCX 正文中残留未转换的原始 Markdown 标记（如 ** / ### / ```）")
@@ -210,13 +230,18 @@ def run_mechanical_checks(
             if low.count(f"<{tag}") != low.count(f"</{tag}>"):
                 blocking.append(f"HTML <{tag}> 标签未闭合")
         if artifact_path is not None:
-            parent = Path(artifact_path).parent
+            parent = Path(artifact_path).parent.resolve()
             for ref in LOCAL_ASSET_RE.findall(extracted_text):
                 ref_s = ref.strip()
                 if not ref_s or ref_s.startswith(("http://", "https://", "data:", "#", "mailto:", "javascript:", "/")):
                     continue
                 clean_ref = ref_s.split("?", 1)[0].split("#", 1)[0]
-                if clean_ref and not (parent / clean_ref).exists():
+                if not clean_ref:
+                    continue
+                target = (parent / clean_ref).resolve()
+                if not target.is_relative_to(parent):
+                    blocking.append(f"HTML 引用了越出交付目录的本地路径：{clean_ref}")
+                elif not target.exists():
                     blocking.append(f"HTML 引用了不存在的本地资源：{clean_ref}")
 
     return {
@@ -358,6 +383,7 @@ def run_visual_vlm_check(images: list[Path], *, vlm_cfg: dict | None = None, vlm
         return {"status": "skipped_unavailable", "engine": "disabled", "issues": []}
 
     issues: list[str] = []
+    warnings: list[str] = []
     used_engine = ""
     checked = 0
     for idx, img_path in enumerate(images, 1):
@@ -372,21 +398,37 @@ def run_visual_vlm_check(images: list[Path], *, vlm_cfg: dict | None = None, vlm
         raw_out, engine = caller(b64, mime)
         if not raw_out:
             continue
-        checked += 1
         used_engine = str(engine or used_engine)
         parsed = _extract_json_obj(raw_out)
-        if parsed and str(parsed.get("verdict") or "").upper() == "REJECT":
-            for it in (parsed.get("issues") or []):
+        verdict_val = str(parsed.get("verdict") or "").upper() if isinstance(parsed, dict) else ""
+        if verdict_val not in ("APPROVE", "REJECT"):
+            warnings.append(f"视觉第{idx}页：VLM 返回非结构化结果，未计入通过")
+            continue
+        checked += 1
+        if verdict_val == "REJECT":
+            raw_issues = parsed.get("issues")
+            if isinstance(raw_issues, str):
+                items = [raw_issues]
+            elif isinstance(raw_issues, list):
+                items = raw_issues
+            else:
+                items = []
+            added = 0
+            for it in items:
                 clean_it = harvest_collector.sanitize_private_text(str(it)).strip()[:200]
                 if clean_it:
                     issues.append(f"视觉第{idx}页：{clean_it}")
+                    added += 1
+            if added == 0:
+                issues.append(f"视觉第{idx}页：独立视觉验收判定未通过（REJECT）")
     if checked == 0:
-        return {"status": "skipped_unavailable", "engine": used_engine or "unavailable", "issues": []}
+        return {"status": "skipped_unavailable", "engine": used_engine or "unavailable", "issues": [], "warnings": warnings}
     return {
         "status": "issues" if issues else "passed",
         "engine": used_engine or "vlm",
         "pages_checked": checked,
         "issues": issues,
+        "warnings": warnings,
     }
 
 

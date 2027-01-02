@@ -134,7 +134,13 @@ class TestPhase2PersonalHub(unittest.TestCase):
                         "caveats": "待补充周五最新消融表",
                     }
 
-                res = routine_worker.run_routine_once(db, root, node_capabilities=["linux-text"], executor=fake_exec)
+                res = routine_worker.run_routine_once(
+                    db, root, node_capabilities=["linux-text"], executor=fake_exec,
+                    verifier=lambda t, p, md, sp: {
+                        "verdict": "APPROVE", "approved": True, "blocking_issues": [], "suggestions": [],
+                        "evidence_summary": "离线单测桩校验通过",
+                    },
+                )
                 self.assertEqual(res["status"], "done")
                 self.assertEqual(res["task_id"], t_rep)
                 self.assertIn("Plain Chinese", seen_ctx.get("preference_md", ""))
@@ -499,15 +505,16 @@ class TestPhase2PersonalHub(unittest.TestCase):
             self.assertFalse(m_docx["ok"])
             self.assertTrue(any("Markdown" in x for x in m_docx["blocking_issues"]))
 
-            # 3. Mechanical HTML check catches missing local asset and unclosed script tag
+            # 3. Mechanical HTML check catches missing local asset, path traversal, and unclosed script tag
             bad_html = root / "page.html"
-            bad_html.write_text("<html><body><img src='missing.png'><script>console.log(1)</body></html>", encoding="utf-8")
+            bad_html.write_text("<html><body><img src='missing.png'><img src='../../etc/hosts'><script>console.log(1)</body></html>", encoding="utf-8")
             m_html = routine_verifier.run_mechanical_checks(bad_html)
             self.assertFalse(m_html["ok"])
             self.assertTrue(any("missing.png" in x for x in m_html["blocking_issues"]))
+            self.assertTrue(any("越出交付目录" in x for x in m_html["blocking_issues"]))
             self.assertTrue(any("<script>" in x for x in m_html["blocking_issues"]))
 
-            # 4. Visual VLM check rejects layout overflow on rendered image
+            # 4. Visual VLM check rejects layout overflow, string issues, empty-issue REJECT, and non-JSON fail-safe
             img_p = root / "slide1.png"
             img_p.write_bytes(b"\x89PNG\r\n\x1a\n" + (b"\x00" * 100))
             v_rej = routine_verifier.run_visual_vlm_check(
@@ -516,6 +523,25 @@ class TestPhase2PersonalHub(unittest.TestCase):
             )
             self.assertEqual(v_rej["status"], "issues")
             self.assertTrue(any("溢出边框" in x for x in v_rej["issues"]))
+
+            v_empty_rej = routine_verifier.run_visual_vlm_check(
+                [img_p],
+                vlm_fn=lambda b64, mime: (json.dumps({"verdict": "REJECT", "issues": []}), "vlm-audit"),
+            )
+            self.assertEqual(v_empty_rej["status"], "issues")
+            self.assertEqual(len(v_empty_rej["issues"]), 1)
+
+            v_str_rej = routine_verifier.run_visual_vlm_check(
+                [img_p],
+                vlm_fn=lambda b64, mime: (json.dumps({"verdict": "REJECT", "issues": "右下角溢出"}), "vlm-audit"),
+            )
+            self.assertEqual(v_str_rej["issues"], ["视觉第1页：右下角溢出"])
+
+            v_plain = routine_verifier.run_visual_vlm_check(
+                [img_p],
+                vlm_fn=lambda b64, mime: ("第1页文字重叠", "vlm-audit"),
+            )
+            self.assertEqual(v_plain["status"], "skipped_unavailable")
 
             # 5. End-to-end routine_worker auto-repair loop: round 1 has TODO placeholder -> REJECT -> round 2 fixes -> APPROVE
             old_root = tasks.ROOT
@@ -625,6 +651,22 @@ class TestPhase2PersonalHub(unittest.TestCase):
         self.assertEqual(fo["slot"], "linux:dsh")
         self.assertEqual(recorded, [("linux:codex", False, True), ("linux:dsh", True, False)])
 
+        # 4b. Primary raising OSError (e.g. missing codex binary) still trips breaker and fails over cleanly
+        recorded.clear()
+
+        def boom_primary():
+            raise FileNotFoundError("codex not found")
+
+        fo_exc = codex_failover.review_with_failover(
+            boom_primary,
+            primary_slot="linux:codex",
+            fallback_reviewers=[("linux:dsh", lambda: {"findings": [], "suggestions": []})],
+            record_fn=fake_record,
+        )
+        self.assertTrue(fo_exc["ok"])
+        self.assertEqual(fo_exc["slot"], "linux:dsh")
+        self.assertEqual(recorded, [("linux:codex", False, False), ("linux:dsh", True, False)])
+
         # 5. remote_ask build_codex_cmd includes --ephemeral and fast-fails missing custom env_key
         with tempfile.TemporaryDirectory() as td:
             cmd = remote_ask.build_codex_cmd({"mode": "review", "model": "gpt-6.3-astra", "effort": "low"}, "/bin/codex", Path(td) / "o.md")
@@ -692,15 +734,24 @@ class TestPhase2PersonalHub(unittest.TestCase):
             self.assertEqual(sorted(r2["skipped_cached"]), ["collect", "side_doc"])
             self.assertEqual(executed, ["train", "eval"])
 
-            # Run 3 (invalidate_from=["train"]): cascades ONLY to train + eval; collect & side_doc remain cached!
+            # Run 3 (invalidate_from="train" as str + Path object in data): cascades ONLY to train + eval
             executed.clear()
             r3 = step_graph.run_step_graph(
-                "exp-42", steps, runner, checkpoint_dir=ckpt_dir, work_dir=work_dir,
-                invalidate_from=["train"], max_parallel=2,
+                "exp-42", steps,
+                lambda st, up: {**runner(st, up), "data": {"artifact": work_dir / "ckpt.bin"}},
+                checkpoint_dir=ckpt_dir, work_dir=work_dir,
+                invalidate_from="train", max_parallel=2,
             )
             self.assertTrue(r3["ok"])
             self.assertEqual(sorted(r3["skipped_cached"]), ["collect", "side_doc"])
             self.assertEqual(executed, ["train", "eval"])
+
+            # Tampering with cached output file invalidates only that step on next run
+            (work_dir / "doc.md").write_text("tampered-content", encoding="utf-8")
+            executed.clear()
+            r4 = step_graph.run_step_graph("exp-42", steps, runner, checkpoint_dir=ckpt_dir, work_dir=work_dir, max_parallel=2)
+            self.assertTrue(r4["ok"])
+            self.assertEqual(executed, ["side_doc"])
 
             # 4. Integrated with routine_worker: first attempt fails at step `render`, retry skips `research` & `draft`
             old_root = tasks.ROOT

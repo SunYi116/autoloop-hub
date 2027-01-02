@@ -304,30 +304,49 @@ def _codex_provider_env_key() -> tuple[str | None, str | None]:
 
 
 def _kill_proc_group(proc: subprocess.Popen, grace_s: float = 2.0) -> None:
-    if proc.poll() is not None:
-        return
-    try:
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    deadline = time.time() + max(0.2, grace_s)
-    while time.time() < deadline:
-        if proc.poll() is not None:
+    pgid = proc.pid
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            try:
+                proc.wait(timeout=3)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
             return
-        time.sleep(0.1)
-    try:
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGKILL)
+        except (PermissionError, OSError):
+            pass
+        deadline = time.time() + max(0.2, grace_s)
+        while time.time() < deadline:
+            proc.poll()
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError, OSError):
+                break
+            time.sleep(0.1)
         else:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.wait(timeout=3)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pgid)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        try:
             proc.kill()
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+        except OSError:
+            pass
     try:
         proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         pass
 
 
