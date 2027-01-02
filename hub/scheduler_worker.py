@@ -52,6 +52,10 @@ REDLINE_KEYWORD_RE = re.compile(
     r"|实验主线|新开实验|冻结配置|红线|改合同|改方案|轮换密钥|删数据|停服|权限",
     re.I,
 )
+READONLY_TASK_RE = re.compile(
+    r"(?:只读|不改源码|不改代码|不开\s*PR|仅做排查|只做排查|只做只读|不修改代码|read[- ]?only|no\s+code\s+changes|do\s+not\s+modify\s+code)",
+    re.I,
+)
 SAFE_RETRY_KINDS = frozenset({
     "checkout",
     "github_read",
@@ -463,6 +467,8 @@ def _enforce_repo_and_redline_guard(repo: str, kind: str, title: str, goal: str,
     blob = f"{title}\n{goal}\n{acceptance}"
     if REDLINE_KEYWORD_RE.search(blob):
         return "plan", "downgraded_redline_to_plan"
+    if kind == "develop" and READONLY_TASK_RE.search(blob):
+        return "plan", "downgraded_readonly_to_plan"
     if repo in proposal_only:
         return "plan", "downgraded_proposal_only_repo"
     if auto_enqueue and repo not in auto_enqueue:
@@ -597,13 +603,15 @@ def push_digest_to_feishu(
     batch_card: dict,
     *,
     force_push: bool = False,
+    hash_filename: str = "last_feishu_digest_hash.txt",
+    idempotency_prefix: str = "autoloop-digest",
     runner=None,
 ) -> dict:
     """Push evening/morning digest (with Mirror Coach advice & owner approval items) to domestic Feishu DM.
 
     Fail-closed & zero-spam:
       - Requires `feishu_chat.enabled=true` and non-empty `owner_open_ids`.
-      - Deduplicates by SHA-256 content hash (`state/last_feishu_digest_hash.txt`) + Feishu `--idempotency-key`.
+      - Deduplicates by SHA-256 content hash (`state/<hash_filename>`) + Feishu `--idempotency-key`.
     """
     fcfg = hub_config.feishu_chat_config()
     owners = [str(x).strip() for x in (fcfg.get("owner_open_ids") or []) if str(x).strip()]
@@ -616,7 +624,8 @@ def push_digest_to_feishu(
         return {"sent": False, "reason": "empty_summary"}
 
     content_hash = hashlib.sha256(clean_md.encode("utf-8")).hexdigest()[:16]
-    hash_file = Path(root) / "state" / "last_feishu_digest_hash.txt"
+    safe_hash_name = Path(str(hash_filename or "last_feishu_digest_hash.txt")).name
+    hash_file = Path(root) / "state" / safe_hash_name
     if not force_push and hash_file.is_file():
         try:
             if hash_file.read_text(encoding="utf-8").strip() == content_hash:
@@ -632,7 +641,7 @@ def push_digest_to_feishu(
                 lark_bin, "im", "+messages-send",
                 "--user-id", owners[0],
                 "--markdown", "-",
-                "--idempotency-key", f"autoloop-digest-{content_hash}",
+                "--idempotency-key", f"{idempotency_prefix}-{content_hash}",
                 "--as", "bot",
             ],
             input=clean_md,
@@ -727,14 +736,70 @@ def _invoke_gemini_escalation_advisor(prompt: str) -> str:
     return (proc.stdout or "").strip() if proc.returncode == 0 else ""
 
 
+def _collect_blocked_work_evidence(root: Path | None, task_id: str) -> dict:
+    """Read-only Second Opinion evidence collector: extracts sanitized review findings, diff stat & failure tail."""
+    if root is None or not task_id or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", task_id):
+        return {}
+    work_root = (Path(root) / "tasks" / "work").resolve()
+    tdir = (work_root / task_id).resolve()
+    if work_root not in tdir.parents or not tdir.is_dir():
+        return {}
+
+    ev: dict[str, object] = {}
+    cand_p = tdir / "candidate.json"
+    if cand_p.is_file():
+        try:
+            cand = json.loads(cand_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(cand, dict):
+                ev["candidate_sha"] = str(cand.get("sha") or "")[:12]
+                ev["candidate_summary"] = brain_index.sanitize_brain_text(str(cand.get("summary") or ""))[:240]
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    for rname in ("codex-review.json", "codex-review.output.json"):
+        rp = tdir / rname
+        if rp.is_file():
+            try:
+                raw_r = rp.read_text(encoding="utf-8", errors="replace")[:1400]
+                ev["codex_review"] = brain_index.sanitize_brain_text(raw_r).strip()
+                break
+            except OSError:
+                pass
+
+    for fname in ("failure-1.log", "vm-1-1.stderr"):
+        fp = tdir / fname
+        if fp.is_file():
+            try:
+                tail = "\n".join(fp.read_text(encoding="utf-8", errors="replace").splitlines()[-12:])
+                if tail.strip():
+                    ev[fname] = brain_index.sanitize_brain_text(tail)[:500]
+            except OSError:
+                pass
+
+    repo_wt = tdir / "repo"
+    if (repo_wt / ".git").exists():
+        try:
+            ds = subprocess.run(
+                ["git", "-C", str(repo_wt), "diff", "--stat", "origin/main...HEAD"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=5, check=False, **hub_config.subprocess_kwargs(),
+            )
+            if ds.returncode == 0 and (ds.stdout or "").strip():
+                ev["diff_stat"] = brain_index.sanitize_brain_text(ds.stdout.strip())[:500]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return ev
+
+
 def enrich_escalations_with_gemini(
     escalations: list[dict],
     mise: dict,
     *,
+    root: Path | None = None,
     advisor=None,
     use_llm: bool = True,
 ) -> list[dict]:
-    """Attach concrete executable A/B/C options, recommended choice, and Gemini rationale to escalations."""
+    """Attach concrete executable A/B/C options, recommended choice, and Gemini Second-Opinion rationale."""
     if not escalations:
         return []
     blocked_by_id = {
@@ -748,6 +813,7 @@ def enrich_escalations_with_gemini(
         tid = _resolve_escalation_task_id(esc, mise)
         esc["task_id"] = tid
         b_row = blocked_by_id.get(tid) or {}
+        work_ev = _collect_blocked_work_evidence(root, tid)
         prepared.append({
             "index": idx,
             "repo": str(esc.get("repo") or ""),
@@ -755,23 +821,26 @@ def enrich_escalations_with_gemini(
             "title": str(esc.get("title") or ""),
             "reason": str(esc.get("reason") or ""),
             "blocked_error": str(b_row.get("error") or ""),
+            "work_evidence": work_ev,
         })
 
     gemini_by_idx: dict[int, dict] = {}
     if use_llm or advisor is not None:
         prompt = (
-            "你是 Autoloop 中台的独立技术军师（Gemini）。下面有需要主人拍板的阻塞/红线告警。\n"
-            "请针对每条告警给出 3 个**具体、可执行**的中文处置选项（A/B/C），选出你最推荐的一项，并给出 1–2 句直击根因的具体推荐理由（绝不说空话、绝不写「采纳推荐方案」）。\n"
+            "你是 Autoloop 中台的独立技术军师（Gemini）。下面有需要主人拍板的阻塞/红线告警（已附工位机候选 diff 摘要与 Codex 审查原文证据）。\n"
+            "请先做独立「二诊」：如果存在 Codex 审查意见，严格区分「真实阻断缺陷（MUST_FIX）」与「风格/边缘吹毛求疵」；\n"
+            "然后针对每条告警给出 3 个**具体、可执行**的中文处置选项（A/B/C），选出你最推荐的一项，写出 1–2 句直击根因的推荐理由，并给出可选的 `fix_guidance`（若选 requeue_fix 喂给 Codex 的精准修复指示，<=180字）。\n"
             "每个选项必须绑定到严格白名单 exec 动作之一：\n"
-            "- requeue_fix：把阻塞任务重新放回队列，派 Codex 接着排查修复（仅限存在 task_id 时）\n"
+            "- requeue_fix：把阻塞任务重新放回队列，派 Codex 按 fix_guidance 定点修复（仅限存在 task_id 时）\n"
             "- create_plan：保留现有阻塞任务与候选改动不动，新建只读 plan 任务复盘根因与评审方案\n"
             "- cancel_task：关闭并放弃该阻塞任务，停止继续告警（仅限存在 task_id 时）\n"
             "- hold_manual：暂缓，留给主人手动介入排查\n"
             "严格只输出 JSON（不要 Markdown 代码块外的多余解释）：\n"
-            '{"items": [{"index": 0, "recommended": "A|B|C", "rationale": "具体推荐理由（<=140字）", '
+            '{"items": [{"index": 0, "recommended": "A|B|C", "rationale": "具体推荐理由（<=160字）", '
+            '"fix_guidance": "若派 Codex 修复的具体定点指示（可选）", '
             '"options": {"A": {"label": "具体中文动作（<=44字）", "exec": "requeue_fix"}, '
             '"B": {"label": "...", "exec": "create_plan"}, "C": {"label": "...", "exec": "cancel_task"}}}]}\n\n'
-            f"告警列表：{json.dumps(prepared, ensure_ascii=False)}\n"
+            f"告警列表（含二诊证据）：{json.dumps(prepared, ensure_ascii=False)}\n"
             f"近期 watchdog 告警：{json.dumps((mise.get('watchdog_alerts') or [])[-4:], ensure_ascii=False)}"
         )
         raw_reply = str((advisor or _invoke_gemini_escalation_advisor)(prompt) or "").strip()
@@ -794,10 +863,13 @@ def enrich_escalations_with_gemini(
 
         raw_rationale = str((g_item or {}).get("rationale") or "").strip()
         if raw_rationale:
-            rationale = brain_index.sanitize_brain_text(" ".join(raw_rationale.split()))[:200]
+            rationale = brain_index.sanitize_brain_text(" ".join(raw_rationale.split()))[:220]
         else:
             rationale = def_rationale
             advisor_src = "fallback"
+
+        raw_guidance = str((g_item or {}).get("fix_guidance") or "").strip()
+        fix_guidance = brain_index.sanitize_brain_text(" ".join(raw_guidance.split()))[:240] if raw_guidance else ""
 
         raw_opts = (g_item or {}).get("options") if isinstance((g_item or {}).get("options"), dict) else {}
         option_actions: dict[str, str] = {}
@@ -824,6 +896,7 @@ def enrich_escalations_with_gemini(
         esc["task_id"] = tid
         esc["recommended"] = rec
         esc["rationale"] = rationale
+        esc["fix_guidance"] = fix_guidance
         esc["advisor"] = advisor_src
         esc["options"] = option_lines
         esc["option_actions"] = option_actions
@@ -907,6 +980,7 @@ def render_batched_digest_card(mise: dict, cycle_result: dict, *, root: Path | N
             meta={
                 "task_id": str(esc.get("task_id") or ""),
                 "option_actions": dict(esc.get("option_actions") or {}),
+                "fix_guidance": str(esc.get("fix_guidance") or ""),
             },
         )
     for dg in cycle_result.get("downgraded") or []:
@@ -1156,7 +1230,16 @@ def apply_batch_owner_reply(
                     if not isinstance(res_obj, dict):
                         res_obj = {}
                     res_obj.pop("auto_resume", None)
-                    res_obj["owner_override"] = {"at": tasks.now(), "action": "requeue_fix", "item_id": it.get("item_id", "")}
+                    guidance = str(meta.get("fix_guidance") or it.get("rationale") or "").strip()[:240]
+                    res_obj["owner_override"] = {
+                        "at": tasks.now(),
+                        "action": "requeue_fix",
+                        "item_id": it.get("item_id", ""),
+                        "fix_guidance": guidance,
+                    }
+                    head_sha = str(res_obj.get("head") or "").strip()
+                    if head_sha:
+                        res_obj["review_repair"] = {"policy": "owner-batch-override", "head": head_sha, "remaining": 1}
                     with db:
                         changed = db.execute(
                             "UPDATE tasks SET state='ready', result=?, error='', not_before=NULL, updated=? "
@@ -1576,6 +1659,7 @@ def run_scheduler_cycle(
         escalations = enrich_escalations_with_gemini(
             escalations,
             mise,
+            root=root,
             advisor=escalation_advisor,
             use_llm=use_gemini_adv,
         )

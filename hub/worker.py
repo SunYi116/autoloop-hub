@@ -701,8 +701,11 @@ def prepare(db, task, root, folder, before, resultfile, review_findings=None):
 def repair_authorized(db, task, head):
     row = db.execute('SELECT result FROM tasks WHERE id=?', (task['id'],)).fetchone()
     authorization = json.loads(row['result']).get('review_repair') or {}
-    codex = task.get('codex_develop') and authorization.get('policy') == 'codex-develop'
-    return (codex and authorization.get('head') == head
+    policy_ok = (
+        (task.get('codex_develop') and authorization.get('policy') == 'codex-develop')
+        or authorization.get('policy') == 'owner-batch-override'
+    )
+    return (policy_ok and authorization.get('head') == head
             and type(authorization.get('remaining')) is int and authorization['remaining'] > 0)
 
 
@@ -786,9 +789,23 @@ def execute(db, task):
         if review_path.exists():
             verdict = json.loads(review_path.read_text(encoding='utf-8'))
             if verdict.get('sha') == before and verdict.get('findings') and repair_authorized(db, task, before):
+                try:
+                    t_res = json.loads(task.get('result') or '{}')
+                except json.JSONDecodeError:
+                    t_res = {}
+                guidance = str((t_res.get('owner_override') or {}).get('fix_guidance') or '').strip() if isinstance(t_res, dict) else ''
+                if guidance:
+                    task = {**task, 'goal': task['goal'] + '\n\n[Owner + Gemini Second-Opinion Fix Guidance]\n' + guidance}
                 sha,summary,extra = repair_candidate(db, task, root, folder, before, saved, verdict)
         extra['recovery']='保留原候选提交，接着执行隔离检查和交付。'
     else:
+        try:
+            t_res = json.loads(task.get('result') or '{}')
+        except json.JSONDecodeError:
+            t_res = {}
+        guidance = str((t_res.get('owner_override') or {}).get('fix_guidance') or '').strip() if isinstance(t_res, dict) else ''
+        if guidance:
+            task = {**task, 'goal': task['goal'] + '\n\n[Owner + Gemini Second-Opinion Fix Guidance]\n' + guidance}
         if dirty_resume:
             task = {
                 **task,
