@@ -340,6 +340,25 @@ def finish(db, identity, state, result, error=''):
                    (identity,now(),state,json.dumps({'result':result,'error':error},ensure_ascii=False)))
     write_handoff(db, identity)
 
+
+def accept(db, identity, detail='Auto-accepted'):
+    row = db.execute('SELECT * FROM tasks WHERE id=?', (identity,)).fetchone()
+    if not row:
+        raise ValueError('Unknown task')
+    if row['state'] != 'review':
+        raise ValueError('Action not allowed in current state')
+    with db:
+        changed = db.execute(
+            "UPDATE tasks SET state='done',updated=? WHERE id=? AND state='review'",
+            (now(), identity),
+        ).rowcount
+        if changed != 1:
+            raise ValueError('Task state changed; refresh before retrying')
+        db.execute('INSERT INTO history(task,at,state,detail) VALUES(?,?,?,?)',
+                   (identity, now(), 'done', detail))
+    write_handoff(db, identity)
+    return 'done'
+
 def write_handoff(db, identity):
     row=db.execute('SELECT * FROM tasks WHERE id=?',(identity,)).fetchone()
     state=row['state'];result=json.loads(row['result']);error=row['error']
@@ -554,12 +573,14 @@ def main():
         print(args.priority)
     elif args.action=='revoke':
         with db:db.execute('UPDATE decisions SET active=0 WHERE id=?',(args.id,))
+    elif args.action=='accept':
+        print(accept(db, args.id, detail='Owner action: accept'))
     else:
         row=db.execute('SELECT * FROM tasks WHERE id=?',(args.id,)).fetchone()
         if not row:raise ValueError('Unknown task')
-        allowed={'retry':('blocked',),'accept':('review',),'cancel':('ready','blocked','review'),'recover':('running',)}
+        allowed={'retry':('blocked',),'cancel':('ready','blocked','review'),'recover':('running',)}
         if row['state'] not in allowed[args.action]:raise ValueError('Action not allowed in current state')
-        state={'retry':'ready','accept':'done','cancel':'cancelled','recover':'blocked'}[args.action]
+        state={'retry':'ready','cancel':'cancelled','recover':'blocked'}[args.action]
         with db:
             changed=db.execute('UPDATE tasks SET state=?,updated=? WHERE id=? AND state=?',
                                (state,now(),args.id,row['state'])).rowcount

@@ -184,6 +184,26 @@ class LaneTests(unittest.TestCase):
             kill_remote.assert_called_once()
         self.assertFalse((folder / 'runner.pid').exists())
 
+    def test_auto_accept_end_to_end_marks_done_and_unlocks_downstream(self):
+        self.approve()
+        self.add('exp-stage2-r', 'experiment', 0, spec={'runner': 'fake', 'auto_accept': True})
+        self.add('exp-stage2-n', 'experiment', 1, spec={'runner': 'fake', 'auto_accept': True}, deps=['exp-stage2-r'])
+        body = """
+        import json, sys
+        from pathlib import Path
+        out = Path(sys.argv[sys.argv.index('--workdir') + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / 'receipt.json').write_text(json.dumps({'status': 'ok', 'arms': {}}), encoding='utf-8')
+        """
+        with self.runner(body), patch.object(gpu_worker, 'run_preflight', return_value=None):
+            outcome = gpu_worker.tick(gpu_check=lambda: [], sleep=lambda _: None)
+        self.assertEqual(outcome, 'ran exp-stage2-r')
+        r_state = self.db.execute("SELECT state FROM tasks WHERE id='exp-stage2-r'").fetchone()[0]
+        self.assertEqual(r_state, 'done')
+        nxt = gpu_worker.next_candidate(self.db)
+        self.assertIsNotNone(nxt)
+        self.assertEqual(nxt['id'], 'exp-stage2-n')
+
 
 class RunnerConfigTests(unittest.TestCase):
     def test_runners_come_from_hub_config(self):
