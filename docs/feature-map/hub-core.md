@@ -16,5 +16,5 @@ Compact behavior-level verification map for cold-start agents verifying `autoloo
 | **Routine Verification & Step-DAG** | `python3 -m unittest -v hub/test_phase2_personal_hub.py` | Mechanical/VLM reject loops auto-repair; Step-DAG retry skips cached upstream steps. |
 | **Mobile Intake & VLM OCR** | `python3 -m unittest -v hub/test_phase3_v3_personal_partner.py` | Unauth returns `401`; `image_ocr` never writes raw image bytes and redacts secrets. |
 | **Skill Registry & Living Evolution** | `python3 hub/skill_registry.py list` / `audit` | Private overrides public cleanly; manifest `<3 KB`; idle `on_demand` skills cost 0 tokens. |
-| **Persistent Chrome & Downloads Bridge** | `python3 hub/browser_session_watch.py --dry-run` | Loopback-only CDP (proxy/redirect blocked); read-only login/change watch; downloads TTL/cap pruned. |
+| **Persistent Chrome & Downloads Bridge** | `python3 -m unittest hub/test_phase2_personal_hub.py` + `python3 hub/browser_session_watch.py` | Loopback-only CDP (proxy/redirect blocked); read-only login/change watch; downloads TTL/cap pruned. |
 | **Housekeeper & GPU RAM/Chrome Yield** | `python3 -m unittest -v hub/test_housekeeper.py hub/test_gpu_worker.py` + `housekeeper.py --dry-run` | Preserves active tasks & `repairs/*/*.json`; fails closed on missing/corrupt DB; GPU run pauses/restores Chrome. |

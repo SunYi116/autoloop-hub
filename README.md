@@ -262,11 +262,11 @@ remember list
 | `python3 hub/tasks.py resume-downstream <task-id>` | Delta Re-plan 确认原计划仍成立后，把因该上游 `major` 结果暂停的下游任务一次性放回队列 |
 | `python3 hub/delivery-entry.py poll\|deliver [owner/repo]` | 同一入口服务 `hub-config.json` 里启用的任意仓库（每个仓库各配一条 poll/deliver 规则，无需复制包装脚本）；任务 PR 是否自动挂 `deliver`/`autofix` 由该仓库的 `auto_deliver_labels` 决定，PR 合入后台账自动转 `done` 并放行下游 |
 | `python3 hub/gpu_worker.py` | GPU 实验车道：每 2 分钟一轮，持有 GPU 租约（`gpu_lease`，默认 `locks/gpu.lock`）时一次只跑一个 `kind: experiment` 任务；支持启动前磁盘/RAM/依赖预检（`run_preflight()`）、实验期间自动暂停非关键常驻服务并在 `finally` 恢复（`yield_gpu_services()`，如 5060 持久 Chrome/MCP）、按 `experiment_runners` 执行，常规批次可按策略自动验收（`should_auto_accept()`），终测进台账 `review` 等本人拍板；与规划/开发运行位互不阻塞 |
-| `python3 hub/experiment_dag.py` | 声明式实验后半圈 DAG 管线：实验自动验收后按依赖触发下游评测、执行红线门禁并推送飞书对比卡 |
+| `python3 hub/experiment_dag.py enqueue-pipeline\|summarize ...` | 声明式实验后半圈 DAG 管线：实验自动验收后按依赖触发下游评测、执行红线门禁并推送飞书对比卡 |
 | `python3 hub/cron_watchdog.py [--dry-run]` | 零 Token 停摆看门狗与三级自愈入口：动态模型同步、Tier-1 瞬时自动重试、Tier-2 脱敏 Traceback 自愈排队、Tier-3 部署后 30 分钟自动回滚及合入后 `main` CI 回归自动排入 `git revert` 修复任务单 |
-| `python3 hub/cron_doctor.py` | 每日全链路体检探针与只读任务防误派 `develop` 护栏，阻塞 PR 自动读 diff 与审查意见生成 Gemini 二诊指引 |
+| `python3 hub/cron_doctor.py [--skip-llm] [--auto-ff] [--emit-alert] [--json]` | 每日全链路体检探针（VM 档位、模型通道、记忆/脑库与仓漂移检查；只读防误派 `develop` 护栏与阻塞 PR Gemini 二诊由 `scheduler_worker.py` 执行） |
 | `python3 hub/housekeeper.py [--dry-run] [--emit-alerts] [--json]` | 跨平台存储/日志/内存定时清道夫（受 `housekeeper.enabled` 控制）：安全清理超时残缺下载、Syncthing `.stversions` 回收站、SyncBox 收件箱暂存二进制、已完成/过期工作目录与 `repairs/head-*` checkout、按前缀保留部署/配置备份及原地截断超大日志；剩余硬盘/RAM/Swap 越阈值按 6h 去重告警 |
-| `python3 hub/browser_session_watch.py [--dry-run] [--json]` | 只读持久登录态 Chrome 巡检与 SyncBox 下载桥（仅允许回环 CDP，禁代理/禁重定向，永不绕过登录或验证码）：检测会话过期发人工接管提醒、轻量页面变更监控、下载文件建 `<10` 行文本索引卡并按 TTL/容量上限自动裁剪 |
+| `python3 hub/browser_session_watch.py [--cdp-url <url>]` | 只读持久登录态 Chrome 巡检与 SyncBox 下载桥（仅允许回环 CDP，禁代理/禁重定向，默认输出 JSON，永不绕过登录或验证码）：检测会话过期发人工接管提醒、轻量页面变更监控、下载文件建 `<10` 行文本索引卡并按 TTL/容量上限自动裁剪 |
 | `python3 hub/skill_registry.py list\|match\|audit\|sync` | 解耦中台 Skill 注册表与动态演化：私有脑库技能覆盖公有基线、按需匹配（空闲 `on_demand` 零常驻 Token）及定期消融除草审计 |
 | `python3 hub/ruminate_reviews.py [--days 30] [--min-count 2]` | 零 Token 离线审查退回反刍：扫描 `repairs/` 与 `tasks.db` 历史，聚合同类高频退回并输出脱敏的候选静态守卫/单测清单 |
 | `python3 hub/scheduler_worker.py [--digest] [--deterministic] [--dry-run]` | DeepSeek 驱动值班主管（默认走 DeepSeek、Codex 只读兜底，零耗 Gemini）：生成 `ops-state.json`，经 Python 硬护栏执行 5 个白名单动作（建单/调优/安全重试/中文简报/升级拍板），支持模糊需求 4 行反问对齐、`lint-backlog.md` 复现 ≥2 次自动升格守卫任务及聚合批量批复卡（`全按推荐` / `1A 2B 3跳过`），科研仓自动降级为 `plan` 草案；`--digest` 或存在待批复项时自动汇总镜像教练建议与周度记忆精编提案并去重推送至国内飞书私聊 |
