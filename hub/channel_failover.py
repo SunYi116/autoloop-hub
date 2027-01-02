@@ -62,7 +62,7 @@ def _load_health(state_path: Path) -> dict:
 
 def _save_health(state_path: Path, state: dict) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
+    tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     try:
         os.chmod(tmp, 0o600)
@@ -150,10 +150,14 @@ def run_with_failover(
             ok, out, err = fn()
         except Exception as exc:
             ok, out, err = False, "", f"{type(exc).__name__}: {exc}"
+        # Reload latest on-disk state before saving so concurrent probes (e.g. cron_doctor recovering
+        # another slot while this call was in-flight) are never overwritten by a stale snapshot.
+        fresh = _load_health(spath)
+        fresh_ch = fresh.setdefault("channels", {}).setdefault(channel, {})
+        prev = fresh_ch.get(slot_id) or ch.get(slot_id) or {}
         if ok and str(out or "").strip():
-            prev = ch.get(slot_id) or {}
             recovered = bool(was_half_open or prev.get("status") in ("open", "half_open"))
-            ch[slot_id] = {
+            rec = {
                 "status": "healthy",
                 "failures": 0,
                 "last_error": "",
@@ -161,7 +165,9 @@ def run_with_failover(
                 "probed_at": now_ts,
                 "recovered_at": now_ts if recovered else prev.get("recovered_at"),
             }
-            _save_health(spath, state)
+            fresh_ch[slot_id] = rec
+            ch[slot_id] = rec
+            _save_health(spath, fresh)
             return {
                 "ok": True,
                 "slot": slot_id,
@@ -171,8 +177,7 @@ def run_with_failover(
             }
         clean_err = brain_index.sanitize_brain_text(str(err or "empty_output"))[:200]
         cd = classify_cooldown_seconds(clean_err)
-        prev = ch.get(slot_id) or {}
-        ch[slot_id] = {
+        rec = {
             "status": "open",
             "failures": int(prev.get("failures") or 0) + 1,
             "last_error": clean_err,
@@ -181,7 +186,9 @@ def run_with_failover(
             "probed_at": now_ts,
             "recovered_at": prev.get("recovered_at"),
         }
-        _save_health(spath, state)
+        fresh_ch[slot_id] = rec
+        ch[slot_id] = rec
+        _save_health(spath, fresh)
         attempted.append({"slot": slot_id, "ok": False, "half_open": was_half_open, "error": clean_err})
         return None
 

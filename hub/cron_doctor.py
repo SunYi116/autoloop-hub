@@ -87,13 +87,14 @@ def check_vm_ci_profiles(
 
 def check_model_channels(
     *,
-    root: Path = ROOT,
+    root: Path | None = None,
     skip_llm: bool = False,
     runner=None,
     http_probe=None,
     mac_gemini_probe=None,
 ) -> dict:
     """Probe DeepSeek endpoint, agy-ask (Gemini), and codex-worker availability & model validity."""
+    rdir = Path(root) if root is not None else hub_config.ROOT
     run_fn = runner or subprocess.run
     checks: dict[str, dict] = {}
 
@@ -145,6 +146,10 @@ def check_model_channels(
     elif not agy_exists:
         checks["gemini_agy"] = {"ok": False, "status": "not_installed"}
     else:
+        import channel_failover  # noqa: E402
+        health_path = rdir / "state" / "channel_health.json"
+        err_blob = ""
+        probe_ok = False
         try:
             proc = run_fn(
                 _build_script_cmd(agy_bin, ["--review", "--timeout", "45"]),
@@ -158,52 +163,51 @@ def check_model_channels(
                 **hub_config.subprocess_kwargs(),
             )
             if proc.returncode == 0 and (proc.stdout or "").strip():
-                import channel_failover  # noqa: E402
-                rec_info = channel_failover.mark_slot_healthy(
-                    "gemini", "local-agy", state_path=Path(root) / "state" / "channel_health.json"
-                )
-                checks["gemini_agy"] = {
-                    "ok": True,
-                    "status": "recovered" if rec_info.get("recovered") else "ok",
-                }
+                probe_ok = True
             else:
                 err_blob = f"{proc.stderr or ''}\n{proc.stdout or ''}"
-                m_avail = AVAILABLE_MODELS_RE.search(err_blob)
-                avail = [ln.strip() for ln in m_avail.group(1).splitlines() if ln.strip()] if m_avail else []
-                import channel_failover  # noqa: E402
-                health_path = Path(root) / "state" / "channel_health.json"
-                channel_failover.mark_slot_failed("gemini", "local-agy", err_blob, state_path=health_path)
-                mac_ok = False
-                mac_err = ""
-                probed_mac = False
-                if callable(mac_gemini_probe):
-                    probed_mac = True
-                    mac_ok, _, mac_err = mac_gemini_probe("Reply strictly with OK.")
-                elif (Path(root) / "config.json").is_file() and (Path(root) / "rules.json").is_file():
-                    probed_mac = True
-                    mac_ok, _, mac_err = channel_failover._run_mac_hub_gemini(
-                        "Reply strictly with OK.", root=Path(root), timeout=90
-                    )
-                if probed_mac:
-                    if mac_ok:
-                        channel_failover.mark_slot_healthy("gemini", "mac-main-agy", state_path=health_path)
-                    else:
-                        channel_failover.mark_slot_failed("gemini", "mac-main-agy", mac_err or "mac_probe_failed", state_path=health_path)
-                if mac_ok and not avail:
-                    checks["gemini_agy"] = {
-                        "ok": True,
-                        "status": "failover_mac_active",
-                        "primary_error": brain_index.sanitize_brain_text(err_blob.strip())[:200],
-                    }
-                else:
-                    checks["gemini_agy"] = {
-                        "ok": False,
-                        "status": "invalid_model" if avail else "failed",
-                        "error": brain_index.sanitize_brain_text(err_blob.strip())[:200],
-                        "available_models": avail[:10],
-                    }
         except (OSError, subprocess.TimeoutExpired) as exc:
-            checks["gemini_agy"] = {"ok": False, "status": "error", "error": type(exc).__name__}
+            err_blob = type(exc).__name__
+
+        if probe_ok:
+            rec_info = channel_failover.mark_slot_healthy("gemini", "local-agy", state_path=health_path)
+            checks["gemini_agy"] = {
+                "ok": True,
+                "status": "recovered" if rec_info.get("recovered") else "ok",
+            }
+        else:
+            m_avail = AVAILABLE_MODELS_RE.search(err_blob)
+            avail = [ln.strip() for ln in m_avail.group(1).splitlines() if ln.strip()] if m_avail else []
+            channel_failover.mark_slot_failed("gemini", "local-agy", err_blob, state_path=health_path)
+            mac_ok = False
+            mac_err = ""
+            probed_mac = False
+            if callable(mac_gemini_probe):
+                probed_mac = True
+                mac_ok, _, mac_err = mac_gemini_probe("Reply strictly with OK.")
+            elif (rdir / "config.json").is_file() and (rdir / "rules.json").is_file():
+                probed_mac = True
+                mac_ok, _, mac_err = channel_failover._run_mac_hub_gemini(
+                    "Reply strictly with OK.", root=rdir, timeout=90
+                )
+            if probed_mac:
+                if mac_ok:
+                    channel_failover.mark_slot_healthy("gemini", "mac-main-agy", state_path=health_path)
+                else:
+                    channel_failover.mark_slot_failed("gemini", "mac-main-agy", mac_err or "mac_probe_failed", state_path=health_path)
+            if mac_ok and not avail:
+                checks["gemini_agy"] = {
+                    "ok": True,
+                    "status": "failover_mac_active",
+                    "primary_error": brain_index.sanitize_brain_text(err_blob.strip())[:200],
+                }
+            else:
+                checks["gemini_agy"] = {
+                    "ok": False,
+                    "status": "invalid_model" if avail else "failed",
+                    "error": brain_index.sanitize_brain_text(err_blob.strip())[:200],
+                    "available_models": avail[:10],
+                }
 
     # 3. Codex (`codex-worker`) dry-run config resolution probe
     codex_bin = shutil.which("codex-worker") or str(Path.home() / ".local" / "bin" / "codex-worker")

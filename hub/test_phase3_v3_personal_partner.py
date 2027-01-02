@@ -769,7 +769,8 @@ class TestPhase3PersonalPartnerV3(unittest.TestCase):
                     raise subprocess.TimeoutExpired(cmd=cmd, timeout=120)
                 return subprocess.CompletedProcess(cmd, 0, stdout="fallback-codex-advice", stderr="")
 
-            with patch.object(shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+            with patch.object(hub_config, "ROOT", root), \
+                 patch.object(shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
                  patch.object(subprocess, "run", side_effect=fake_run_fallback):
                 fb_out = self_profile._invoke_coach_model("gemini", "-leading-dash prompt body")
             self.assertEqual(fb_out, "fallback-codex-advice")

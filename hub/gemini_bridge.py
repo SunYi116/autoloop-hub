@@ -256,6 +256,8 @@ def run_gemini_raw(prompt, wait):
         data = json.loads(result.stdout)
     except ValueError:
         data = {}
+    if not isinstance(data, dict):
+        data = {}
     if result.returncode or data.get('status') != 'SUCCESS':
         message = (result.stderr or '') + ' ' + str(data.get('error', ''))
         if re.search(r'429|resource.exhausted|quota|rate.limit', message, re.I):
@@ -263,7 +265,7 @@ def run_gemini_raw(prompt, wait):
         if re.search(r'authenticat|unauthoriz|not logged|401|login|eligib', message, re.I):
             return {'failure': 'login', 'error': message.strip()[:200]}
         return {'failure': 'worker', 'error': message.strip()[:200]}
-    text = str(data.get('response') or '').strip()
+    text = str(data.get('response') or '').strip()[:120_000]
     if not text:
         return {'failure': 'worker', 'error': 'empty_response'}
     return {'status': 'ok', 'response': text, 'conversation': data.get('conversation_id')}
@@ -297,7 +299,10 @@ def ask_via_mac(prompt, *, timeout=120, root=None):
                 data = json.loads(result_p.read_text(encoding='utf-8'))
                 if data.get('status') == 'ok' and str(data.get('response') or '').strip():
                     return True, str(data['response']).strip(), ''
-                return False, '', str(data.get('failure') or data.get('error') or 'mac_gemini_failed')
+                fail = str(data.get('failure') or '').strip()
+                err = str(data.get('error') or '').strip()
+                detail = f'{fail}:{err}' if fail and err else (fail or err or 'mac_gemini_failed')
+                return False, '', detail
             runs = hub('/' + str(event))['runs']
             if runs and runs[-1].get('finishedAt') is not None and not result_p.is_file():
                 break

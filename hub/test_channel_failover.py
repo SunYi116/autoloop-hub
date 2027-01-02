@@ -76,6 +76,33 @@ class TestChannelFailoverAndAutomationRadar(unittest.TestCase):
             self.assertEqual(r4["slot"], "local-agy")
             self.assertFalse(r4["recovered"])
 
+    def test_concurrent_recovery_not_clobbered_by_inflight_failover(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spath = root / "state" / "channel_health.json"
+            t0 = 1_800_000_000.0
+            # Trip local-agy into cooldown first
+            channel_failover.mark_slot_failed("gemini", "local-agy", "401 login", state_path=spath, now=t0)
+
+            def fake_mac_while_doctor_recovers_primary(prompt: str):
+                # Simulate cron_doctor concurrently recovering local-agy while Mac call is in-flight
+                channel_failover.mark_slot_healthy("gemini", "local-agy", state_path=spath, now=t0 + 60)
+                return True, "mac-reply", ""
+
+            res = channel_failover.invoke_gemini_with_failover(
+                "p-inflight",
+                root=root,
+                local_runner=lambda p: (False, "", "should-be-skipped"),
+                mac_runner=fake_mac_while_doctor_recovers_primary,
+                now=t0 + 50,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["slot"], "mac-main-agy")
+            # Disk state must preserve local-agy as healthy (not clobbered back to open!)
+            disk = json.loads(spath.read_text(encoding="utf-8"))
+            self.assertEqual(disk["channels"]["gemini"]["local-agy"]["status"], "healthy")
+            self.assertEqual(disk["channels"]["gemini"]["mac-main-agy"]["status"], "healthy")
+
     def test_cron_doctor_reports_failover_mac_active_and_mirror_coach_includes_automation_radar(self) -> None:
         import subprocess
         from unittest.mock import patch
