@@ -15,6 +15,8 @@ from claude_bridge import HOME, SSH, hub, serve
 
 EVENT = 'internal.gemini.plan'
 RULE = 'Gemini 规划执行'
+ARBITER_EVENT = 'internal.gemini.arbiter'
+ARBITER_RULE = 'Gemini 仲裁执行 · Mac'
 DIRECTORY = 'gemini-exchange'
 BRIDGE_TIMEOUT = 900
 RECEIPT_BYTES = 285_000  # Reserve space for the ticket's task ID below the 300 KB transport limit.
@@ -213,6 +215,100 @@ def run_gemini(prompt, wait):
     return parse_response(data)
 
 
+def _load_local_agy_model():
+    cfg_p = Path.home() / '.agent-autoloop' / 'collab-config.json'
+    if cfg_p.is_file():
+        try:
+            d = json.loads(cfg_p.read_text(encoding='utf-8'))
+            m = str(((d.get('providers') or {}).get('agy_gemini') or {}).get('model') or '').strip()
+            if m:
+                return m
+        except (OSError, ValueError):
+            pass
+    return ''
+
+
+def run_gemini_raw(prompt, wait):
+    """Run read-only sandboxed Gemini on Mac and return raw text response (for arbiter / advisor / coach)."""
+    import shutil
+    agy_bin = shutil.which('agy') or str(Path.home() / '.local/bin/agy')
+    settings = json.dumps({'useG1Credits': False, 'permissions': {'deny': DENY}})
+    cmd = [
+        agy_bin, '--settings', settings, '--sandbox',
+        '--disable-slash-commands', '-p', prompt, '--output-format', 'json',
+        '--print-timeout', f'{wait}s',
+    ]
+    model = _load_local_agy_model()
+    if model:
+        cmd.extend(['--model', model])
+    with tempfile.TemporaryDirectory(prefix='autoloop-gemini-raw-') as directory:
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=directory, capture_output=True, text=True,
+                encoding='utf-8', errors='replace', timeout=wait + 10,
+            )
+        except subprocess.TimeoutExpired:
+            return {'failure': 'timeout', 'elapsed': wait}
+        except OSError:
+            return {'failure': 'worker'}
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        data = {}
+    if result.returncode or data.get('status') != 'SUCCESS':
+        message = (result.stderr or '') + ' ' + str(data.get('error', ''))
+        if re.search(r'429|resource.exhausted|quota|rate.limit', message, re.I):
+            return {'failure': 'quota', 'error': message.strip()[:200]}
+        if re.search(r'authenticat|unauthoriz|not logged|401|login|eligib', message, re.I):
+            return {'failure': 'login', 'error': message.strip()[:200]}
+        return {'failure': 'worker', 'error': message.strip()[:200]}
+    text = str(data.get('response') or '').strip()
+    if not text:
+        return {'failure': 'worker', 'error': 'empty_response'}
+    return {'status': 'ok', 'response': text, 'conversation': data.get('conversation_id')}
+
+
+def ask_via_mac(prompt, *, timeout=120, root=None):
+    """Hub-side synchronous raw Gemini call routed to `mac-main` via `internal.gemini.arbiter`."""
+    import shutil
+    ticket = uuid.uuid4().hex
+    base_dir = Path(root) if root is not None else HOME
+    exchange = base_dir / 'tasks' / DIRECTORY / ticket
+    exchange.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    exchange.mkdir(mode=0o700)
+    wait_s = max(45, min(600, int(timeout)))
+    request = {'task': 'raw-ask', 'mode': 'raw', 'prompt': prompt, 'expires': time.time() + wait_s}
+    (exchange / 'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
+    try:
+        response = hub('', {
+            'id': ticket,
+            'type': ARBITER_EVENT,
+            'subject': ticket,
+            'summary': 'Mac Gemini 协同调用',
+        })
+        if ARBITER_RULE not in response.get('routed', []) or ARBITER_RULE in response.get('paused', []):
+            return False, '', 'mac_arbiter_rule_unrouted'
+        event = int(response['event'])
+        deadline = time.monotonic() + wait_s
+        result_p = exchange / 'result.json'
+        while time.monotonic() < deadline:
+            if result_p.is_file():
+                data = json.loads(result_p.read_text(encoding='utf-8'))
+                if data.get('status') == 'ok' and str(data.get('response') or '').strip():
+                    return True, str(data['response']).strip(), ''
+                return False, '', str(data.get('failure') or data.get('error') or 'mac_gemini_failed')
+            runs = hub('/' + str(event))['runs']
+            if runs and runs[-1].get('finishedAt') is not None and not result_p.is_file():
+                break
+            time.sleep(2)
+        return False, '', 'mac_gemini_timeout'
+    except (OSError, URLError, ValueError, KeyError) as exc:
+        return False, '', f'mac_bridge_error:{type(exc).__name__}'
+    finally:
+        shutil.rmtree(exchange, ignore_errors=True)
+
+
 def exchange_call(action, ticket, payload=None):
     # Use double-quoted $HOME so remote POSIX shell expands the remote user's home directory
     command = f'python3 "$HOME/.agent-autoloop/bin/gemini_bridge.py" {shlex.quote(action)} {shlex.quote(ticket)}'
@@ -224,18 +320,20 @@ def mac_main():
     context = json.loads(Path(os.environ['AGENT_AUTOLOOP_CONTEXT']).read_text(encoding='utf-8'))
     event, = context['events']
     ticket = event['subject']
-    if (event['source'] != 'local' or event['type'] != EVENT or event['id'] != ticket
+    if (event['source'] != 'local' or event['type'] not in (EVENT, ARBITER_EVENT) or event['id'] != ticket
             or not re.fullmatch(r'[a-f0-9]{32}', ticket)):
-        raise ValueError('Invalid Gemini planning event')
+        raise ValueError('Invalid Gemini bridge event')
     request = json.loads(exchange_call('take', ticket))
-    wait = min(840, int(request['expires'] - time.time()) - 25)
+    wait = min(840, int(request['expires'] - time.time()) - 15)
     if wait < 15 or len(request['prompt'].encode()) > 90000:
         result = {'failure': 'worker'}
+    elif request.get('mode') == 'raw':
+        result = run_gemini_raw(request['prompt'], wait)
     else:
         result = run_gemini(request['prompt'], wait)
-    result['task'] = request['task']
+    result['task'] = request.get('task', 'raw-ask')
     exchange_call('put', ticket, json.dumps(result, ensure_ascii=False).encode())
-    print('Gemini 规划结果已回传中台。')
+    print('Gemini 结果已回传中台。')
 
 
 if __name__ == '__main__':

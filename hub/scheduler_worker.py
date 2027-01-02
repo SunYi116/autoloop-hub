@@ -709,31 +709,11 @@ def _default_escalation_plan(task_id: str) -> tuple[str, dict[str, dict[str, str
 
 
 def _invoke_gemini_escalation_advisor(prompt: str) -> str:
-    """Invoke Gemini (`agy-ask --review`) via stdin to produce concrete A/B/C actions and rationale."""
-    import shutil
+    """Invoke Gemini via half-open auto-failover router (5060 local agy-ask <-> Mac mac-main)."""
+    import channel_failover  # noqa: E402
 
-    bin_path = shutil.which("agy-ask") or str(Path.home() / ".local" / "bin" / "agy-ask")
-    if not Path(bin_path).exists() and not shutil.which("agy-ask"):
-        return ""
-    if os.name == "nt" and Path(bin_path).suffix.lower() not in {".exe", ".cmd", ".bat", ".com"}:
-        cmd = [sys.executable, bin_path, "--review"]
-    else:
-        cmd = [bin_path, "--review"]
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-            check=False,
-            **hub_config.subprocess_kwargs(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    res = channel_failover.invoke_gemini_with_failover(prompt, root=ROOT, timeout=120)
+    return str(res.get("output") or "").strip() if res.get("ok") else ""
 
 
 def _collect_blocked_work_evidence(root: Path | None, task_id: str) -> dict:
