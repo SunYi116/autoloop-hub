@@ -133,6 +133,9 @@ class TestAuditBatch1SecurityAndRedlines(unittest.TestCase):
         self.assertNotIn(fake_bearer_val, cleaned_b)
         self.assertNotIn(fake_aiza, cleaned_b)
         self.assertNotIn(fake_sk, cleaned_b)
+        # Already-redacted Authorization: Bearer <redacted> must NOT trigger sensitive_pattern false positive
+        self.assertFalse(any(rx.search("Authorization: Bearer <redacted>") for rx in brain_index.SECRET_PATTERNS))
+        self.assertFalse(any(rx.search("Bearer <redacted>") for rx in brain_index.SECRET_PATTERNS))
 
         sec_rx = dict(sanitize_check.PATTERNS)["Secret/Token/Webhook"]
         self.assertIsNotNone(sec_rx.search(fake_sk))

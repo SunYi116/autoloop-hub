@@ -124,13 +124,24 @@ def resolve_doc(name: str, *, allow_create: bool = False) -> Path:
     return path
 
 
+def _safe_print(*args, file=None) -> None:
+    stream = sys.stdout if file is None else file
+    msg = " ".join(str(a) for a in args)
+    try:
+        print(msg, file=stream)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "ascii"
+        safe = msg.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=stream)
+
+
 def run_publish(sync_rules: bool = False) -> int:
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     r = subprocess.run([sys.executable, str(PUBLISH)], text=True, encoding="utf-8", errors="replace", capture_output=True, env=env)
     if r.returncode != 0:
-        print("PUBLISH_FAILED:", r.stdout, r.stderr, file=sys.stderr)
+        _safe_print("PUBLISH_FAILED:", r.stdout, r.stderr, file=sys.stderr)
         return r.returncode
-    print("PUBLISHED_SHARED_MEMORY:", (r.stdout or "OK").strip())
+    _safe_print("PUBLISHED_SHARED_MEMORY:", (r.stdout or "OK").strip())
     if sync_rules and SYNC_RULES.exists():
         subprocess.run([sys.executable, str(SYNC_RULES)], check=False)
     return 0
@@ -139,7 +150,7 @@ def run_publish(sync_rules: bool = False) -> int:
 def cmd_list(doc_name: str) -> int:
     path = resolve_doc(doc_name)
     for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        print(f"{idx:2d}: {line}")
+        _safe_print(f"{idx:2d}: {line}")
     return 0
 
 
@@ -159,9 +170,9 @@ def _publish_or_rollback(path: Path, prev_text: str | None, sync_rules: bool) ->
                     path.unlink()
             else:
                 _atomic_write_text(path, prev_text)
-            print(f"ROLLED_BACK {path.name} after publish failure (rc={rc})", file=sys.stderr)
+            _safe_print(f"ROLLED_BACK {path.name} after publish failure (rc={rc})", file=sys.stderr)
         except OSError as exc:
-            print(f"ROLLBACK_FAILED {path.name}: {exc}", file=sys.stderr)
+            _safe_print(f"ROLLBACK_FAILED {path.name}: {exc}", file=sys.stderr)
     return rc
 
 
@@ -172,7 +183,7 @@ def append_dedup(path: Path, entry: str, max_lines: int | None = None) -> bool:
     check_no_secrets(entry)
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     if entry in text:
-        print(f"ALREADY_EXISTS in {path.name}: {entry}")
+        _safe_print(f"ALREADY_EXISTS in {path.name}: {entry}")
         return False
     date_tag = dt.datetime.now(TZ).strftime("%Y-%m-%d")
     bullet = f"- [{date_tag}] {entry}"
@@ -185,8 +196,8 @@ def append_dedup(path: Path, entry: str, max_lines: int | None = None) -> bool:
     _atomic_write_text(path, new_text)
     lines = [ln for ln in new_text.splitlines() if ln.strip()]
     if max_lines and len(lines) > max_lines:
-        print(f"WARNING: {path.name} 当前共 {len(lines)} 行（建议 ≤{max_lines} 行，可用 update/delete 精简）")
-    print(f"ADDED to {path.name}: {bullet}")
+        _safe_print(f"WARNING: {path.name} 当前共 {len(lines)} 行（建议 ≤{max_lines} 行，可用 update/delete 精简）")
+    _safe_print(f"ADDED to {path.name}: {bullet}")
     return True
 
 
@@ -218,7 +229,7 @@ def cmd_update(doc_name: str, selector: str, new_text: str, sync_rules: bool) ->
         date_tag = dt.datetime.now(TZ).strftime("%Y-%m-%d")
         lines[idx] = cleaned if cleaned.startswith(("-", "#")) else f"- [{date_tag}] {cleaned}"
         _atomic_write_text(path, "\n".join(lines) + "\n")
-        print(f"UPDATED {path.name} L{idx + 1}:\n  OLD: {old_line}\n  NEW: {lines[idx]}")
+        _safe_print(f"UPDATED {path.name} L{idx + 1}:\n  OLD: {old_line}\n  NEW: {lines[idx]}")
         return _publish_or_rollback(path, prev_text, sync_rules=sync_rules)
 
 
@@ -230,7 +241,7 @@ def cmd_delete(doc_name: str, selector: str, sync_rules: bool) -> int:
         idx = find_target_index(lines, selector)
         removed = lines.pop(idx)
         _atomic_write_text(path, ("\n".join(lines) + "\n") if lines else "")
-        print(f"DELETED {path.name} L{idx + 1}: {removed}")
+        _safe_print(f"DELETED {path.name} L{idx + 1}: {removed}")
         return _publish_or_rollback(path, prev_text, sync_rules=sync_rules)
 
 

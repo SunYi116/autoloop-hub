@@ -818,7 +818,7 @@ def run_watchdog(*, now: float | None = None, state_file: Path = STATE_FILE, ale
                     continue
                 try:
                     st = fpath.stat()
-                    if st.st_mtime <= deploy_mtime:
+                    if fname not in deploy_offsets and st.st_mtime <= deploy_mtime:
                         continue
                     start_off = deploy_offsets.get(fname, 0)
                     if start_off > st.st_size:

@@ -364,7 +364,7 @@ def select_slot(
 
 
 def record_outcome(slot_id: str, ok: bool, *, reason: str = "", resets_at: float | None = None, is_quota: bool = False) -> dict:
-    with _LOCK, hub_config.file_lock(STATE_LOCK, blocking=True):
+    with _LOCK, hub_config.file_lock(STATE_PATH.with_suffix(".lock"), blocking=True):
         policy = _load_policy()
         state = _load_state()
         slots = {s["id"]: s for s in policy.get("slots", [])}
@@ -398,7 +398,7 @@ def record_outcome(slot_id: str, ok: bool, *, reason: str = "", resets_at: float
 
 def mutate_topology(body: dict) -> dict:
     action = body.get("action")
-    with _LOCK, hub_config.file_lock(STATE_LOCK, blocking=True):
+    with _LOCK, hub_config.file_lock(STATE_PATH.with_suffix(".lock"), blocking=True):
         policy = _load_policy()
         state = _load_state()
         slot_ids = {s["id"] for s in policy.get("slots", [])}
