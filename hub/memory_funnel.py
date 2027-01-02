@@ -229,34 +229,48 @@ def run_weekly_neat_freak_funnel(
     min_candidates: int = 1,
     executor=None,
 ) -> dict:
-    """Execute Stage-2 weekly `neat-freak` editing via Gemini/Codex and save confirmation proposal."""
+    """Execute Stage-2 weekly `neat-freak` editing over BOTH memory candidates AND Skill evolution signals."""
     import harvest_collector  # noqa: E402
     import self_profile  # noqa: E402
+    import skill_registry  # noqa: E402
 
     root = Path(root)
     batch = build_neat_distill_batch(root, min_candidates=min_candidates)
-    if not batch.get("ready"):
-        return {"ok": True, "status": "noop", "count": int(batch.get("count") or 0)}
+    skill_batch = skill_registry.build_skill_evolution_batch(root, min_signals=min_candidates)
+    if not batch.get("ready") and not skill_batch.get("ready"):
+        return {"ok": True, "status": "noop", "count": int(batch.get("count") or 0), "skill_signals": int(skill_batch.get("signal_count") or 0)}
+
+    combined_prompts: list[str] = []
+    if batch.get("ready"):
+        combined_prompts.append(batch["prompt"])
+    if skill_batch.get("ready"):
+        combined_prompts.append(skill_batch["prompt"])
+    full_prompt = "\n\n---\n\n".join(combined_prompts)
 
     if executor is not None:
-        raw_out = str(executor(batch["prompt"]) or "").strip()
+        raw_out = str(executor(full_prompt) or "").strip()
     else:
-        raw_out = self_profile._invoke_coach_model("gemini", batch["prompt"])
+        raw_out = self_profile._invoke_coach_model("gemini", full_prompt)
     clean_out = harvest_collector.sanitize_private_text(raw_out).strip()[:3200]
+    digest = hashlib.sha256(
+        f"{batch.get('batch_digest', '')}|{skill_batch.get('batch_digest', '')}".encode("utf-8")
+    ).hexdigest()[:12]
     if not clean_out:
-        return {"ok": False, "status": "empty_model_output", "count": batch["count"], "batch_digest": batch["batch_digest"]}
+        return {"ok": False, "status": "empty_model_output", "count": batch["count"], "skill_signals": skill_batch["signal_count"], "batch_digest": digest}
 
     prop_path = root / "state" / "latest_memory_funnel_proposal.md"
     header = (
-        f"# Weekly Neat-Freak Memory Proposal (`{batch['batch_digest']}`)\n"
-        f"- Candidates: `{batch['count']}` | Files: `{', '.join(c['file'] for c in batch['candidates'][:10])}`\n\n"
+        f"# Weekly Neat-Freak Memory & Skill Evolution Proposal (`{digest}`)\n"
+        f"- Memory Candidates: `{batch['count']}` | Skill Evolution Signals: `{skill_batch['signal_count']}` | Oversized Skills: `{skill_batch['oversized_count']}`\n\n"
     )
     harvest_collector.write_private_text(prop_path, header + clean_out + "\n")
     return {
         "ok": True,
         "status": "proposed",
         "count": batch["count"],
-        "batch_digest": batch["batch_digest"],
+        "skill_signals": skill_batch["signal_count"],
+        "oversized_skills": skill_batch["oversized_count"],
+        "batch_digest": digest,
         "proposal_path": str(prop_path),
         "proposal_md": clean_out,
     }

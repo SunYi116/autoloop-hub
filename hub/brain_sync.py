@@ -28,6 +28,8 @@ REQUIRED_GITIGNORE_LINES = (
     "# Auto-generated locally by hub/brain_index.py (never commit to avoid multi-machine conflicts)",
     "index.md",
     "brain/index.md",
+    "skills-manifest.json",
+    "brain/skills-manifest.json",
     "# Binary deliverables, secrets, and raw attachments stay in SyncBox / local storage only",
     "*.pptx",
     "*.docx",
@@ -55,7 +57,10 @@ ALLOWED_SYNC_DIRS = (
     "brain/inbox-candidates/",
     "brain/self/",
     "brain/archive/",
+    "brain/skills/",
+    "brain/skill-evolution/",
     "skills/",
+    "skill-evolution/",
     "lessons/",
     "preferences/",
     "portfolio/",
@@ -64,6 +69,7 @@ ALLOWED_SYNC_DIRS = (
     "archive/",
 )
 ALLOWED_SYNC_EXTS = frozenset({".md", ".txt", ".json", ".yaml", ".yml"})
+SKILL_EXTRA_EXTS = frozenset({".py", ".sh"})
 
 
 def is_allowed_sync_relpath(rel_path: str) -> bool:
@@ -72,13 +78,16 @@ def is_allowed_sync_relpath(rel_path: str) -> bool:
     while norm.startswith("./"):
         norm = norm[2:]
     norm = norm.lstrip("/")
-    if not norm or norm in ("index.md", "brain/index.md") or norm.endswith("/index.md"):
+    if not norm or norm in ("index.md", "brain/index.md", "skills-manifest.json", "brain/skills-manifest.json") or norm.endswith("/index.md"):
         return False
     if norm == ".gitignore":
         return True
     if not any(norm.startswith(pref) for pref in ALLOWED_SYNC_DIRS):
         return False
-    return Path(norm).suffix.lower() in ALLOWED_SYNC_EXTS
+    ext = Path(norm).suffix.lower()
+    if norm.startswith(("skills/", "brain/skills/")):
+        return ext in ALLOWED_SYNC_EXTS or ext in SKILL_EXTRA_EXTS
+    return ext in ALLOWED_SYNC_EXTS
 
 
 def ensure_vault_gitignore(vault_dir: Path) -> bool:

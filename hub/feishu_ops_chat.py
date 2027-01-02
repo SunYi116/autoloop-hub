@@ -38,10 +38,11 @@ import memory_funnel  # noqa: E402
 import ops_inbox  # noqa: E402
 import scheduler_worker  # noqa: E402
 import self_profile  # noqa: E402
+import skill_registry  # noqa: E402
 import tasks  # noqa: E402
 
 ROOT = hub_config.ROOT
-ALLOWED_CHAT_ACTIONS = frozenset({"intake_todo", "enqueue_routine", "capture_preference", "update_self_note", "batch_reply"})
+ALLOWED_CHAT_ACTIONS = frozenset({"intake_todo", "enqueue_routine", "capture_preference", "update_self_note", "evolve_skill", "batch_reply"})
 TEXT_PREVIEW_EXTS = frozenset({".md", ".txt", ".json", ".csv", ".tsv", ".py", ".yaml", ".yml", ".log"})
 _BATCH_ALL_RE = re.compile(r"^\s*(?:全按推荐|全部推荐|全选推荐|all\s+recommended|ok\s+all)\s*$", re.I)
 _BATCH_ITEM_RE = re.compile(r"(\d+)\s*[:：\-]?\s*([ABCabc]|跳过|skip)", re.I)
@@ -292,6 +293,7 @@ def _deepseek_chat_turn(
         '{"action": "intake_todo", "title": "...", "repo": "owner/repo", "routine": false, "details": "..."}, '
         '{"action": "enqueue_routine", "title": "...", "goal": "...", "domain": "group-meeting|academic-ppt|exam-study|coursework-doc|general", "delivery_target": "feishu|notion|local", "use_recent_attachments": true}, '
         '{"action": "capture_preference", "domain": "...", "feedback": "主人原话偏好"}, '
+        '{"action": "evolve_skill", "skill": "academic-ppt|group-meeting-report|unslop|...", "signal_type": "taste_upgrade|requirement_change|correction|deprecation", "feedback": "主人提到的品味升级/需求变化/技能修正"}, '
         '{"action": "update_self_note", "target": "auto|now|career|resources|preferences", "text": "随口提到的新现状/设备资源/实习规划/偏好（不改核心 identity）"} '
         "]}\n"
         "若只是纯聊进度/提问/澄清，actions 留空数组 []。\n\n"
@@ -299,6 +301,9 @@ def _deepseek_chat_turn(
         f"近期上传附件：{json.dumps(session.get('attachments') or [], ensure_ascii=False)[:1500]}\n"
         f"当前待批复聚合卡：{json.dumps(batch_card or {}, ensure_ascii=False)[:1500]}"
     )
+    matched_skills = skill_registry.select_skills_for_task(user_text, limit=2, max_total_chars=2400)
+    if matched_skills:
+        sys_prompt += skill_registry.format_skills_prompt_block(matched_skills)
     messages = [{"role": "system", "content": sys_prompt}]
     for t in (session.get("turns") or [])[-10:]:
         role = "assistant" if t.get("role") == "assistant" else "user"
@@ -489,6 +494,19 @@ def handle_inbound_event(
                     source="feishu-chat",
                 )
                 executed.append({"action": "capture_preference", "digest": c["digest"], "self_file": live_res.get("file", "")})
+        elif aname == "evolve_skill":
+            sk_name = str(act.get("skill") or "general").strip()
+            fb = harvest_collector.sanitize_private_text(str(act.get("feedback") or "")).strip()
+            if fb:
+                sig = skill_registry.capture_skill_signal(
+                    root / "brain",
+                    sk_name,
+                    fb,
+                    signal_type=str(act.get("signal_type") or "taste_upgrade"),
+                    domain=str(act.get("domain") or "general"),
+                    source_context="feishu-chat",
+                )
+                executed.append({"action": "evolve_skill", "skill": sig["skill"], "file": sig["file"]})
         elif aname == "update_self_note":
             note_text = str(act.get("text") or act.get("note") or "").strip()
             raw_target = str(act.get("target") or "auto").strip().lower()
