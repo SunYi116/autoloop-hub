@@ -22,25 +22,35 @@ SECRET_PATTERNS = (
     re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"),
     re.compile(r"(?:/Users/[A-Za-z0-9._-]+(?:/|\b)|/home/[A-Za-z0-9._-]+(?:/|\b)|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?:\\|\b))"),
     re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:(?:ant|proj)-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9_-]+|cli_[a-f0-9]{16})"),
-    re.compile(r"(?i)Authorization\s*:\s*Bearer\s+(?!<redacted>)\S+"),
-    re.compile(r"(?i)\bBearer\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)Authorization\s*:\s*Bearer\s+(?!(?:<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?))\S+"),
+    re.compile(r"(?i)\bBearer\s+(?!(?:<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?))[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(
-        r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|webhook[_-]?secret)[\"']?\s*[:=]\s*[\"']?(?!<redacted>)[^\s\"',;{}]+"
+        r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|webhook[_-]?secret)[\"']?\s*[:=]\s*[\"']?(?!(?:<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?))[^\s\"',;{}]+"
+    ),
+    re.compile(
+        r"(?:密码|口令)\s*[:：]\s*(?!(?:<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?))\S+"
     ),
     re.compile(
         r"https?://[^\s\"']*(?:hooks\.slack\.com|discord(?:app)?\.com/api/webhooks|webhook[^\s\"']*(?:token|key|secret)=)[^\s\"']*",
         re.I,
     ),
+    re.compile(r"\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b"),
+    re.compile(r"\b(?:62\d{14,17}|4\d{15}|5[1-5]\d{14})\b"),
+    re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
 )
 
 _KV_SECRET_SUB_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|webhook[_-]?secret)([\"']?\s*[:=]\s*[\"']?)(?!<redacted>)[^\s\"',;{}]+"
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|webhook[_-]?secret)([\"']?\s*[:=]\s*[\"']?)(?!(?:<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?))[^\s\"',;{}]+"
+)
+_CN_SECRET_SUB_RE = re.compile(
+    r"(密码|口令)(\s*[:：]\s*)(?!(?:<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?))\S+"
 )
 
 
 def sanitize_brain_text(text: str) -> str:
     out = str(text or "")
     out = _KV_SECRET_SUB_RE.sub(r"\1\2<redacted>", out)
+    out = _CN_SECRET_SUB_RE.sub(r"\1\2<redacted>", out)
     for rx in SECRET_PATTERNS:
         out = rx.sub("<redacted>", out)
     return out

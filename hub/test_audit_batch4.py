@@ -140,6 +140,31 @@ class TestAuditBatch4MemoryBrainAndCLI(unittest.TestCase):
         self.assertNotIn("scp", " ".join(seen_cmds[0]))
         self.assertIn(big_prompt, seen_inputs[0])
 
+    def test_brain_index_redacts_pii_and_exempts_env_placeholders(self) -> None:
+        import brain_index
+
+        fake_id = "110101" + "19900101" + "1234"
+        fake_bank = "622202" + "1234567890" + "123"
+        fake_phone = "138" + "0013" + "8000"
+        raw = f"id={fake_id} card={fake_bank} tel={fake_phone} 密码：Abc12345 ts=1798884423 ms=1798884423000"
+        clean = brain_index.sanitize_brain_text(raw)
+        self.assertNotIn(fake_id, clean)
+        self.assertNotIn(fake_bank, clean)
+        self.assertNotIn(fake_phone, clean)
+        self.assertNotIn("Abc12345", clean)
+        self.assertIn("密码：<redacted>", clean)
+        self.assertIn("ts=1798884423", clean)
+        self.assertIn("ms=1798884423000", clean)
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            (bdir / "skill.md").write_text(
+                'curl -H "Authorization: Bearer $MN_CLI_TOKEN" -H "X-Key: api_key=${MY_KEY}" https://example.com\n',
+                encoding="utf-8",
+            )
+            res = brain_index.rebuild_brain_index(bdir)
+            self.assertTrue(res["ok"], f"Shell env placeholders should not trigger sensitive_pattern: {res}")
+
 
 if __name__ == "__main__":
     unittest.main()
