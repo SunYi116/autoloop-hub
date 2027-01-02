@@ -1,4 +1,5 @@
 """CPU-only tests for the GPU experiment lane (ledger lane rules and gpu_worker). Cross-platform."""
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import sys
@@ -22,6 +23,8 @@ class LaneTests(unittest.TestCase):
         self.patches = [patch.object(tasks, 'ROOT', root / 'tasks'),
                         patch.object(gpu_worker, 'LOCK', root / 'locks/gpu.lock'),
                         patch.object(gpu_worker, 'EXPERIMENTS', root / 'experiments'),
+                        patch.object(gpu_worker, 'HOSTS', root / 'experiments/hosts.json'),
+                        patch.object(gpu_worker, 'yield_gpu_services', lambda *_a, **_kw: nullcontext([])),
                         patch.object(gpu_worker, 'POLL_S', 0.05),
                         patch.object(tasks, 'REPOSITORIES', (tasks.DEFAULT_REPO, OTHER_REPO))]
         for p in self.patches:
@@ -261,6 +264,67 @@ class RunnerConfigTests(unittest.TestCase):
             imp_cmd = ' '.join(calls[-1])
             self.assertIn('PYTHONPATH=/srv/onnx:/srv/vendor:/srv/exp/eval_pkgs:$PYTHONPATH', imp_cmd)
             self.assertIn('LD_LIBRARY_PATH=/srv/cuda/lib:$LD_LIBRARY_PATH', imp_cmd)
+
+    def test_preflight_blocks_low_ram(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hp = Path(tmp) / 'hosts.json'
+            hp.write_text(json.dumps({'gpus': {'5060': {'ssh': ['ssh-gpu']}}}), encoding='utf-8')
+            def fake_run(cmd, **_kw):
+                joined = ' '.join(str(c) for c in cmd)
+                if 'df -BG' in joined:
+                    return type('R', (), {'returncode': 0, 'stdout': 'Avail\n50G\n', 'stderr': ''})()
+                if 'MemAvailable' in joined:
+                    # 1.0 GiB available (< 2.0 GiB default)
+                    return type('R', (), {'returncode': 0, 'stdout': '1048576\n', 'stderr': ''})()
+                return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+            with patch.object(gpu_worker.subprocess, 'run', side_effect=fake_run):
+                err = gpu_worker.run_preflight({'min_disk_gb': 15, 'min_ram_gb': 2.0}, hosts_path=hp)
+            self.assertIn('low available RAM', err or '')
+
+    def test_yield_gpu_services_pauses_only_active_and_restores_on_error(self):
+        calls = []
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if 'is-active' in cmd:
+                svc = cmd[-1]
+                rc = 0 if svc == 'autoloop-chrome-hub.service' else 3
+                return type('R', (), {'returncode': rc, 'stdout': '', 'stderr': ''})()
+            return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+        with patch.object(gpu_worker.sys, 'platform', 'linux'), \
+             patch.object(gpu_worker.shutil, 'which', return_value='/usr/bin/systemctl'), \
+             patch.object(gpu_worker.subprocess, 'run', side_effect=fake_run):
+            with self.assertRaises(RuntimeError):
+                with gpu_worker.yield_gpu_services([
+                    'autoloop-browser-mcp.service',
+                    'autoloop-chrome-hub.service',
+                    '--bad-flag.service',
+                ]) as paused:
+                    self.assertEqual(paused, ['autoloop-chrome-hub.service'])
+                    raise RuntimeError('boom')
+
+        stops = [c[-1] for c in calls if 'stop' in c]
+        starts = [c[-1] for c in calls if 'start' in c]
+        self.assertEqual(stops, ['autoloop-chrome-hub.service'])
+        self.assertEqual(starts, ['autoloop-chrome-hub.service'])
+        self.assertFalse(any('--bad-flag.service' in c for c in calls))
+
+    def test_yield_gpu_services_logs_warning_when_restore_fails(self):
+        logs = []
+        def fake_run(cmd, **_kw):
+            if 'start' in cmd:
+                return type('R', (), {'returncode': 1, 'stdout': '', 'stderr': 'failed'})()
+            return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+        with patch.object(gpu_worker.sys, 'platform', 'linux'), \
+             patch.object(gpu_worker.shutil, 'which', return_value='/usr/bin/systemctl'), \
+             patch.object(gpu_worker.subprocess, 'run', side_effect=fake_run), \
+             patch.object(gpu_worker, 'log', side_effect=logs.append):
+            with gpu_worker.yield_gpu_services(['autoloop-chrome-hub.service']) as paused:
+                self.assertEqual(paused, ['autoloop-chrome-hub.service'])
+
+        self.assertTrue(any('WARNING: failed to restore' in m for m in logs))
+        self.assertFalse(any('restored paused services' in m and 'WARNING' not in m for m in logs))
 
 
 if __name__ == '__main__':

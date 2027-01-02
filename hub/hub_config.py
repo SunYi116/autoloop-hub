@@ -198,6 +198,31 @@ def repo_sync_config() -> dict:
     return cfg
 
 
+def housekeeper_config() -> dict:
+    """Configuration for cross-machine storage/log housekeeping & GPU browser yield (`hub/housekeeper.py`)."""
+    raw = load_hub_config().get("housekeeper")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    cfg.setdefault("enabled", True)
+    cfg.setdefault("syncbox_dir", str(Path.home() / "SyncBox"))
+    cfg.setdefault("syncbox_downloads_ttl_days", 14)
+    cfg.setdefault("syncbox_downloads_max_mb", 500)
+    cfg.setdefault("incomplete_download_ttl_hours", 24)
+    cfg.setdefault("stversions_ttl_days", 7)
+    cfg.setdefault("work_dir_ttl_days", 3)
+    cfg.setdefault("orphan_dir_ttl_days", 7)
+    cfg.setdefault("keep_backups", 10)
+    cfg.setdefault("log_max_mb", 20)
+    cfg.setdefault("log_keep_mb", 2)
+    cfg.setdefault("min_disk_free_gb", 40)
+    cfg.setdefault("min_ram_avail_gb", 2.5)
+    cfg.setdefault("max_swap_used_pct", 80)
+    cfg.setdefault(
+        "gpu_yield_services",
+        ["autoloop-browser-mcp.service", "autoloop-chrome-hub.service"],
+    )
+    return cfg
+
+
 def attention_only_feishu() -> bool:
     """When True, suppress routine FYI/merge/review-suggestion Feishu notice cards; only emit attention-needed asks."""
     env_val = (os.environ.get("AUTOLOOP_ATTENTION_ONLY_FEISHU") or "").strip().lower()
