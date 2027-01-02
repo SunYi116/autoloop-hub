@@ -261,13 +261,18 @@ remember list
 | `python3 hub/tasks.py replan-brief <task-id>` | 基于上游 `major` 执行结果生成中性 Delta Brief，供双模型并行增量重规划 |
 | `python3 hub/tasks.py resume-downstream <task-id>` | Delta Re-plan 确认原计划仍成立后，把因该上游 `major` 结果暂停的下游任务一次性放回队列 |
 | `python3 hub/delivery-entry.py poll\|deliver [owner/repo]` | 同一入口服务 `hub-config.json` 里启用的任意仓库（每个仓库各配一条 poll/deliver 规则，无需复制包装脚本）；任务 PR 是否自动挂 `deliver`/`autofix` 由该仓库的 `auto_deliver_labels` 决定，PR 合入后台账自动转 `done` 并放行下游 |
-| `python3 hub/gpu_worker.py` | GPU 实验车道：每 2 分钟一轮，持有 GPU 租约（`gpu_lease`，默认 `locks/gpu.lock`）时一次只跑一个 `kind: experiment` 任务；支持启动前磁盘/依赖预检（`run_preflight()`）、按 `experiment_runners` 执行，常规批次可按策略自动验收（`should_auto_accept()`），终测进台账 `review` 等本人拍板；与规划/开发运行位互不阻塞 |
+| `python3 hub/gpu_worker.py` | GPU 实验车道：每 2 分钟一轮，持有 GPU 租约（`gpu_lease`，默认 `locks/gpu.lock`）时一次只跑一个 `kind: experiment` 任务；支持启动前磁盘/RAM/依赖预检（`run_preflight()`）、实验期间自动暂停非关键常驻服务并在 `finally` 恢复（`yield_gpu_services()`，如 5060 持久 Chrome/MCP）、按 `experiment_runners` 执行，常规批次可按策略自动验收（`should_auto_accept()`），终测进台账 `review` 等本人拍板；与规划/开发运行位互不阻塞 |
+| `python3 hub/experiment_dag.py enqueue-pipeline\|summarize ...` | 声明式实验后半圈 DAG 管线：实验自动验收后按依赖触发下游评测、执行红线门禁并推送飞书对比卡 |
 | `python3 hub/cron_watchdog.py [--dry-run]` | 零 Token 停摆看门狗与三级自愈入口：动态模型同步、Tier-1 瞬时自动重试、Tier-2 脱敏 Traceback 自愈排队、Tier-3 部署后 30 分钟自动回滚及合入后 `main` CI 回归自动排入 `git revert` 修复任务单 |
+| `python3 hub/cron_doctor.py [--skip-llm] [--auto-ff] [--emit-alert] [--json]` | 每日全链路体检探针（VM 档位、模型通道、记忆/脑库与仓漂移检查；只读防误派 `develop` 护栏与阻塞 PR Gemini 二诊由 `scheduler_worker.py` 执行） |
+| `python3 hub/housekeeper.py [--dry-run] [--emit-alerts] [--json]` | 跨平台存储/日志/内存定时清道夫（受 `housekeeper.enabled` 控制）：安全清理超时残缺下载、Syncthing `.stversions` 回收站、SyncBox 收件箱暂存二进制、已完成/过期工作目录与 `repairs/head-*` checkout、按前缀保留部署/配置备份及原地截断超大日志；剩余硬盘/RAM/Swap 越阈值按 6h 去重告警 |
+| `python3 hub/browser_session_watch.py [--cdp-url <url>]` | 只读持久登录态 Chrome 巡检与 SyncBox 下载桥（仅允许回环 CDP，禁代理/禁重定向，默认输出 JSON，永不绕过登录或验证码）：检测会话过期发人工接管提醒、轻量页面变更监控、下载文件建 `<10` 行文本索引卡并按 TTL/容量上限自动裁剪 |
+| `python3 hub/skill_registry.py list\|match\|audit\|sync` | 解耦中台 Skill 注册表与动态演化：私有脑库技能覆盖公有基线、按需匹配（空闲 `on_demand` 零常驻 Token）及定期消融除草审计 |
 | `python3 hub/ruminate_reviews.py [--days 30] [--min-count 2]` | 零 Token 离线审查退回反刍：扫描 `repairs/` 与 `tasks.db` 历史，聚合同类高频退回并输出脱敏的候选静态守卫/单测清单 |
 | `python3 hub/scheduler_worker.py [--digest] [--deterministic] [--dry-run]` | DeepSeek 驱动值班主管（默认走 DeepSeek、Codex 只读兜底，零耗 Gemini）：生成 `ops-state.json`，经 Python 硬护栏执行 5 个白名单动作（建单/调优/安全重试/中文简报/升级拍板），支持模糊需求 4 行反问对齐、`lint-backlog.md` 复现 ≥2 次自动升格守卫任务及聚合批量批复卡（`全按推荐` / `1A 2B 3跳过`），科研仓自动降级为 `plan` 草案；`--digest` 或存在待批复项时自动汇总镜像教练建议与周度记忆精编提案并去重推送至国内飞书私聊 |
 | `python3 hub/reflect_worker.py` / `python3 hub/brain_index.py [--check]` | 合入后自动反思与闭环检索（写 `<50` 行脱敏教训卡片 + 追加 `lint-backlog.md` + 重建 `brain/index.md` 纯 `[[wikilink]]` 索引；`worker.py` / `plan_worker.py` 开工前按仓库作用域检索 `brain/lessons/`，硬隔离个人目录） |
 | `python3 hub/ops_inbox.py add\|routine ...` | 统一多端收件箱入口（AGY / Codex / 飞书 / `todos.md` 通用）：写入带 `[owner/repo]` 或 `[routine]` 的待办，或直接入队 `kind='routine'` 非代码日常任务（自动按 `.pptx`/`.docx`/`.pdf`/MN5 推理 `mac-desktop` vs `linux-text` 能力标签） |
-| `python3 hub/routine_worker.py [--capability ...]` | 非代码日常车道执行器（`locks/routine.lock`，独立于 GitHub PR 与 KVM VM，受 `hub-config.json` 中 `routine.enabled` 开关控制）：按节点能力标签领取 `kind='routine'`，按需加载 `brain/preferences/` 与作品索引并输出统一 4 行收口交付卡 |
+| `python3 hub/routine_worker.py [--capability ...]` | 非代码日常车道执行器（`tasks/locks/routine.lock`，独立于 GitHub PR 与 KVM VM，受 `hub-config.json` 中 `routine.enabled` 开关控制）：按节点能力标签领取 `kind='routine'`，按需加载 `brain/preferences/`、`skill_registry` 与作品索引，经 `routine_verifier.py` 独立机械/视觉验收自修闭环后输出统一 4 行收口交付卡 |
 | `python3 hub/feishu_ops_chat.py [--once-json ...]` | 飞书双向多轮对话与传文件 Agent（监听 `im.message.receive_v1`，`feishu_chat.enabled=true` 且**必须配置 `owner_open_ids` 白名单**，空名单 fail-closed 拒收）：支持滑动多轮记忆、`text`/`post`/`file`/`image` 附件受控落盘与大小/磁盘前置校验、`message_id` 幂等去重及批量批复 |
 | `python3 hub/brain_sync.py [--no-push] [--force]` / `python3 hub/memory_funnel.py [run-weekly]` | 温层私有 Git 脑库零冲突同步（默认 `brain_sync.enabled=false` 关闭；白名单暂存纯文本笔记与技能，强制忽略 `brain/index.md`/二进制/凭据，校验 `add`/`commit`/`push` 返回码）+ 两级 `neat-freak` 个人记忆漏斗（`run-weekly` 调 Gemini/Codex 生成周度精编提案写入 `latest_memory_funnel_proposal.md` 并汇入聚合卡） |
 | `python3 hub/repo_sync.py [--force] [--dry-run] [--json]` | 全账号 GitHub 仓库自动发现与统一纳管（默认 `repo_sync.enabled=false` 关闭）：通过 `gh repo list` 自动把新仓库按安全默认边界（`proposal_only` + `auto_deliver_labels=false`）写入 `hub-config.json`（绝不覆盖已有仓库自定义配置），并输出统一台账 `state/repos-inventory.json` 供值班主管全景纳管 |
@@ -308,19 +313,20 @@ autoloop-hub/
 │   └── shared-memory-windows.ps1
 ├── hub/                         # 进阶：全平台中台自动化脚本（Windows / macOS / Linux）
 │   ├── hub_config.py            # 统一读取 hub-config.json + 跨平台文件锁与路径解析
-│   ├── tasks.py / worker.py / plan_worker.py / scheduler_worker.py / lane_policy.py
-│   ├── ops_inbox.py / routine_worker.py / feishu_ops_chat.py / brain_sync.py / memory_funnel.py
-│   ├── harvest_collector.py / self_profile.py / mobile_intake.py / repo_sync.py
-│   ├── autofix.py / delivery-autofix.ts / delivery-entry.py / reviews.py
+│   ├── tasks.py / worker.py / plan_worker.py / scheduler_worker.py / lane_policy.py / step_graph.py
+│   ├── ops_inbox.py / routine_worker.py / routine_verifier.py / feishu_ops_chat.py / skill_registry.py
+│   ├── brain_sync.py / memory_funnel.py / harvest_collector.py / self_profile.py / mobile_intake.py / repo_sync.py
+│   ├── autofix.py / codex_failover.py / channel_failover.py / delivery-autofix.ts / delivery-entry.py / reviews.py
 │   ├── gemini_bridge.py / gemini_arbiter.py / claude_bridge.py
-│   ├── post_merge_verify.py / reflect_worker.py / brain_index.py
-│   ├── cron_quota_resume.py / cron_neat_freak_check.py / ruminate_reviews.py
+│   ├── post_merge_verify.py / reflect_worker.py / brain_index.py / browser_session_watch.py / housekeeper.py
+│   ├── cron_quota_resume.py / cron_neat_freak_check.py / cron_doctor.py / ruminate_reviews.py
 │   ├── cron_pr_batch_claude_digest.py / cron_experiment_archive_guard.py / cron_watchdog.py
-│   ├── gpu_worker.py / ai_router.py / quotas.py / telemetry.py / monitor_data.py / receipt_triage.py
-│   └── test_tasks.py / test_cron_guards.py / test_autonomous_loop.py / test_phase2_personal_hub.py / test_phase3_v3_personal_partner.py / test_repo_sync.py / test_gpu_worker.py / test_watchdog.py / test_selfheal.py
+│   ├── gpu_worker.py / experiment_dag.py / ai_router.py / quotas.py / telemetry.py / monitor_data.py / receipt_triage.py
+│   └── test_*.py                # 全量跨平台回归单测（含 test_housekeeper / test_gpu_worker / test_phase2/3 等）
 ├── configs/                     # 脱敏配置模板（复制后按本机环境与项目填写）
 │   ├── collab-config.example.json
-│   ├── hub-config.example.json  # 个人仓库、白名单、高危审查路径、合入核实命令
+│   ├── hub-config.example.json  # 个人仓库、白名单、高危审查路径、清道夫与合入核实命令
+│   ├── browser-sites.example.json # 可选：持久登录 Chrome 会话监控与页面变更白名单模板
 │   ├── shared-rules.example.md  # 多端共享规则与先问清单模板
 │   ├── nodes.example.json       # 可选：多机同步节点清单
 │   ├── gitignore.global.example # 可选：全局 Git 忽略模板（LaTeX/Office/缓存/权重）
@@ -331,15 +337,20 @@ autoloop-hub/
 │       ├── README.md
 │       └── init_syncbox.py
 ├── docs/                        # 进阶与跨平台实战指南
+│   ├── feature-map/hub-core.md  # 冷启动核心模块 Doctor + 验收面速查
 │   ├── verification/            # 按模块拆分的 Verification Feature Map（固定 4 节验收合同）
 │   ├── agent-handoff-protocol.md # 跨端异步交接协议（GitHub Actions + agent-handoff Issue 接入指南）
 │   ├── small-project-co-dev.md  # 小项目多模型共同开发与互相审查（单机直接 ask + 可选跨机 SSH / SyncBox）
 │   ├── agent-handoff-template.md # 知识分层（单机即用/多机可选）+ 新机/新 AI 交接 Prompt 模板
 │   └── windows-bootstrap.md     # Windows 11 接入指南（含多机可选 OpenSSH/Node 24/Tailscale 避坑）
-├── skills/                      # 可直接导入 Agent 的技能说明（SOP）
+├── skills/                      # 可直接导入 Agent 的技能说明（SOP 与按需精简技能）
 │   ├── arch-how/SKILL.md        # 实探源码架构解释与六维批评 SOP
 │   ├── multi-model-collab/SKILL.md
-│   └── autoloop-ops/SKILL.md
+│   ├── autoloop-ops/SKILL.md
+│   ├── reframe/SKILL.md         # 按需：直觉转精确工程术语
+│   ├── in-your-own-words/SKILL.md # 按需：复杂任务开工前 10 秒复述对齐
+│   ├── unslop/SKILL.md          # 按需：带稳定编号的去 AI 味总表
+│   └── verify-feature-map/SKILL.md # 按需：冷启动 Doctor + 行为级实证验收
 └── scripts/
     ├── setup.py                 # 跨平台环境探测与一键安装器
     ├── install-local.sh         # macOS/Linux 快捷入口（调用 setup.py）

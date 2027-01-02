@@ -2,6 +2,7 @@
 
 ## Sub-features
 - 三级自愈看门狗与合入后验证（`hub/cron_watchdog.py`、`hub/post_merge_verify.py`：扫描 `SELFHEAL_LOG_GLOBS` 白名单日志、blocked 任务的 `tasks.error` 与 `delivery-autofix.ts` Node/TS 异常堆栈 + 24h 去重自动建修复 PR）
+- 每日体检探针与跨平台存储/日志/内存清道夫（`hub/cron_doctor.py`、`hub/housekeeper.py`、`hub/browser_session_watch.py`）
 - 批量摘要与实验归档守卫（`hub/cron_pr_batch_claude_digest.py`、`hub/cron_experiment_archive_guard.py`）
 - 记忆失效路径预筛与审查退回挖矿（`hub/cron_neat_freak_check.py`、`hub/ruminate_reviews.py`）
 - 5 点金丝雀安全热更新与一键回滚（`scripts/safe_deploy_hub.py`）
@@ -12,8 +13,9 @@
 ## Verification commands & side effects
 ```bash
 PYTHONPATH=hub:memory AUTOLOOP_GITHUB_OWNER="<your-github>" AUTOLOOP_DEFAULT_REPO="<your-github>/<your-repo>" \
-  python3 -m unittest -v hub/test_cron_guards.py hub/test_watchdog.py hub/test_selfheal.py hub/test_ai_router.py hub/test_phase2_personal_hub.py
+  python3 -m unittest -v hub/test_cron_guards.py hub/test_cron_doctor.py hub/test_housekeeper.py hub/test_watchdog.py hub/test_selfheal.py hub/test_ai_router.py hub/test_phase2_personal_hub.py
 python3 hub/cron_neat_freak_check.py --audit-memory --json
+python3 hub/housekeeper.py --dry-run --json
 python3 hub/ruminate_reviews.py --days 30 --json
 python3 scripts/sanitize_check.py
 ```
