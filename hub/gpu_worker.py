@@ -151,16 +151,24 @@ def yield_gpu_services(services: list[str] | None = None):
                 log(f'paused non-critical services for GPU run: {", ".join(paused)}')
         yield paused
     finally:
+        restored: list[str] = []
+        failed_restore: list[str] = []
         for svc in reversed(paused):
             try:
-                subprocess.run(
+                res = subprocess.run(
                     ['systemctl', '--user', 'start', '--', svc],
                     capture_output=True, text=True, timeout=20,
                 )
+                if res.returncode == 0:
+                    restored.append(svc)
+                else:
+                    failed_restore.append(svc)
             except (OSError, subprocess.TimeoutExpired):
-                pass
-        if paused:
-            log(f'restored paused services after GPU run: {", ".join(paused)}')
+                failed_restore.append(svc)
+        if restored:
+            log(f'restored paused services after GPU run: {", ".join(restored)}')
+        if failed_restore:
+            log(f'WARNING: failed to restore paused services after GPU run: {", ".join(failed_restore)}')
 
 
 def should_auto_accept(task: dict, spec: dict, receipt: dict) -> bool:

@@ -1,4 +1,5 @@
 """CPU-only tests for the GPU experiment lane (ledger lane rules and gpu_worker). Cross-platform."""
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import sys
@@ -22,6 +23,8 @@ class LaneTests(unittest.TestCase):
         self.patches = [patch.object(tasks, 'ROOT', root / 'tasks'),
                         patch.object(gpu_worker, 'LOCK', root / 'locks/gpu.lock'),
                         patch.object(gpu_worker, 'EXPERIMENTS', root / 'experiments'),
+                        patch.object(gpu_worker, 'HOSTS', root / 'experiments/hosts.json'),
+                        patch.object(gpu_worker, 'yield_gpu_services', lambda *_a, **_kw: nullcontext([])),
                         patch.object(gpu_worker, 'POLL_S', 0.05),
                         patch.object(tasks, 'REPOSITORIES', (tasks.DEFAULT_REPO, OTHER_REPO))]
         for p in self.patches:
@@ -305,6 +308,23 @@ class RunnerConfigTests(unittest.TestCase):
         self.assertEqual(stops, ['autoloop-chrome-hub.service'])
         self.assertEqual(starts, ['autoloop-chrome-hub.service'])
         self.assertFalse(any('--bad-flag.service' in c for c in calls))
+
+    def test_yield_gpu_services_logs_warning_when_restore_fails(self):
+        logs = []
+        def fake_run(cmd, **_kw):
+            if 'start' in cmd:
+                return type('R', (), {'returncode': 1, 'stdout': '', 'stderr': 'failed'})()
+            return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+        with patch.object(gpu_worker.sys, 'platform', 'linux'), \
+             patch.object(gpu_worker.shutil, 'which', return_value='/usr/bin/systemctl'), \
+             patch.object(gpu_worker.subprocess, 'run', side_effect=fake_run), \
+             patch.object(gpu_worker, 'log', side_effect=logs.append):
+            with gpu_worker.yield_gpu_services(['autoloop-chrome-hub.service']) as paused:
+                self.assertEqual(paused, ['autoloop-chrome-hub.service'])
+
+        self.assertTrue(any('WARNING: failed to restore' in m for m in logs))
+        self.assertFalse(any('restored paused services' in m and 'WARNING' not in m for m in logs))
 
 
 if __name__ == '__main__':
