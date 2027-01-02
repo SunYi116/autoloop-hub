@@ -253,7 +253,7 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
                 bug_records.append({"session_id": sid, "source": src, "reason": decision["reason"], "sample": user_lines[:2]})
             elif route == "portfolio":
                 pdir = harvest_collector.mkdir_private(bdir / "portfolio")
-                safe_sid = harvest_collector._slug(sid, fallback="item")[:8]
+                safe_sid = hashlib.sha256(str(sid or "item").encode("utf-8")).hexdigest()[:8]
                 out = (pdir / f"{date_str}-{src}-{safe_sid}.md").resolve()
                 if out.parent != pdir.resolve():
                     raise ValueError(f"Unsafe portfolio output path for session_id: {sid!r}")
@@ -264,7 +264,7 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
                 written.append(out.relative_to(bdir.resolve()).as_posix())
             elif route == "self_or_preference_candidate":
                 cdir = harvest_collector.mkdir_private(bdir / "inbox-candidates")
-                safe_sid = harvest_collector._slug(sid, fallback="cand")[:8]
+                safe_sid = hashlib.sha256(str(sid or "cand").encode("utf-8")).hexdigest()[:8]
                 out = (cdir / f"{date_str}-{src}-{safe_sid}.md").resolve()
                 if out.parent != cdir.resolve():
                     raise ValueError(f"Unsafe candidate output path for session_id: {sid!r}")
@@ -322,9 +322,10 @@ def run_harvest_triage(harvest_dir: Path, brain_dir: Path, *, state_path: Path |
                     raise ValueError(f"Unsafe health output path for date: {rec_date!r}")
                 clipped = body_lines[:44]
                 # Never allow a sparse `health_summary` to clobber an existing `health_full` archive for the same date.
+                existing_head = h_out.read_text(encoding="utf-8", errors="replace")[:200] if h_out.is_file() else ""
                 existing_is_full = (
-                    h_out.is_file()
-                    and "<!-- kind: health_full -->" in h_out.read_text(encoding="utf-8", errors="replace")[:160]
+                    "<!-- kind: health_full -->" in existing_head
+                    or existing_head.lstrip().startswith("# Apple Health Full (")
                 )
                 if not (is_health_summary and existing_is_full):
                     kind_marker = "<!-- kind: health_full -->" if is_health_full else "<!-- kind: health_summary -->"
@@ -510,22 +511,24 @@ def update_health_summary_in_now(brain_dir: Path, date_str: str, summary_line: s
         return {"ok": False, "updated": False, "reason": "empty_summary"}
 
     block = f"{HEALTH_SUMMARY_START}\n- 近期健康/精力摘要（`{clean_date}`）：{clean_sum}\n{HEALTH_SUMMARY_END}"
-    raw = now_path.read_text(encoding="utf-8", errors="replace") if now_path.is_file() else "# Now\n"
-    pattern = re.compile(
-        re.escape(HEALTH_SUMMARY_START) + r".*?" + re.escape(HEALTH_SUMMARY_END),
-        re.S,
-    )
-    if pattern.search(raw):
-        new_raw = pattern.sub(lambda _m: block, raw, count=1)
-    else:
-        lines = raw.splitlines()
-        insert_at = 1 if lines and lines[0].startswith("#") else 0
-        new_lines = lines[:insert_at] + ["", block, ""] + lines[insert_at:]
-        new_raw = "\n".join(new_lines)
-    new_raw = new_raw.rstrip() + "\n"
-    if new_raw == raw:
-        return {"ok": True, "updated": False, "file": "self/now.md"}
-    harvest_collector.write_private_text(now_path, new_raw)
+    import hub_config  # noqa: E402
+    with hub_config.file_lock(bdir / ".self.lock", blocking=True):
+        raw = now_path.read_text(encoding="utf-8", errors="replace") if now_path.is_file() else "# Now\n"
+        pattern = re.compile(
+            re.escape(HEALTH_SUMMARY_START) + r".*?" + re.escape(HEALTH_SUMMARY_END),
+            re.S,
+        )
+        if pattern.search(raw):
+            new_raw = pattern.sub(lambda _m: block, raw, count=1)
+        else:
+            lines = raw.splitlines()
+            insert_at = 1 if lines and lines[0].startswith("#") else 0
+            new_lines = lines[:insert_at] + ["", block, ""] + lines[insert_at:]
+            new_raw = "\n".join(new_lines)
+        new_raw = new_raw.rstrip() + "\n"
+        if new_raw == raw:
+            return {"ok": True, "updated": False, "file": "self/now.md"}
+        harvest_collector.write_private_text(now_path, new_raw)
     return {"ok": True, "updated": True, "file": "self/now.md", "summary": clean_sum}
 
 
@@ -548,8 +551,15 @@ def _invoke_coach_model(recommended_model: str, prompt: str) -> str:
         return str(res.get("output") or "").strip() if res.get("ok") else ""
 
     def _run_codex() -> str:
-        bin_path = shutil.which("codex-worker") or str(Path.home() / ".local" / "bin" / "codex-worker")
-        if not Path(bin_path).exists() and not shutil.which("codex-worker"):
+        bin_path = shutil.which("codex-worker")
+        if not bin_path:
+            cands = [
+                Path.home() / ".local" / "bin" / ("codex-worker.cmd" if os.name == "nt" else "codex-worker"),
+                Path.home() / ".local" / "bin" / "codex-worker",
+                hub_config.ROOT / "bin" / "collab" / "codex-worker",
+            ]
+            bin_path = next((str(p) for p in cands if p.is_file()), "")
+        if not bin_path:
             return ""
         try:
             proc = subprocess.run(
@@ -796,6 +806,10 @@ def auto_refresh_self_files(
             try:
                 raw = fp.read_text(encoding="utf-8", errors="replace")
             except OSError:
+                continue
+            # Preserve structured domain preference candidates (`# Candidate Preference (...)`) for
+            # weekly `memory_funnel` neat-freak distillation instead of draining them nightly.
+            if raw.lstrip().startswith("# Candidate Preference ("):
                 continue
             snippets: list[str] = []
             for ln in raw.splitlines():

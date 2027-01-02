@@ -17,6 +17,16 @@ AGY_ASK = str(COLLAB_DIR / "agy-ask")
 CODEX_WORKER = str(COLLAB_DIR / "codex-worker")
 
 
+def _configure_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        rec = getattr(stream, "reconfigure", None)
+        if callable(rec):
+            try:
+                rec(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def resolve_bin(raw: str) -> str | None:
     """Resolve a configured binary across macOS / Linux / Windows (env vars, ~, and PATH)."""
     if not raw:
@@ -50,9 +60,15 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
             raise RuntimeError(proc.stderr.strip() or f"agy-ask failed ({proc.returncode})")
         return proc.stdout.strip()
     if kind == "codex":
-        cmode = mode if mode in ("review", "debug", "dev") else "debug"
+        cmode = mode if mode in ("review", "debug", "dev", "plan") else "debug"
         cmd = [sys.executable, CODEX_WORKER, "--local", "--mode", cmode, "--cwd", cwd]
-        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=int(prov.get("timeout", 360)) + 20)
+        if prov.get("model"):
+            cmd.extend(["--model", str(prov["model"])])
+        if prov.get("effort"):
+            cmd.extend(["--effort", str(prov["effort"])])
+        if prov.get("timeout"):
+            cmd.extend(["--timeout", str(int(prov["timeout"]))])
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=int(prov.get("timeout", 360)) + 20)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"codex-worker failed ({proc.returncode})")
         return proc.stdout.strip()
@@ -62,10 +78,10 @@ def run_provider_text(provider_key: str, cfg: dict, prompt: str, *, mode: str = 
         claude_bin = resolve_bin(prov["bin"])
         if not claude_bin:
             raise RuntimeError(f"claude binary not found: {prov['bin']} (run `python3 scripts/setup.py --check`)")
-        cmd = [claude_bin, "-p", prompt, "--output-format", "text"]
+        cmd = [claude_bin, "-p", "--output-format", "text"]
         if prov.get("model"):
             cmd.extend(["--model", prov["model"]])
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=int(prov.get("timeout", 300)) + 20)
+        proc = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=int(prov.get("timeout", 300)) + 20)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"claude failed ({proc.returncode})")
         return proc.stdout.strip()
@@ -231,4 +247,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    _configure_stdio()
     raise SystemExit(main())

@@ -8,6 +8,7 @@ and deterministic high-friction anchor extraction for the Mirror Coach.
 """
 from __future__ import annotations
 
+from collections import deque
 import argparse
 import hashlib
 import json
@@ -178,7 +179,7 @@ def _extract_agy_user_request(obj) -> str:
 
 def _parse_jsonl_transcript(path: Path, source: str, *, max_turns: int = 12) -> dict | None:
     """Parse AGY / Codex / Claude JSONL session into a compact sanitized summary (drops bulky tool output)."""
-    turns: list[dict] = []
+    turns_dq: deque[dict] = deque(maxlen=max(1, int(max_turns)))
     seen_texts: set[str] = set()
     user_turns = 0
     friction_hits = 0
@@ -263,8 +264,8 @@ def _parse_jsonl_transcript(path: Path, source: str, *, max_turns: int = 12) -> 
             user_turns += 1
             if FRICTION_RE.search(clean_text):
                 friction_hits += 1
-        if len(turns) < max_turns:
-            turns.append({"role": norm_role, "text": clean_text})
+        turns_dq.append({"role": norm_role, "text": clean_text})
+    turns = list(turns_dq)
     if not turns:
         return None
     # Stable ID tied to canonical file path (excludes st_size so growing sessions upsert cleanly)

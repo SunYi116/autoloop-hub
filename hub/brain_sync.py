@@ -240,11 +240,20 @@ def sync_vault(
                             warnings.append(f"git_commit_failed: {(r_commit.stderr or r_commit.stdout).strip()[:180]}")
                         else:
                             committed = True
-                            r_push = _run_git(["push", remote, branch], vault_dir, runner=runner)
-                            if r_push.returncode == 0:
-                                pushed = True
-                            else:
-                                warnings.append(f"git_push_failed: {(r_push.stderr or r_push.stdout).strip()[:180]}")
+
+                # Push whenever we committed OR local branch is still ahead of remote from a previous failed push.
+                if not conflicted and not any(w.startswith("secret_blocked:") for w in warnings):
+                    need_push = committed
+                    if not need_push:
+                        r_ahead = _run_git(["rev-list", "--count", f"{remote}/{branch}..HEAD"], vault_dir, runner=runner)
+                        if r_ahead.returncode == 0 and (r_ahead.stdout or "").strip().isdigit():
+                            need_push = int((r_ahead.stdout or "").strip()) > 0
+                    if need_push:
+                        r_push = _run_git(["push", remote, branch], vault_dir, runner=runner)
+                        if r_push.returncode == 0:
+                            pushed = True
+                        else:
+                            warnings.append(f"git_push_failed: {(r_push.stderr or r_push.stdout).strip()[:180]}")
 
     return {
         "ok": len(warnings) == 0,

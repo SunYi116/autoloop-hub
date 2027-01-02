@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 HOME = Path.home()
-ROOT = HOME/'.agent-autoloop'
+ROOT = Path(os.environ.get('AUTOLOOP_HUB_HOME') or (HOME / '.agent-autoloop')).expanduser()
 CACHE = ROOT/'memory/current.json'
 def _load_project_map():
     cfg_path = ROOT / 'hub-config.json'
@@ -90,9 +90,9 @@ def compile_source(folder):
     revision = hashlib.sha256(encode(docs)).hexdigest()[:16]
     try:
         old = read()
-        if old['revision'] == revision:
+        if isinstance(old, dict) and old.get('revision') == revision:
             return old
-    except FileNotFoundError:
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
         pass
     return {'revision': revision, 'published_at': datetime.now(timezone.utc).isoformat(), 'documents': docs}
 
@@ -134,9 +134,9 @@ def install(bundle):
     validate_bundle(bundle)
     try:
         current = read()
-        if current['published_at'] > bundle['published_at']:
+        if isinstance(current, dict) and str(current.get('published_at') or '') > bundle['published_at']:
             return current['revision']
-    except FileNotFoundError:
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
         pass
     codex_home = Path(os.environ.get('CODEX_HOME', HOME/'.codex'))
     codex_override = codex_home/'AGENTS.override.md'

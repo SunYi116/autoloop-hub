@@ -91,15 +91,21 @@ def sanitize_title(text: str) -> str:
 
 def resolve_open_handoff_issue(repo: str, fallback_issue: int, gh: str, runner) -> int | None:
     """Resolve the active open ``agent-handoff`` Issue, avoiding posts to closed/replaced boards."""
-    r = runner(
-        [
-            gh, "issue", "list", "-R", repo, "--label", "agent-handoff", "--state", "open",
-            "--limit", "5", "--json", "number",
-        ],
-        capture_output=True, text=True, timeout=25,
-    )
+    try:
+        r = runner(
+            [
+                gh, "issue", "list", "-R", repo, "--label", "agent-handoff", "--state", "open",
+                "--limit", "5", "--json", "number",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if r.returncode == 0 and r.stdout.strip():
-        issues = json.loads(r.stdout)
+        try:
+            issues = json.loads(r.stdout)
+        except ValueError:
+            return None
         open_nums = [int(item["number"]) for item in issues if "number" in item]
         if open_nums:
             if fallback_issue in open_nums:
@@ -148,16 +154,22 @@ def run_digest(
     events: list[str] = []
 
     for repo, fallback_issue in target_repos.items():
-        r = runner(
-            [
-                gh, "pr", "list", "-R", repo, "--state", "merged", "--limit", str(PR_FETCH_LIMIT),
-                "--json", "number,title,mergedAt,mergeCommit,changedFiles",
-            ],
-            capture_output=True, text=True, timeout=25,
-        )
+        try:
+            r = runner(
+                [
+                    gh, "pr", "list", "-R", repo, "--state", "merged", "--limit", str(PR_FETCH_LIMIT),
+                    "--json", "number,title,mergedAt,mergeCommit,changedFiles",
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
         if r.returncode != 0 or not r.stdout.strip():
             continue
-        prs = sorted(json.loads(r.stdout), key=lambda x: (str(x.get("mergedAt") or ""), int(x["number"])))
+        try:
+            prs = sorted(json.loads(r.stdout), key=lambda x: (str(x.get("mergedAt") or ""), int(x["number"])))
+        except (ValueError, KeyError, TypeError):
+            continue
         if not prs:
             continue
 
@@ -182,7 +194,7 @@ def run_digest(
         if watermark_ts:
             new_prs = [
                 p for p in prs
-                if int(p["number"]) not in digested_set and str(p.get("mergedAt") or "") > watermark_ts
+                if int(p["number"]) not in digested_set and str(p.get("mergedAt") or "") >= watermark_ts
             ]
         else:
             new_prs = [p for p in prs if int(p["number"]) > last_seen and int(p["number"]) not in digested_set]

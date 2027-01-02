@@ -18,9 +18,11 @@ def read_codex():
         {'id': 2, 'method': 'account/rateLimits/read'},
     )
     # Keep stdin open while the server replies. The caller enforces the deadline.
-    p = subprocess.Popen([str(Path.home()/'.local/bin/codex'), 'app-server', '--listen', 'stdio://'],
+    import hub_config
+    codex_bin = hub_config.find_codex_binary() or hub_config.resolve_cmd('codex', fallback='~/.local/bin/codex')
+    p = subprocess.Popen([str(codex_bin), 'app-server', '--listen', 'stdio://'],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         text=True)
+                         text=True, encoding='utf-8', errors='replace', **hub_config.subprocess_kwargs())
     expired = threading.Timer(8, lambda: p.kill() if p.poll() is None else None)
     expired.start()
     try:
@@ -28,11 +30,16 @@ def read_codex():
             p.stdin.write(json.dumps(message)+'\n')
         p.stdin.flush()
         for line in p.stdout:
-            message = json.loads(line)
-            if message.get('id') != 2:
+            try:
+                message = json.loads(line)
+            except ValueError:
                 continue
-            data = message['result']
-            limits = data.get('rateLimitsByLimitId') or {'codex': data['rateLimits']}
+            if not isinstance(message, dict) or message.get('id') != 2:
+                continue
+            data = message.get('result') or {}
+            if not isinstance(data, dict):
+                continue
+            limits = data.get('rateLimitsByLimitId') or ({'codex': data['rateLimits']} if 'rateLimits' in data else {})
             rows = []
             for identity, item in limits.items():
                 for part in ('primary', 'secondary'):

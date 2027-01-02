@@ -5,13 +5,17 @@ from pathlib import Path
 import sqlite3
 import time
 
-ROOT = Path(os.environ.get('AUTOLOOP_TASK_HOME', str(Path.home()/'.agent-autoloop/tasks')))
+import hub_config
+
+ROOT = Path(os.environ.get('AUTOLOOP_TASK_HOME', str(hub_config.ROOT / 'tasks')))
 
 
 def connect():
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
-    db = sqlite3.connect(ROOT/'telemetry.db', timeout=2)
+    db = sqlite3.connect(ROOT/'telemetry.db', timeout=10)
     db.row_factory = sqlite3.Row
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('PRAGMA busy_timeout=10000')
     db.executescript("""
     CREATE TABLE IF NOT EXISTS steps(
       id INTEGER PRIMARY KEY, task TEXT NOT NULL, attempt INTEGER NOT NULL,
@@ -22,8 +26,9 @@ def connect():
     CREATE INDEX IF NOT EXISTS calls_started ON calls(started);
     CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, at REAL NOT NULL);
     """)
-    db.execute("INSERT OR IGNORE INTO metadata VALUES('start',?)", (time.time(),))
-    db.commit()
+    if not db.execute("SELECT 1 FROM metadata WHERE key='start'").fetchone():
+        db.execute("INSERT OR IGNORE INTO metadata VALUES('start',?)", (time.time(),))
+        db.commit()
     return db
 
 
