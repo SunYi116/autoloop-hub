@@ -152,6 +152,7 @@ def run_with_failover(
             ok, out, err = False, "", f"{type(exc).__name__}: {exc}"
         # Reload latest on-disk state before saving so concurrent probes (e.g. cron_doctor recovering
         # another slot while this call was in-flight) are never overwritten by a stale snapshot.
+        done_ts = time.time() if now is None else float(now)
         fresh = _load_health(spath)
         fresh_ch = fresh.setdefault("channels", {}).setdefault(channel, {})
         prev = fresh_ch.get(slot_id) or ch.get(slot_id) or {}
@@ -162,8 +163,8 @@ def run_with_failover(
                 "failures": 0,
                 "last_error": "",
                 "cooldown_until": 0.0,
-                "probed_at": now_ts,
-                "recovered_at": now_ts if recovered else prev.get("recovered_at"),
+                "probed_at": done_ts,
+                "recovered_at": done_ts if recovered else prev.get("recovered_at"),
             }
             fresh_ch[slot_id] = rec
             ch[slot_id] = rec
@@ -181,9 +182,9 @@ def run_with_failover(
             "status": "open",
             "failures": int(prev.get("failures") or 0) + 1,
             "last_error": clean_err,
-            "tripped_at": now_ts,
-            "cooldown_until": now_ts + cd,
-            "probed_at": now_ts,
+            "tripped_at": done_ts,
+            "cooldown_until": done_ts + cd,
+            "probed_at": done_ts,
             "recovered_at": prev.get("recovered_at"),
         }
         fresh_ch[slot_id] = rec

@@ -134,7 +134,11 @@ def fetch_live_repo_state(repo):
     return state
 
 def prompt(db, task, answers):
-    handoff = (Path(__file__).parent.parent/'docs/gemini-planning-handoff.md').read_text(encoding='utf-8')
+    handoff_path = Path(__file__).parent.parent / 'docs/gemini-planning-handoff.md'
+    handoff = handoff_path.read_text(encoding='utf-8') if handoff_path.is_file() else (
+        '你是独立技术规划顾问。请基于任务单、依赖摘要、实时仓库状态与已有决定输出严谨的中文规划方案，'
+        '不要猜测未提供的源码或实验结果；确需本人拍板时给出 2-3 个清晰选项与推荐理由。'
+    )
     spec = {key: task[key] for key in ('id', 'repo', 'title', 'goal', 'acceptance', 'priority')}
     evidence = []
     for parent in json.loads(task['dependencies']):
@@ -191,7 +195,17 @@ def run_queue(db):
     # orphan, whichever worker claimed it (a generic worker.py run writes a different history line).
     interrupted = db.execute("SELECT * FROM tasks WHERE state='running' AND kind='plan'").fetchone()
     if interrupted:
-        hold(db, interrupted, 'interrupted', json.loads(interrupted['result']))
+        interrupted_res = json.loads(interrupted['result'] or '{}')
+        wpid = interrupted_res.get('worker_pid') if isinstance(interrupted_res, dict) else None
+        if isinstance(wpid, int) and wpid != os.getpid():
+            try:
+                import worker as _worker_mod
+                if _worker_mod.pid_alive(wpid):
+                    print(f'规划任务 {interrupted["id"]} 正在由存活进程 pid={wpid} 执行，跳过误回收。')
+                    return
+            except Exception:
+                pass
+        hold(db, interrupted, 'interrupted', interrupted_res if isinstance(interrupted_res, dict) else {})
         return
     auto_retry_holds(db)
     if outage_pending(db):

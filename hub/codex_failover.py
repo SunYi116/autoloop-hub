@@ -263,10 +263,13 @@ def select_review_chain(
             return fallback
         sel = ai_router.select_slot("review", author_provider=author_provider)
         primary = sel.get("selected")
+        skipped_ids = {str(item.get("slot") or "") for item in (sel.get("skipped") or []) if isinstance(item, dict)}
         policy = ai_router._load_policy()
         raw_chain = list((policy.get("routes") or {}).get("review") or [])
         if primary:
-            return [primary] + [s for s in raw_chain if s != primary]
+            healthy_tail = [s for s in raw_chain if s != primary and s not in skipped_ids]
+            skipped_tail = [s for s in raw_chain if s != primary and s in skipped_ids]
+            return [primary] + healthy_tail + skipped_tail
         return raw_chain or fallback
     except Exception:
         return fallback

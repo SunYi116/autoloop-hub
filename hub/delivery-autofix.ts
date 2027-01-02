@@ -138,7 +138,12 @@ function askGeminiArbiter(number: number, prTitle: string, head: string, items: 
     "data = gemini_bridge.plan(sys.argv[1], sys.argv[2], diagnostics=Path(tempfile.gettempdir()) / (sys.argv[1] + '.diag.json'), timeout=90)",
     "print(json.dumps(data, ensure_ascii=False))",
   ].join("; ");
-  const res = spawnSync(pythonCmd, ["-c", py, `pr-${number}-arbiter`, prompt], { encoding: "utf8", timeout: 105_000, windowsHide: true });
+  const res = spawnSync(pythonCmd, ["-c", py, `pr-${number}-arbiter`, prompt], {
+    encoding: "utf8",
+    timeout: 105_000,
+    windowsHide: true,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+  });
   if (res.status !== 0 || !res.stdout?.trim()) {
     return { verdict: "UNAVAILABLE", reason: (res.stderr || "gemini_bridge failed").trim().slice(0, 160) };
   }
@@ -369,8 +374,26 @@ export async function runDelivery(context: Context, io: DeliveryIO) {
           await guarded.api(`pulls/${number}`, { body: filledBody }, "PATCH");
         }
         await status(guarded, affected, `delivery-owner/${number}`, "success", note);
-        const resumed = await deliver(repo, number, guarded);
-        return `Gemini 仲裁无需继续审查，已自动放行推进合并：${arb.reason}\n` + deliveryReceipt(number, resumed, has(issue, "deliver-attended") || attentionOnlyFeishu, repo);
+        try {
+          const resumed = await deliver(repo, number, guarded);
+          return `Gemini 仲裁无需继续审查，已自动放行推进合并：${arb.reason}\n` + deliveryReceipt(number, resumed, has(issue, "deliver-attended") || attentionOnlyFeishu, repo);
+        } catch (resumeErr) {
+          if (resumeErr instanceof DeliverySuperseded) return resumeErr.message;
+          const postPr = await guarded.api(`pulls/${number}`);
+          if (postPr.auto_merge) await disableAuto(number, guarded);
+          const resumeMsg = (resumeErr as Error).message;
+          const resumeHead = resumeErr instanceof VmCpuFailure ? resumeErr.head : postPr.head.sha;
+          if (resumeHead && resumeHead === postPr.head.sha) {
+            await status(guarded, resumeHead, "delivery", "failure", resumeMsg);
+          }
+          if (resumeErr instanceof VmCpuFailure) {
+            const vmOut = repair(number, postPr, [{
+              title: "隔离 VM CPU 合同检查失败", text: "根据本提交的隔离 VM 检查日志修复。保留既有测试与合同。",
+            }], "vm-cpu", resumeErr.head, resumeErr.run);
+            if (vmOut) return vmOut;
+          }
+          return `PR #${number} 仲裁放行后合并门禁受阻：${resumeMsg}`;
+        }
       }
       if (arb.verdict === "MUST_FIX" && items.length) {
         const repaired = repair(number, pr, items, "review", pr.head.sha);

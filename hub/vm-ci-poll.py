@@ -22,8 +22,9 @@ env = dict(os.environ)
 for scheme, proxy in urllib.request.getproxies().items():
     if scheme in ('http', 'https', 'all'):
         env[scheme.upper() + '_PROXY'] = proxy
+_GH_CRED = GH.replace('\\', '/')
 env.update(GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_0='credential.helper',
-           GIT_CONFIG_VALUE_0=f'!{GH} auth git-credential',
+           GIT_CONFIG_VALUE_0=f'!"{_GH_CRED}" auth git-credential',
            GIT_CONFIG_KEY_1='core.hooksPath', GIT_CONFIG_VALUE_1=os.devnull,
            GIT_CONFIG_KEY_2='core.fsmonitor', GIT_CONFIG_VALUE_2='false')
 
@@ -64,16 +65,18 @@ def main(argv=None):
             continue
         if not {'deliver', 'ci-vm'}.intersection(label['name'] for label in pr['labels']):
             continue
-        if pr['head']['repo']['full_name'] != REPO:
+        if (pr['head'].get('repo') or {}).get('full_name') != REPO:
             continue
         sha = pr['head']['sha']
         previous = next((s for s in gh(f'commits/{sha}/status')['statuses'] if s['context'] == CONTEXT), None)
         if previous and args.rerun != pr['number']:
             if previous['state'] in ('success', 'failure'):
                 continue
-            age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(previous['updated_at'].replace('Z', '+00:00'))
-            if age.total_seconds() < 1200:
-                continue
+            prev_desc = str(previous.get('description') or '')
+            if not prev_desc.startswith('VM busy;'):
+                age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(previous['updated_at'].replace('Z', '+00:00'))
+                if age.total_seconds() < 1200:
+                    continue
         if completed >= 2:
             break
         remote_file = os.path.expanduser('~/agent-ci/source-') + uuid.uuid4().hex + '.tar'
@@ -93,6 +96,7 @@ def main(argv=None):
                            env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=720)
                 stdout_lines = [l for l in r.stdout.strip().splitlines() if l.strip()]
                 if not stdout_lines and ('BlockingIOError' in r.stderr or 'fcntl.flock' in r.stderr):
+                    status(sha, 'pending', 'VM busy; retry next poll')
                     print(f'PR #{pr["number"]} {sha[:12]}: VM busy (lock contention), skipping until next poll')
                     continue
                 if not stdout_lines:

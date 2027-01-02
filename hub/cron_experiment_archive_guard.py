@@ -35,7 +35,14 @@ def resolve_cli_path() -> Path | None:
 
 def load_state(state_path: Path = STATE_PATH) -> dict:
     if state_path.exists():
-        return json.loads(state_path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("backed_up", {})
+                data.setdefault("alerted", {})
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
     return {"backed_up": {}, "alerted": {}}
 
 
@@ -137,17 +144,26 @@ def run_guard(
                 lf.write(f"[{utc_now}] {msg}\n")
             emit_ok = True
             if resolved_cli is not None and resolved_cli.exists():
-                payload = json.dumps(
-                    {
-                        "source": "experiment-archive-guard",
-                        "type": "experiment.unarchived",
-                        "subject": key,
-                        "summary": msg,
-                    },
-                    ensure_ascii=False,
-                )
-                res = runner([str(resolved_cli), "emit", "--json", payload], capture_output=True, text=True)
-                emit_ok = (res.returncode == 0)
+                try:
+                    res = runner(
+                        [
+                            str(resolved_cli),
+                            "emit",
+                            "experiment.unarchived",
+                            "--subject",
+                            key,
+                            "--summary",
+                            msg[:200],
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                    )
+                    emit_ok = (res.returncode == 0)
+                except (OSError, subprocess.TimeoutExpired):
+                    emit_ok = False
             if emit_ok:
                 state["alerted"][key] = utc_now
                 save_state(state, state_path)

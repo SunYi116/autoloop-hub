@@ -114,23 +114,24 @@ def check_model_channels(
         if callable(http_probe):
             checks["deepseek"] = http_probe(url, ds_model, api_key)
         else:
+            import http.client  # noqa: E402
             body = json.dumps({
                 "model": ds_model,
                 "max_tokens": 8,
                 "temperature": 0.0,
                 "messages": [{"role": "user", "content": "Reply OK"}],
             }).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-                method="POST",
-            )
             try:
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                    method="POST",
+                )
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     ok_status = 200 <= getattr(resp, "status", 200) < 300
                 checks["deepseek"] = {"ok": ok_status, "status": "ok" if ok_status else "http_error", "model": ds_model}
-            except (urllib.error.URLError, OSError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
                 checks["deepseek"] = {
                     "ok": False,
                     "status": "error",
@@ -408,6 +409,9 @@ def run_doctor(
         if not push_res.get("sent") and push_res.get("reason") == "duplicate_digest":
             push_res = {**push_res, "reason": "duplicate_alert"}
         report["feishu_alert"] = push_res
+    elif emit_alert and not failures:
+        # Clear dedup hash on recovery so a future recurrence of the same failure alerts immediately.
+        (root / "state" / "last_doctor_alert_hash.txt").unlink(missing_ok=True)
     return report
 
 

@@ -62,7 +62,8 @@ ALLOWED = _POLICY['allowed_paths']
 DENIED = _POLICY['blocked_paths']
 
 def cmd(args,cwd=None,*,strip=True,text=True,**kw):
-    output=sp.run([str(x) for x in args],cwd=cwd,env=env,text=text,capture_output=True,timeout=120,check=True,**kw).stdout
+    extra = {'encoding': 'utf-8', 'errors': 'replace'} if text else {}
+    output=sp.run([str(x) for x in args],cwd=cwd,env=env,text=text,capture_output=True,timeout=120,check=True,**extra,**kw).stdout
     return output.strip() if strip else output
 
 def run_codex(checkout, before, folder, turn, prompt):
@@ -75,13 +76,13 @@ def run_codex(checkout, before, folder, turn, prompt):
         cmd(GIT+['init','--template='],work)
         cmd(GIT+['fetch','--no-tags',checkout,before],work)
         cmd(GIT+['checkout','--detach',before],work)
-        with log.open('w') as out, errors.open('w') as stderr:
+        with log.open('w', encoding='utf-8') as out, errors.open('w', encoding='utf-8') as stderr:
             try:
                 result=sp.run([str(CODEX),'exec','--ephemeral','--ignore-user-config',*hub_config.codex_provider_args(),'--disable','memories',
                                '--json','--sandbox','workspace-write','-m',AUTOFIX_MODEL,
                                '-c',f'model_reasoning_effort="{AUTOFIX_EFFORT}"','-c','approval_policy="never"',
                                '-o',str(report),'-'],
-                              cwd=work,env=hub_config.sandbox_subprocess_env(env),input=prompt,text=True,stdout=out,stderr=stderr,timeout=600)
+                              cwd=work,env=hub_config.sandbox_subprocess_env(env),input=prompt,text=True,encoding='utf-8',errors='replace',stdout=out,stderr=stderr,timeout=600)
             except (OSError,sp.TimeoutExpired):
                 return report,'Linux Codex 启动失败或超时。可在中台查看本轮日志。'
         if result.returncode:
@@ -92,7 +93,7 @@ def run_codex(checkout, before, folder, turn, prompt):
         untracked=cmd(GIT+['ls-files','--others','--exclude-standard','-z'],work,strip=False)
         paths=list(dict.fromkeys(filter(None, (tracked+'\0'+untracked).split('\0'))))
         if not paths:
-            return report,'Codex 未形成可提交修复，需要核实审查结论或缩小任务。'
+            return report, None
         if len(paths)>20 or any(
             not hub_config.path_allowed(REPO, path)
             or (work/path).is_symlink() for path in paths
@@ -278,7 +279,7 @@ def main():
         pr=gh(f'pulls/{number}')
         if pr['head']['sha']!=expected:
             receipt('修复事件已过期，当前 PR 提交已变化，未覆盖新提交。');return
-        if pr['state']!='open' or pr['head']['repo']['full_name']!=REPO or pr['base']['ref']!='main' or pr['user']['login']!=OWNER or not {'deliver','autofix'}.issubset({l['name'] for l in pr['labels']}):
+        if pr['state']!='open' or (pr['head'].get('repo') or {}).get('full_name')!=REPO or pr['base']['ref']!='main' or (pr.get('user') or {}).get('login')!=OWNER or not {'deliver','autofix'}.issubset({l['name'] for l in pr['labels']}):
             receipt('当前 PR 不满足自动修复范围，未修改。');return
         if answer and answer.get('choice')==0:
             stopped=history.setdefault('stopped_heads',[])
@@ -335,8 +336,15 @@ def main():
                        source=='inline' and current_comment.get('pull_request_url','').endswith(f'/repos/{REPO}/pulls/{number}'))
             if not belongs or reviews.instruction(current_comment,expected)!=request['findings'][0]['text']:
                 receipt('本人审查意见已编辑、撤回或过期，未应用旧指令。');return
-        main_points=cmd(GIT+['show','origin/main:AGENTS.md'],checkout)
-        guidance=(ROOT/'skills/autofix/SKILL.md').read_text(encoding='utf-8')+shared_memory.prompt(REPO)
+        try:
+            main_points=cmd(GIT+['show','origin/main:AGENTS.md'],checkout)
+        except sp.CalledProcessError:
+            main_points='（当前仓库根目录未提供 AGENTS.md；严格遵守授权白名单、最小改动与回归测试原则。）'
+        skill_path = ROOT / 'skills' / 'autofix' / 'SKILL.md'
+        skill_text = skill_path.read_text(encoding='utf-8') if skill_path.is_file() else (
+            '按最小改动原则修复审查意见或检查失败，严禁放松测试或跳过合同检查，修完同时补充回归测试。\n'
+        )
+        guidance=skill_text+shared_memory.prompt(REPO)
         import tasks
         decision_db=tasks.connect()
         try:guidance+='\n本人已记录的决定（不扩大执行权限）：\n'+json.dumps(tasks.decisions(decision_db,REPO),ensure_ascii=False)
@@ -362,8 +370,9 @@ def main():
                     or latest['description']!='CPU contracts failed in guest; '+vm_run):
                 receipt('隔离 VM 失败回执已变化或无法核对，未调用模型。');return
             try:
-                diagnostics=cmd(['tail','-c','16000',os.path.expanduser('~/agent-ci/runs/')+vm_run+'/checks.log'])
-            except (sp.CalledProcessError, sp.TimeoutExpired):
+                vm_log_path = Path(os.path.expanduser('~/agent-ci/runs/')) / vm_run / 'checks.log'
+                diagnostics = vm_log_path.read_bytes()[-16000:].decode('utf-8', errors='replace')
+            except OSError:
                 wait_owner(number,'无法读取对应提交的隔离 VM 失败日志。请核对 VM 检查记录。');return
         elif request.get('kind')=='cpu':
             runs=gh(f'actions/workflows/cpu.yml/runs?head_sha={expected}&event=pull_request&per_page=10')['workflow_runs']
@@ -459,6 +468,9 @@ def main():
                         '但未在 tests/、hub/test_*.py 或 scripts/check.py 中新增或更新对应的回归单元测试/静态守卫检查。'
                         '请在本工作区补齐对应的回归单测或守卫检查（报错写清替代路径与修复方法），保留已有代码修复。'
                     )
+                    # Reset dirty checkout before next turn so run_codex()'s git apply never collides with Turn 1 edits.
+                    cmd(GIT+['reset','--hard',before],checkout)
+                    cmd(GIT+['clean','-fd'],checkout)
                     continue
             cmd(GIT+['diff','--check'],checkout)
             cmd(GIT+['add','--']+paths,checkout)
@@ -498,7 +510,7 @@ def main():
                 Path(remote).unlink(missing_ok=True)
             current=gh(f'pulls/{number}')
             if (current['state']!='open' or current['head']['sha']!=expected
-                    or current['base']['ref']!='main' or current['head']['repo']['full_name']!=REPO
+                    or current['base']['ref']!='main' or (current['head'].get('repo') or {}).get('full_name')!=REPO
                     or not {'deliver','autofix'}.issubset({l['name'] for l in current['labels']})):
                 receipt('修复后 PR 状态或授权标签已变化，未推送。');return
             branch=current['head']['ref']

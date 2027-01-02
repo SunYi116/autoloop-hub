@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -350,11 +352,51 @@ def _execute_claimed_task(
         return "blocked", {"completed": "日常任务执行失败", "next": err_msg}, err_msg
 
 
+DEFAULT_ROUTINE_LEASE_S = 1800
+
+
+def recover_expired_routine_orphans(db, *, now: float | None = None, lease_seconds: int = DEFAULT_ROUTINE_LEASE_S) -> list[str]:
+    """Requeue or block running routine tasks whose lease expired (prevents deadlocks on SSH drop/crash)."""
+    now_ts = time.time() if now is None else float(now)
+    recovered: list[str] = []
+    rows = db.execute("SELECT id, result, updated FROM tasks WHERE state='running' AND kind='routine'").fetchall()
+    for row in rows:
+        try:
+            res = json.loads(row["result"] or "{}")
+            if not isinstance(res, dict):
+                res = {}
+        except json.JSONDecodeError:
+            res = {}
+        exp = res.get("lease_expires_at")
+        expired = False
+        if isinstance(exp, (int, float)) and exp > 0:
+            expired = now_ts >= float(exp)
+        else:
+            try:
+                upd_ts = datetime.fromisoformat(str(row["updated"] or "").replace("Z", "+00:00")).timestamp()
+                expired = (now_ts - upd_ts) >= max(60, int(lease_seconds))
+            except ValueError:
+                expired = False
+        if not expired:
+            continue
+        if tasks.requeue(db, row["id"], "routine_lease_expired", "routine 任务租约超时未回传（可能跨机断连或进程异常退出）"):
+            recovered.append(row["id"])
+        else:
+            cur = db.execute("SELECT state FROM tasks WHERE id=?", (row["id"],)).fetchone()
+            if cur and cur["state"] == "running":
+                res["next"] = "检查 routine 执行节点日志后重试或取消。"
+                tasks.finish(db, row["id"], "blocked", res, "routine 任务多次租约超时未回传，已转 blocked")
+                recovered.append(row["id"])
+    return recovered
+
+
 def hub_claim_routine_task(db, *, node_capabilities: list[str] | None = None, force: bool = False) -> dict:
     """Atomically claim one matching `kind='routine'` task for local or remote consumer."""
     cfg = hub_config.routine_config()
     if not force and not cfg.get("enabled", True):
         return {"status": "disabled", "task": None}
+    lease_s = max(120, int(cfg.get("lease_seconds") or DEFAULT_ROUTINE_LEASE_S))
+    recover_expired_routine_orphans(db, lease_seconds=lease_s)
     caps = set(node_capabilities if node_capabilities is not None else (cfg.get("node_capabilities") or ["linux-text"]))
 
     def _cap_accept(row) -> bool:
@@ -374,7 +416,21 @@ def hub_claim_routine_task(db, *, node_capabilities: list[str] | None = None, fo
     )
     if not task:
         return {"status": "idle", "task": None}
-    return {"status": "claimed", "task": dict(task)}
+    try:
+        cur_res = json.loads(task.get("result") or "{}")
+        if not isinstance(cur_res, dict):
+            cur_res = {}
+    except json.JSONDecodeError:
+        cur_res = {}
+    cur_res["lease_expires_at"] = round(time.time() + lease_s, 3)
+    with db:
+        db.execute(
+            "UPDATE tasks SET result=? WHERE id=? AND state='running'",
+            (json.dumps(cur_res, ensure_ascii=False), task["id"]),
+        )
+    task = dict(task)
+    task["result"] = json.dumps(cur_res, ensure_ascii=False)
+    return {"status": "claimed", "task": task}
 
 
 def hub_finish_routine_task(db, root: Path, payload: dict, *, runner=None) -> dict:
@@ -524,21 +580,31 @@ def run_remote_routine_once(
         ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", clean_hub,
         f"python3 {safe_bin} --hub-finish-json",
     ]
-    try:
-        f_proc = run_fn(
-            finish_cmd,
-            input=json.dumps(finish_payload, ensure_ascii=False),
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=45, check=False, **hub_config.subprocess_kwargs(),
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"status": "remote_finish_error", "task_id": task["id"], "local_state": state, "error": type(exc).__name__}
-    if f_proc.returncode != 0:
+    finish_json = json.dumps(finish_payload, ensure_ascii=False)
+    last_err = ""
+    f_proc = None
+    for attempt in range(3):
+        if attempt > 0:
+            time.sleep(min(5, attempt * 2))
+        try:
+            f_proc = run_fn(
+                finish_cmd,
+                input=finish_json,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=45, check=False, **hub_config.subprocess_kwargs(),
+            )
+            if f_proc.returncode == 0:
+                break
+            last_err = brain_index.sanitize_brain_text((f_proc.stderr or f_proc.stdout).strip())[:180]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            f_proc = None
+            last_err = type(exc).__name__
+    if f_proc is None or f_proc.returncode != 0:
         return {
             "status": "remote_finish_error",
             "task_id": task["id"],
             "local_state": state,
-            "error": brain_index.sanitize_brain_text((f_proc.stderr or f_proc.stdout).strip())[:180],
+            "error": last_err or "remote_finish_failed",
         }
     try:
         return json.loads((f_proc.stdout or "").strip() or "{}")
