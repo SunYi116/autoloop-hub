@@ -24,11 +24,13 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hub_config  # noqa: E402
@@ -69,7 +71,96 @@ POLL_S = 30
 IDLE_CHECKS = 2
 DEFAULT_TIMEOUT_S = 6 * 3600
 DEFAULT_MIN_DISK_GB = 15
+DEFAULT_MIN_RAM_GB = 2.0
 PROTECTED_REVIEW_TOKENS = ('final', 'heldout', 'blind', 'g3', 'gate')
+_SYSTEMD_UNIT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@-]*\.service$')
+
+
+def _parse_meminfo_avail_gb(text: str) -> float | None:
+    for line in (text or '').splitlines():
+        if line.startswith('MemAvailable:'):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) / (1024.0 * 1024.0)
+    return None
+
+
+def _check_ram_avail_gb(ssh: list[str]) -> float | None:
+    if not ssh:
+        meminfo = Path('/proc/meminfo')
+        if not meminfo.is_file():
+            return None
+        try:
+            return _parse_meminfo_avail_gb(meminfo.read_text(encoding='utf-8', errors='replace'))
+        except OSError:
+            return None
+    try:
+        out = subprocess.run(
+            [*ssh, "awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || true"],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode == 0:
+        val = (out.stdout or '').strip().splitlines()
+        if val and val[-1].strip().isdigit():
+            return int(val[-1].strip()) / (1024.0 * 1024.0)
+    return None
+
+
+def _safe_float(val, default: float) -> float:
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+@contextmanager
+def yield_gpu_services(services: list[str] | None = None):
+    """Pause configured user systemd services (e.g. persistent Chrome) during a GPU run and restore in finally."""
+    if services is None:
+        raw = hub_config.housekeeper_config().get('gpu_yield_services') or []
+        services = [str(s).strip() for s in raw if isinstance(s, str)]
+    valid = [s for s in services if _SYSTEMD_UNIT_RE.match(s)]
+    paused: list[str] = []
+    can_manage = bool(valid) and sys.platform.startswith('linux') and shutil.which('systemctl') is not None
+    try:
+        if can_manage:
+            for svc in valid:
+                try:
+                    chk = subprocess.run(
+                        ['systemctl', '--user', 'is-active', '--quiet', '--', svc],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                if chk.returncode != 0:
+                    continue
+                try:
+                    res = subprocess.run(
+                        ['systemctl', '--user', 'stop', '--', svc],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    if res.returncode == 0:
+                        paused.append(svc)
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+            if paused:
+                log(f'paused non-critical services for GPU run: {", ".join(paused)}')
+        yield paused
+    finally:
+        for svc in reversed(paused):
+            try:
+                subprocess.run(
+                    ['systemctl', '--user', 'start', '--', svc],
+                    capture_output=True, text=True, timeout=20,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if paused:
+            log(f'restored paused services after GPU run: {", ".join(paused)}')
 
 
 def should_auto_accept(task: dict, spec: dict, receipt: dict) -> bool:
@@ -119,6 +210,13 @@ def run_preflight(spec: dict, *, hosts_path: Path | None = None) -> str | None:
                     avail_gb = float(lines[-1].rstrip('G'))
                     if avail_gb < min_gb:
                         return f'preflight: low disk space on {name} ({avail_gb:.0f}GB < {min_gb:.0f}GB)'
+    min_ram_gb = _safe_float(spec.get('min_ram_gb'), DEFAULT_MIN_RAM_GB)
+    if min_ram_gb > 0:
+        for name, host in (hosts.get('gpus') or {}).items():
+            ssh = list(host.get('ssh') or [])
+            avail_ram = _check_ram_avail_gb(ssh)
+            if avail_ram is not None and avail_ram < min_ram_gb:
+                return f'preflight: low available RAM on {name} ({avail_ram:.1f}GB < {min_ram_gb:.1f}GB)'
     runner_key = str(spec.get('runner') or '').replace('-', '_')
     rcfg = hosts.get(runner_key) or {}
     imports = list(spec.get('preflight_imports') or rcfg.get('preflight_imports') or [])
@@ -268,59 +366,60 @@ def run_task(db, task: dict) -> None:
     if runner is None or not runner.exists():
         tasks.finish(db, identity, 'blocked', {}, f'Unknown experiment runner: {spec.get("runner")!r}')
         return
-    preflight_err = run_preflight(spec)
-    if preflight_err:
-        tasks.finish(db, identity, 'blocked', {'status': 'failed', 'error': preflight_err}, preflight_err)
-        log(f'{identity} blocked: {preflight_err}')
-        return
-    (folder / 'spec.json').write_text(json.dumps(spec, indent=2) + '\n')
-    timeout_s = int(spec.get('timeout_s', DEFAULT_TIMEOUT_S))
-    started = time.time()
-    with (folder / 'runner.log').open('ab') as out:
-        proc = subprocess.Popen([sys.executable, str(runner), '--task', identity, '--spec', str(folder / 'spec.json'),
-                                 '--workdir', str(folder)], stdout=out, stderr=subprocess.STDOUT,
-                                start_new_session=True)
-    (folder / 'runner.pid').write_text(str(proc.pid))
-    log(f'started {identity} runner pid={proc.pid}')
-    stopped = ''
-    while proc.poll() is None:
-        time.sleep(POLL_S)
-        state = db.execute('SELECT state FROM tasks WHERE id=?', (identity,)).fetchone()[0]
-        if state != 'running':
-            stopped = f'task moved to {state}'
-        elif time.time() - started > timeout_s:
-            stopped = f'timeout after {timeout_s}s'
-        if stopped:
-            stop(proc)
-            try:
-                proc.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                stop(proc, force=True)
-                proc.wait()
-    receipt_path = folder / 'receipt.json'
-    receipt = json.loads(receipt_path.read_text(encoding='utf-8')) if receipt_path.exists() else {}
-    receipt['wall_s'] = round(time.time() - started)
-    if db.execute('SELECT state FROM tasks WHERE id=?', (identity,)).fetchone()[0] != 'running':
-        log(f'{identity} left running ({stopped}); runner stopped')
-        return
-    if stopped or proc.returncode != 0 or receipt.get('status') != 'ok':
-        error = stopped or receipt.get('error') or f'runner exit code {proc.returncode}'
-        receipt.setdefault('next', 'Inspect the experiment folder, then retry; finished arms are skipped.')
-        tasks.finish(db, identity, 'blocked', receipt, error)
-        log(f'{identity} blocked: {error}')
-    else:
-        receipt.setdefault('next', 'Review the arms, then archive the results in a results PR.')
-        tasks.finish(db, identity, 'review', receipt)
-        if should_auto_accept(task, spec, receipt):
-            tasks.accept(db, identity)
-            log(f'{identity} finished; auto-accepted -> done')
-            try:
-                import experiment_dag
-                experiment_dag.on_experiment_accepted(db, task, spec, receipt)
-            except Exception as exc:
-                log(f'{identity} post-accept DAG hook warning: {exc}')
+    with yield_gpu_services():
+        preflight_err = run_preflight(spec)
+        if preflight_err:
+            tasks.finish(db, identity, 'blocked', {'status': 'failed', 'error': preflight_err}, preflight_err)
+            log(f'{identity} blocked: {preflight_err}')
+            return
+        (folder / 'spec.json').write_text(json.dumps(spec, indent=2) + '\n')
+        timeout_s = int(spec.get('timeout_s', DEFAULT_TIMEOUT_S))
+        started = time.time()
+        with (folder / 'runner.log').open('ab') as out:
+            proc = subprocess.Popen([sys.executable, str(runner), '--task', identity, '--spec', str(folder / 'spec.json'),
+                                     '--workdir', str(folder)], stdout=out, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+        (folder / 'runner.pid').write_text(str(proc.pid))
+        log(f'started {identity} runner pid={proc.pid}')
+        stopped = ''
+        while proc.poll() is None:
+            time.sleep(POLL_S)
+            state = db.execute('SELECT state FROM tasks WHERE id=?', (identity,)).fetchone()[0]
+            if state != 'running':
+                stopped = f'task moved to {state}'
+            elif time.time() - started > timeout_s:
+                stopped = f'timeout after {timeout_s}s'
+            if stopped:
+                stop(proc)
+                try:
+                    proc.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    stop(proc, force=True)
+                    proc.wait()
+        receipt_path = folder / 'receipt.json'
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8')) if receipt_path.exists() else {}
+        receipt['wall_s'] = round(time.time() - started)
+        if db.execute('SELECT state FROM tasks WHERE id=?', (identity,)).fetchone()[0] != 'running':
+            log(f'{identity} left running ({stopped}); runner stopped')
+            return
+        if stopped or proc.returncode != 0 or receipt.get('status') != 'ok':
+            error = stopped or receipt.get('error') or f'runner exit code {proc.returncode}'
+            receipt.setdefault('next', 'Inspect the experiment folder, then retry; finished arms are skipped.')
+            tasks.finish(db, identity, 'blocked', receipt, error)
+            log(f'{identity} blocked: {error}')
         else:
-            log(f'{identity} finished; awaiting review')
+            receipt.setdefault('next', 'Review the arms, then archive the results in a results PR.')
+            tasks.finish(db, identity, 'review', receipt)
+            if should_auto_accept(task, spec, receipt):
+                tasks.accept(db, identity)
+                log(f'{identity} finished; auto-accepted -> done')
+                try:
+                    import experiment_dag
+                    experiment_dag.on_experiment_accepted(db, task, spec, receipt)
+                except Exception as exc:
+                    log(f'{identity} post-accept DAG hook warning: {exc}')
+            else:
+                log(f'{identity} finished; awaiting review')
 
 
 def tick(*, gpu_check=gpu_processes, sleep=time.sleep) -> str:

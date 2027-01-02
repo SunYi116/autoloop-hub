@@ -99,6 +99,26 @@
     "remote_ssh": "",
     "dashboard_url": "http://127.0.0.1:13351"
   },
+  "housekeeper": {
+    "enabled": true,
+    "syncbox_dir": "~/SyncBox",
+    "syncbox_downloads_ttl_days": 14,
+    "syncbox_downloads_max_mb": 500,
+    "incomplete_download_ttl_hours": 24,
+    "stversions_ttl_days": 7,
+    "work_dir_ttl_days": 3,
+    "orphan_dir_ttl_days": 7,
+    "keep_backups": 10,
+    "log_max_mb": 20,
+    "log_keep_mb": 2,
+    "min_disk_free_gb": 40,
+    "min_ram_avail_gb": 2.5,
+    "max_swap_used_pct": 80,
+    "gpu_yield_services": [
+      "autoloop-browser-mcp.service",
+      "autoloop-chrome-hub.service"
+    ]
+  },
   "repos": {
     "<your-github>/<your-repo>": {
       "allowed_paths": [
